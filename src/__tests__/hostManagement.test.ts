@@ -1,0 +1,533 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { mount, unmount, tick } from 'svelte';
+import ConnectionManager from '../components/ConnectionManager.svelte';
+import type { HostItem } from '../types/workspace';
+import * as tauriClient from '../services/tauriClient';
+
+async function flushUi() {
+  await Promise.resolve();
+  await tick();
+  await Promise.resolve();
+  await tick();
+}
+
+const mockHosts: HostItem[] = [
+  {
+    id: 'web-prod-01',
+    name: 'web-prod-01',
+    host: '10.0.1.12',
+    port: 22,
+    protocol: 'SSH',
+    os: 'Ubuntu 22.04',
+    latencyMs: 24,
+    username: 'ops',
+    authMethod: 'key_file',
+    group: '生产环境',
+    status: 'online',
+    isFavorite: true,
+    notes: '核心前端网关',
+  },
+  {
+    id: 'api-dev-01',
+    name: 'api-dev-01',
+    host: '192.168.1.105',
+    port: 22,
+    protocol: 'SSH',
+    os: 'Ubuntu 24.04',
+    latencyMs: 5,
+    username: 'dev',
+    authMethod: 'password',
+    group: '开发环境',
+    status: 'offline',
+    isFavorite: false,
+    notes: '开发环境微服务',
+  },
+  {
+    id: 'bastion-01',
+    name: 'bastion-01',
+    host: 'jump.example.com',
+    port: 2222,
+    protocol: 'SSH',
+    os: 'Alpine Linux',
+    latencyMs: 52,
+    username: 'jump',
+    authMethod: 'agent',
+    group: '跳板机',
+    status: 'online',
+    isFavorite: false,
+    notes: '跳板机堡垒机',
+  },
+];
+
+describe('ConnectionManager Host Lifecycle & Form Validation', () => {
+  let target: HTMLElement;
+
+  beforeEach(() => {
+    target = document.createElement('div');
+    document.body.appendChild(target);
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+  });
+
+  it('renders host items grouped by environment with correct badges', async () => {
+    const component = mount(ConnectionManager, {
+      target,
+      props: {
+        hosts: mockHosts,
+        selectedHostId: 'web-prod-01',
+      },
+    });
+
+    await flushUi();
+
+    expect(target.querySelector('[data-testid="host-item-web-prod-01"]')).not.toBeNull();
+    expect(target.querySelector('[data-testid="host-item-api-dev-01"]')).not.toBeNull();
+    expect(target.querySelector('[data-testid="host-item-bastion-01"]')).not.toBeNull();
+
+    const selectedItem = target.querySelector('[data-testid="host-item-web-prod-01"]');
+    expect(selectedItem?.classList.contains('selected')).toBe(true);
+
+    unmount(component);
+  });
+
+  it('filters hosts by search query', async () => {
+    const component = mount(ConnectionManager, {
+      target,
+      props: {
+        hosts: mockHosts,
+      },
+    });
+
+    await flushUi();
+
+    const searchInput = target.querySelector('[data-testid="input-search-hosts"]') as HTMLInputElement;
+    expect(searchInput).not.toBeNull();
+
+    searchInput.value = 'dev';
+    searchInput.dispatchEvent(new Event('input'));
+    await flushUi();
+
+    expect(target.querySelector('[data-testid="host-item-api-dev-01"]')).not.toBeNull();
+    expect(target.querySelector('[data-testid="host-item-web-prod-01"]')).toBeNull();
+    expect(target.querySelector('[data-testid="host-item-bastion-01"]')).toBeNull();
+
+    unmount(component);
+  });
+
+  it('filters hosts by favorite pill tab', async () => {
+    const component = mount(ConnectionManager, {
+      target,
+      props: {
+        hosts: mockHosts,
+      },
+    });
+
+    await flushUi();
+
+    const favTab = target.querySelector('[data-testid="tab-filter-fav"]') as HTMLButtonElement;
+    expect(favTab).not.toBeNull();
+    favTab.click();
+    await flushUi();
+
+    // Only web-prod-01 isFavorite = true
+    expect(target.querySelector('[data-testid="host-item-web-prod-01"]')).not.toBeNull();
+    expect(target.querySelector('[data-testid="host-item-api-dev-01"]')).toBeNull();
+
+    unmount(component);
+  });
+
+  it('opens create modal, enforces field validation on empty input, and saves valid host', async () => {
+    const onSaveHost = vi.fn();
+    const component = mount(ConnectionManager, {
+      target,
+      props: {
+        hosts: mockHosts,
+        onSaveHost,
+      },
+    });
+
+    await flushUi();
+
+    // Click + button
+    const addBtn = target.querySelector('[data-testid="btn-add-host"]') as HTMLButtonElement;
+    expect(addBtn).not.toBeNull();
+    addBtn.click();
+    await flushUi();
+
+    // Modal dialog should appear
+    const modalTitle = target.querySelector('#modal-title');
+    expect(modalTitle?.textContent).toContain('新建主机连接');
+
+    const nameInput = target.querySelector('[data-testid="input-host-name"]') as HTMLInputElement;
+    const hostInput = target.querySelector('[data-testid="input-host-address"]') as HTMLInputElement;
+    const portInput = target.querySelector('[data-testid="input-host-port"]') as HTMLInputElement;
+    const connectBtn = target.querySelector('[data-testid="btn-connect-host"]') as HTMLButtonElement;
+    expect(connectBtn.textContent).toContain('连接');
+
+    // Fill valid data
+    nameInput.value = 'db-analytics-01';
+    nameInput.dispatchEvent(new Event('input'));
+
+    hostInput.value = '10.0.3.50';
+    hostInput.dispatchEvent(new Event('input'));
+
+    portInput.value = '5432';
+    portInput.dispatchEvent(new Event('input'));
+
+    const authSelect = target.querySelector('#f-auth') as HTMLSelectElement;
+    authSelect.value = 'password';
+    authSelect.dispatchEvent(new Event('change'));
+    await flushUi();
+    const passwordInput = target.querySelector('[data-testid="input-host-password"]') as HTMLInputElement;
+    passwordInput.value = 'test-password';
+    passwordInput.dispatchEvent(new Event('input'));
+
+    const form = target.querySelector('.modal-form') as HTMLFormElement;
+    form.dispatchEvent(new Event('submit'));
+    await flushUi();
+
+    expect(onSaveHost).toHaveBeenCalledTimes(1);
+    expect(onSaveHost).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'db-analytics-01',
+        host: '10.0.3.50',
+        port: 5432,
+      })
+    );
+
+    unmount(component);
+  });
+
+  it('calls onToggleFavorite when star icon clicked', async () => {
+    const onToggleFavorite = vi.fn();
+    const component = mount(ConnectionManager, {
+      target,
+      props: {
+        hosts: mockHosts,
+        onToggleFavorite,
+      },
+    });
+
+    await flushUi();
+
+    const starBtn = target.querySelector('[data-testid="host-item-web-prod-01"] .star-btn') as HTMLButtonElement;
+    expect(starBtn).not.toBeNull();
+    starBtn.click();
+    await flushUi();
+
+    expect(onToggleFavorite).toHaveBeenCalledWith('web-prod-01');
+
+    unmount(component);
+  });
+
+  it('calls onSelectHost when clicking host row', async () => {
+    const onSelectHost = vi.fn();
+    const component = mount(ConnectionManager, {
+      target,
+      props: {
+        hosts: mockHosts,
+        onSelectHost,
+      },
+    });
+
+    await flushUi();
+
+    const hostItem = target.querySelector('[data-testid="host-item-bastion-01"]') as HTMLElement;
+    hostItem.click();
+    await flushUi();
+
+    expect(onSelectHost).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'bastion-01' })
+    );
+
+    unmount(component);
+  });
+
+  it('displays demo badge when host.isDemo is true', async () => {
+    const demoHosts: HostItem[] = [
+      {
+        id: 'web-demo-01',
+        name: 'web-demo-01',
+        host: '10.0.1.12',
+        port: 22,
+        protocol: 'SSH',
+        os: 'Ubuntu 22.04',
+        latencyMs: 24,
+        username: 'ops',
+        authMethod: 'key_file',
+        group: '生产环境',
+        status: 'online',
+        isFavorite: true,
+        notes: '核心前端网关',
+        isDemo: true,
+      },
+      {
+        id: 'api-real-01',
+        name: 'api-real-01',
+        host: '192.168.1.105',
+        port: 22,
+        protocol: 'SSH',
+        os: 'Ubuntu 24.04',
+        latencyMs: 5,
+        username: 'dev',
+        authMethod: 'password',
+        group: '开发环境',
+        status: 'offline',
+        isFavorite: false,
+        notes: '开发环境微服务',
+        isDemo: false,
+      },
+    ];
+
+    const component = mount(ConnectionManager, {
+      target,
+      props: {
+        hosts: demoHosts,
+      },
+    });
+
+    await flushUi();
+
+    const demoEl = target.querySelector('[data-testid="host-item-web-demo-01"]');
+    expect(demoEl?.textContent).toContain('[演示]');
+
+    const realEl = target.querySelector('[data-testid="host-item-api-real-01"]');
+    expect(realEl?.textContent).not.toContain('[演示]');
+
+    unmount(component);
+  });
+
+  it('captures isDemo checkbox and credential options on host save', async () => {
+    const onSaveHost = vi.fn();
+    const component = mount(ConnectionManager, {
+      target,
+      props: {
+        hosts: mockHosts,
+        onSaveHost,
+      },
+    });
+
+    await flushUi();
+
+    const addBtn = target.querySelector('[data-testid="btn-add-host"]') as HTMLButtonElement;
+    addBtn.click();
+    await flushUi();
+
+    const nameInput = target.querySelector('[data-testid="input-host-name"]') as HTMLInputElement;
+    const hostInput = target.querySelector('[data-testid="input-host-address"]') as HTMLInputElement;
+    const portInput = target.querySelector('[data-testid="input-host-port"]') as HTMLInputElement;
+    const isDemoCheckbox = target.querySelector('[data-testid="checkbox-is-demo"]') as HTMLInputElement;
+
+    nameInput.value = 'staging-cluster';
+    nameInput.dispatchEvent(new Event('input'));
+
+    hostInput.value = '172.16.0.5';
+    hostInput.dispatchEvent(new Event('input'));
+
+    portInput.value = '22';
+    portInput.dispatchEvent(new Event('input'));
+
+    isDemoCheckbox.checked = true;
+    isDemoCheckbox.dispatchEvent(new Event('change'));
+
+    const form = target.querySelector('.modal-form') as HTMLFormElement;
+    form.dispatchEvent(new Event('submit'));
+    await flushUi();
+
+    expect(onSaveHost).toHaveBeenCalledTimes(1);
+    expect(onSaveHost).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'staging-cluster',
+        host: '172.16.0.5',
+        isDemo: true,
+      })
+    );
+
+    unmount(component);
+  });
+
+  it('requires selecting an existing group and creates a new group explicitly', async () => {
+    const onSaveHost = vi.fn();
+    const component = mount(ConnectionManager, {
+      target,
+      props: { hosts: mockHosts, onSaveHost },
+    });
+
+    await flushUi();
+    (target.querySelector('[data-testid="btn-add-host"]') as HTMLButtonElement).click();
+    await flushUi();
+
+    const groupSelect = target.querySelector('[data-testid="select-host-group"]') as HTMLSelectElement;
+    expect(groupSelect).not.toBeNull();
+    expect(groupSelect.tagName).toBe('SELECT');
+    expect(Array.from(groupSelect.options).map((option) => option.value)).toContain('生产环境');
+
+    (target.querySelector('[data-testid="btn-create-group"]') as HTMLButtonElement).click();
+    await flushUi();
+    const groupInput = target.querySelector('[data-testid="input-new-group"]') as HTMLInputElement;
+    groupInput.value = '预发布环境';
+    groupInput.dispatchEvent(new Event('input'));
+    (target.querySelector('[data-testid="btn-confirm-group"]') as HTMLButtonElement).click();
+    await flushUi();
+
+    expect(groupSelect.value).toBe('预发布环境');
+
+    const nameInput = target.querySelector('[data-testid="input-host-name"]') as HTMLInputElement;
+    const hostInput = target.querySelector('[data-testid="input-host-address"]') as HTMLInputElement;
+    nameInput.value = 'staging-01';
+    nameInput.dispatchEvent(new Event('input'));
+    hostInput.value = '192.0.2.20';
+    hostInput.dispatchEvent(new Event('input'));
+    const demoCheckbox = target.querySelector('[data-testid="checkbox-is-demo"]') as HTMLInputElement;
+    demoCheckbox.checked = true;
+    demoCheckbox.dispatchEvent(new Event('change'));
+    (target.querySelector('.modal-form') as HTMLFormElement).dispatchEvent(new Event('submit'));
+    await flushUi();
+
+    expect(onSaveHost).toHaveBeenCalledWith(expect.objectContaining({ group: '预发布环境' }));
+    unmount(component);
+  });
+
+  it('labels the primary action as connect and runs save, keyring, then SSH connect in order', async () => {
+    const savedHost: HostItem = {
+      ...mockHosts[1]!,
+      id: 'real-host-01',
+      name: 'real-host-01',
+      host: '203.0.113.10',
+      username: 'root',
+      authMethod: 'password',
+      isDemo: false,
+    };
+    const onSaveHost = vi.fn().mockResolvedValue(savedHost);
+    const onConnectHost = vi.fn().mockResolvedValue({
+      sessionId: 'sess-real-01',
+      hostId: savedHost.id,
+      hostName: savedHost.name,
+      status: 'connected',
+      connectedAtUtc: 1700000000,
+      lastActivityUtc: 1700000000,
+      errorMessage: null,
+      isDemo: false,
+    });
+    const setCredentials = vi.spyOn(tauriClient, 'setHostCredentials').mockResolvedValue({
+      hostId: savedHost.id,
+      hasPassword: true,
+      hasPrivateKey: false,
+      hasPassphrase: false,
+      keyPath: null,
+    });
+
+    const component = mount(ConnectionManager, {
+      target,
+      props: { hosts: mockHosts, onSaveHost, onConnectHost },
+    });
+    await flushUi();
+    (target.querySelector('[data-testid="btn-add-host"]') as HTMLButtonElement).click();
+    await flushUi();
+
+    const nameInput = target.querySelector('[data-testid="input-host-name"]') as HTMLInputElement;
+    const hostInput = target.querySelector('[data-testid="input-host-address"]') as HTMLInputElement;
+    const authSelect = target.querySelector('#f-auth') as HTMLSelectElement;
+    nameInput.value = savedHost.name;
+    nameInput.dispatchEvent(new Event('input'));
+    hostInput.value = savedHost.host;
+    hostInput.dispatchEvent(new Event('input'));
+    authSelect.value = 'password';
+    authSelect.dispatchEvent(new Event('change'));
+    await flushUi();
+    const passwordInput = target.querySelector('[data-testid="input-host-password"]') as HTMLInputElement;
+    passwordInput.value = 'temporary-test-secret';
+    passwordInput.dispatchEvent(new Event('input'));
+
+    (target.querySelector('.modal-form') as HTMLFormElement).dispatchEvent(new Event('submit'));
+    await flushUi();
+
+    expect(onSaveHost).toHaveBeenCalledTimes(1);
+    expect(setCredentials).toHaveBeenCalledWith(expect.objectContaining({
+      hostId: savedHost.id,
+      password: 'temporary-test-secret',
+    }));
+    expect(onConnectHost).toHaveBeenCalledWith(savedHost);
+    expect(onSaveHost.mock.invocationCallOrder[0]).toBeLessThan(setCredentials.mock.invocationCallOrder[0]!);
+    expect(setCredentials.mock.invocationCallOrder[0]).toBeLessThan(onConnectHost.mock.invocationCallOrder[0]!);
+    expect(target.querySelector('[role="dialog"]')).toBeNull();
+
+    unmount(component);
+  });
+
+  it('keeps the dialog open with a precise error while clearing plaintext after keyring storage', async () => {
+    const savedHost: HostItem = {
+      ...mockHosts[1]!,
+      id: 'unreachable-host-01',
+      name: 'unreachable-host-01',
+      authMethod: 'password',
+      isDemo: false,
+    };
+    const onSaveHost = vi.fn().mockResolvedValue(savedHost);
+    const onConnectHost = vi.fn().mockResolvedValue({
+      sessionId: 'sess-error-01',
+      hostId: savedHost.id,
+      hostName: savedHost.name,
+      status: 'error',
+      connectedAtUtc: null,
+      lastActivityUtc: 1700000000,
+      errorMessage: '目标端口拒绝连接',
+      isDemo: false,
+    });
+    vi.spyOn(tauriClient, 'setHostCredentials').mockResolvedValue({
+      hostId: savedHost.id,
+      hasPassword: true,
+      hasPrivateKey: false,
+      hasPassphrase: false,
+      keyPath: null,
+    });
+
+    const component = mount(ConnectionManager, {
+      target,
+      props: { hosts: mockHosts, onSaveHost, onConnectHost },
+    });
+    await flushUi();
+    (target.querySelector('[data-testid="btn-add-host"]') as HTMLButtonElement).click();
+    await flushUi();
+
+    const nameInput = target.querySelector('[data-testid="input-host-name"]') as HTMLInputElement;
+    const hostInput = target.querySelector('[data-testid="input-host-address"]') as HTMLInputElement;
+    const authSelect = target.querySelector('#f-auth') as HTMLSelectElement;
+    nameInput.value = savedHost.name;
+    nameInput.dispatchEvent(new Event('input'));
+    hostInput.value = savedHost.host;
+    hostInput.dispatchEvent(new Event('input'));
+    authSelect.value = 'password';
+    authSelect.dispatchEvent(new Event('change'));
+    await flushUi();
+    const passwordInput = target.querySelector('[data-testid="input-host-password"]') as HTMLInputElement;
+    passwordInput.value = 'temporary-test-secret';
+    passwordInput.dispatchEvent(new Event('input'));
+
+    (target.querySelector('.modal-form') as HTMLFormElement).dispatchEvent(new Event('submit'));
+    await flushUi();
+
+    expect(target.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(target.querySelector('[role="alert"]')?.textContent).toContain('连接失败：目标端口拒绝连接');
+    expect((target.querySelector('[data-testid="input-host-password"]') as HTMLInputElement).value).toBe('');
+    expect(target.textContent).toContain('已配置安全密码');
+
+    unmount(component);
+  });
+
+  it('exposes an explicit host-list collapse control', async () => {
+    const onCollapse = vi.fn();
+    const component = mount(ConnectionManager, {
+      target,
+      props: { hosts: mockHosts, onCollapse },
+    });
+
+    await flushUi();
+    (target.querySelector('[data-testid="btn-collapse-hosts"]') as HTMLButtonElement).click();
+    expect(onCollapse).toHaveBeenCalledTimes(1);
+    unmount(component);
+  });
+});

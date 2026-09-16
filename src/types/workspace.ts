@@ -1,0 +1,273 @@
+//! Workspace, session, terminal, and AI assistant presentation types.
+
+export type HostProtocol = 'SSH' | 'RDP' | 'Serial' | 'TIL';
+export type AuthMethod = 'password' | 'key_file' | 'agent';
+
+export interface HostItem {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  protocol: HostProtocol;
+  os: string;
+  latencyMs: number;
+  group: string;
+  isFavorite: boolean;
+  status?: 'online' | 'offline';
+  username?: string;
+  authMethod?: AuthMethod;
+  keyPath?: string | null;
+  isDemo?: boolean;
+  notes?: string;
+}
+
+export interface HostCredentialStatus {
+  hostId: string;
+  hasPassword: boolean;
+  hasPrivateKey: boolean;
+  hasPassphrase: boolean;
+  keyPath?: string | null;
+}
+
+export interface SetHostCredentialPayload {
+  hostId: string;
+  password?: string | null;
+  privateKey?: string | null;
+  passphrase?: string | null;
+  keyPath?: string | null;
+  clearPassword?: boolean;
+  clearPrivateKey?: boolean;
+  clearPassphrase?: boolean;
+}
+
+export type SessionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
+
+export interface HostKeyChallengeSummary {
+  challengeId: string;
+  hostId: string;
+  host: string;
+  port: number;
+  fingerprint: string;
+  keyType: string;
+  expiresAtUtc: number;
+}
+
+export interface SessionInfo {
+  sessionId: string;
+  hostId: string;
+  hostName: string;
+  status: SessionStatus;
+  connectedAtUtc?: number | null;
+  lastActivityUtc: number;
+  errorMessage?: string | null;
+  isDemo: boolean;
+  pendingHostKeyChallenge?: HostKeyChallengeSummary | null;
+}
+
+export type TerminalLineType = 'input' | 'output' | 'error' | 'system';
+
+export interface TerminalLine {
+  lineType: TerminalLineType;
+  content: string;
+  timestampUtc: number;
+}
+
+export interface TerminalOutputChunk {
+  sessionId: string;
+  lines: TerminalLine[];
+  activePrompt: string;
+}
+
+export type TerminalOutputKind = 'stdout' | 'stderr' | 'system' | 'error';
+
+export interface TerminalOutputEvent {
+  sessionId: string;
+  generation: number;
+  sequence: number;
+  kind: TerminalOutputKind;
+  dataBase64: string;
+  text: string;
+  timestampUtc: number;
+}
+
+export type TerminalLifecycleState =
+  | 'connecting'
+  | 'connected'
+  | 'first_trust_required'
+  | 'host_key_changed'
+  | 'disconnected'
+  | 'eof'
+  | 'exit'
+  | 'error';
+
+export interface TerminalStateEvent {
+  sessionId: string;
+  generation: number;
+  sequence?: number;
+  state: TerminalLifecycleState;
+  exitStatus?: number | null;
+  errorMessage?: string | null;
+  timestampUtc: number;
+}
+
+export interface SftpFileItem {
+  name: string;
+  isDirectory: boolean;
+  size: string;
+  permissions: string;
+  modifiedAt: string;
+}
+
+export interface TransferQueueItem {
+  id: string;
+  filename: string;
+  progressPercent: number;
+  speed: string;
+  status: 'transferring' | 'paused' | 'completed';
+}
+
+export interface PortForwardRule {
+  id: string;
+  name: string;
+  localPort: number;
+  remoteHost: string;
+  remotePort: number;
+  status: 'active' | 'paused' | string;
+  bytesTransferred?: number;
+  type?: string;
+  remoteTarget?: string;
+  desc?: string;
+}
+
+export interface HostProcessItem {
+  pid: number;
+  user: string;
+  cpu: string;
+  mem: string;
+  status?: string;
+  command: string;
+}
+
+export interface DockerContainerItem {
+  id: string;
+  name: string;
+  image: string;
+  status: string;
+  ports: string;
+}
+
+export interface CronTaskItem {
+  schedule: string;
+  command: string;
+  source: string;
+}
+
+export interface KnownHostRecord {
+  host: string;
+  port: number;
+  keyType: string;
+  fingerprint: string;
+  trustedAtUtc: number;
+}
+
+export interface HostKeyVerificationResult {
+  status: 'trusted' | 'first_trust_required' | 'host_key_changed';
+  host: string;
+  port: number;
+  keyType?: string;
+  fingerprint?: string;
+  expectedFingerprint?: string;
+  presentedFingerprint?: string;
+}
+
+export interface ProposedOperation {
+  proposalId?: string;
+  digest?: string;
+  hostId: string;
+  sessionId?: string;
+  capability?: string;
+  capabilityType?: 'service_control' | 'service_inspect' | 'file_read';
+  target?: string;
+  action?: 'start' | 'stop' | 'restart' | 'reload';
+  command: string;
+  summary: string;
+  risk: 'low' | 'medium' | 'high' | 'critical';
+  requiresConfirmation?: boolean;
+  expiresAtUtc?: number;
+}
+
+export interface AiChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  checklist?: Array<{ text: string; completed: boolean }>;
+  evidence?: string[];
+  proposedOperation?: ProposedOperation;
+  createdAtUtc?: number;
+}
+
+export interface AiTokenEvent {
+  requestId: string;
+  conversationId?: string;
+  sequence: number;
+  providerId?: string;
+  modelId?: string;
+  delta: string;
+  timestamp: number;
+}
+
+export interface AiStateEvent {
+  requestId: string;
+  conversationId: string;
+  state: 'started' | 'streaming' | 'completed' | 'cancelled' | 'error';
+  providerId: string;
+  modelId: string;
+  finishReason?: string | null;
+  error?: string | null;
+  proposal?: ProposedOperation | null;
+  timestamp: number;
+}
+
+export type ProviderStatus = 'unconfigured' | 'ready' | 'testing' | 'error' | 'connected' | 'pending';
+
+export interface AiProviderConfig {
+  id: string;
+  name: string;
+  protocol: string;
+  baseUrl: string;
+  model?: string;
+  hasApiKey?: boolean;
+  keyMasked: string;
+  status: ProviderStatus;
+  timeoutSecs?: number;
+  isDefault: boolean;
+}
+
+export interface AppSettings {
+  /**
+   * @deprecated Non-authoritative legacy setting kept for persistence compatibility.
+   * Security policy and execution mode are governed authoritatively by the native SecurityBroker
+   * (via SecurityPolicySummary) and must NOT be used for security decisions, UI mode displays,
+   * or mode toggling.
+   */
+  executionMode: string;
+  defaultAiProviderId: string | null;
+  terminalFontSize: number;
+  terminalScrollbackLines: number;
+  autoRedactContext: boolean;
+  maxContextBytes: number;
+}
+
+export interface AuditEventItem {
+  sequence: number;
+  timestampUtc: number;
+  eventType: string;
+  hostId: string;
+  sessionId: string;
+  proposalDigest?: string | null;
+  decision: string;
+  detailCode: string;
+  detailSummary: string;
+  previousEventHash: string;
+  eventHash: string;
+}

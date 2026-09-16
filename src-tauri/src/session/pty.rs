@@ -1,0 +1,452 @@
+//! Real SSH PTY session actor, bounded event streaming, and generation lifecycle.
+//!
+//! Enforces Security and Stability Invariants:
+//! 1. One dedicated async actor task per active non-demo SSH session channel.
+//! 2. Exclusively owns the russh channel; external callers send typed commands over a bounded mpsc channel.
+//! 3. Output streams with monotonically increasing sequence numbers and per-session isolation.
+//! 4. Bounded queue limits and explicit backpressure handling; no unbounded output buffers.
+//! 5. Terminal ANSI bytes preserved for xterm rendering; never passed to AI prompt paths.
+//! 6. Single lifecycle termination event and generation guards preventing stale tasks from mutating newer reconnects.
+
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+pub const EVENT_TERMINAL_OUTPUT: &str = "shellaxon://terminal-output";
+pub const EVENT_TERMINAL_STATE: &str = "shellaxon://terminal-state";
+
+pub const MAX_TERMINAL_CHUNK_BYTES: usize = 16384; // 16 KiB chunk boundary
+pub const PTY_COMMAND_QUEUE_LIMIT: usize = 256;
+pub const MIN_TERMINAL_COLS: u16 = 1;
+pub const MAX_TERMINAL_COLS: u16 = 1000;
+pub const MIN_TERMINAL_ROWS: u16 = 1;
+pub const MAX_TERMINAL_ROWS: u16 = 1000;
+pub const DEFAULT_TERMINAL_TYPE: &str = "xterm-256color";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalOutputKind {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalOutputEvent {
+    pub session_id: String,
+    pub generation: u64,
+    pub sequence: u64,
+    pub kind: TerminalOutputKind,
+    /// Base64-encoded raw bytes for lossless ANSI and UTF-8 multibyte rendering
+    pub data_base64: String,
+    /// Lossy UTF-8 string representation for diagnostic logs
+    pub text: String,
+    pub timestamp_utc: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalLifecycleState {
+    Connecting,
+    Connected,
+    Disconnected,
+    Eof,
+    Exit,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalStateEvent {
+    pub session_id: String,
+    pub generation: u64,
+    pub sequence: u64,
+    pub state: TerminalLifecycleState,
+    pub exit_status: Option<u32>,
+    pub error_message: Option<String>,
+    pub timestamp_utc: i64,
+}
+
+#[derive(Debug)]
+pub enum PtyCommand {
+    Input { bytes: Vec<u8> },
+    Resize { cols: u16, rows: u16 },
+    Close,
+}
+
+/// Abstract sink for emitting terminal events to Tauri webview or test collectors.
+pub trait TerminalEventSink: Send + Sync {
+    fn emit_output(&self, event: &TerminalOutputEvent) -> Result<(), String>;
+    fn emit_state(&self, event: &TerminalStateEvent) -> Result<(), String>;
+}
+
+/// Thread-safe in-memory sink for unit testing and headless validation.
+#[derive(Default, Clone)]
+pub struct InMemoryEventSink {
+    output_events: Arc<std::sync::Mutex<Vec<TerminalOutputEvent>>>,
+    state_events: Arc<std::sync::Mutex<Vec<TerminalStateEvent>>>,
+}
+
+impl InMemoryEventSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn output_events(&self) -> Vec<TerminalOutputEvent> {
+        self.output_events.lock().unwrap().clone()
+    }
+
+    pub fn state_events(&self) -> Vec<TerminalStateEvent> {
+        self.state_events.lock().unwrap().clone()
+    }
+
+    pub fn clear(&self) {
+        self.output_events.lock().unwrap().clear();
+        self.state_events.lock().unwrap().clear();
+    }
+}
+
+impl TerminalEventSink for InMemoryEventSink {
+    fn emit_output(&self, event: &TerminalOutputEvent) -> Result<(), String> {
+        self.output_events.lock().unwrap().push(event.clone());
+        Ok(())
+    }
+
+    fn emit_state(&self, event: &TerminalStateEvent) -> Result<(), String> {
+        self.state_events.lock().unwrap().push(event.clone());
+        Ok(())
+    }
+}
+
+/// Bounded control handle to an active PTY session actor.
+#[derive(Clone)]
+pub struct PtySessionHandle {
+    pub session_id: String,
+    pub generation: u64,
+    pub sender: mpsc::Sender<PtyCommand>,
+    pub cancel_token: Arc<AtomicBool>,
+}
+
+impl PtySessionHandle {
+    pub fn send_input(&self, bytes: Vec<u8>) -> Result<(), String> {
+        if self.cancel_token.load(Ordering::SeqCst) {
+            return Err("终端会话已被取消".to_string());
+        }
+        self.sender
+            .try_send(PtyCommand::Input { bytes })
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => {
+                    "终端输入队列已满 (Backpressure limit reached)".to_string()
+                }
+                mpsc::error::TrySendError::Closed(_) => "终端控制通道已关闭".to_string(),
+            })
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+        if !(MIN_TERMINAL_COLS..=MAX_TERMINAL_COLS).contains(&cols)
+            || !(MIN_TERMINAL_ROWS..=MAX_TERMINAL_ROWS).contains(&rows)
+        {
+            return Err(format!(
+                "终端行列数超出安全范围 (cols: {}-{}, rows: {}-{})",
+                MIN_TERMINAL_COLS, MAX_TERMINAL_COLS, MIN_TERMINAL_ROWS, MAX_TERMINAL_ROWS
+            ));
+        }
+        self.sender
+            .try_send(PtyCommand::Resize { cols, rows })
+            .map_err(|e| format!("无法发送终端窗口变更: {}", e))
+    }
+
+    pub fn close(&self) -> Result<(), String> {
+        self.cancel_token.store(true, Ordering::SeqCst);
+        let _ = self.sender.try_send(PtyCommand::Close);
+        Ok(())
+    }
+}
+
+/// Runs the single PTY actor task that exclusively owns the russh channel.
+pub async fn run_pty_actor<F>(
+    session_id: String,
+    generation: u64,
+    mut channel: russh::Channel<russh::client::Msg>,
+    mut cmd_rx: mpsc::Receiver<PtyCommand>,
+    cancel_token: Arc<AtomicBool>,
+    event_sink: Arc<dyn TerminalEventSink>,
+    on_close_callback: F,
+) where
+    F: Fn(&str, u64, &str) + Send + Sync + 'static,
+{
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+
+    let mut sequence: u64 = 0;
+    let mut close_reason = "normal_exit".to_string();
+    let mut exit_status_code: Option<u32> = None;
+
+    loop {
+        if cancel_token.load(Ordering::SeqCst) {
+            close_reason = "cancelled_by_user".to_string();
+            break;
+        }
+
+        tokio::select! {
+            biased;
+
+            // Priority: handle cancellation signal
+            _ = async {
+                while !cancel_token.load(Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            } => {
+                close_reason = "cancelled_by_user".to_string();
+                break;
+            }
+
+            // Local control command: raw stdin bytes, resize, close
+            cmd_opt = cmd_rx.recv() => {
+                match cmd_opt {
+                    Some(PtyCommand::Input { bytes }) => {
+                        if let Err(e) = channel.data(&bytes[..]).await {
+                            close_reason = format!("channel_data_error: {}", e);
+                            break;
+                        }
+                    }
+                    Some(PtyCommand::Resize { cols, rows }) => {
+                        let validated_cols = cols.clamp(MIN_TERMINAL_COLS, MAX_TERMINAL_COLS) as u32;
+                        let validated_rows = rows.clamp(MIN_TERMINAL_ROWS, MAX_TERMINAL_ROWS) as u32;
+                        let _ = channel.window_change(validated_cols, validated_rows, 0, 0).await;
+                    }
+                    Some(PtyCommand::Close) => {
+                        close_reason = "closed_by_command".to_string();
+                        let _ = channel.eof().await;
+                        break;
+                    }
+                    None => {
+                        close_reason = "command_sender_dropped".to_string();
+                        break;
+                    }
+                }
+            }
+
+            // Remote SSH channel message: stdout, stderr/extended, exit status, EOF, close
+            msg_opt = channel.wait() => {
+                match msg_opt {
+                    Some(russh::ChannelMsg::Data { data }) => {
+                        let mut overflow = false;
+                        for chunk in data.chunks(MAX_TERMINAL_CHUNK_BYTES) {
+                            sequence += 1;
+                            let data_base64 = STANDARD.encode(chunk);
+                            let text = String::from_utf8_lossy(chunk).to_string();
+                            let event = TerminalOutputEvent {
+                                session_id: session_id.clone(),
+                                generation,
+                                sequence,
+                                kind: TerminalOutputKind::Stdout,
+                                data_base64,
+                                text,
+                                timestamp_utc: chrono::Utc::now().timestamp(),
+                            };
+                            if let Err(e) = event_sink.emit_output(&event) {
+                                close_reason = format!("event_sink_overflow_error: {}", e);
+                                overflow = true;
+                                break;
+                            }
+                        }
+                        if overflow {
+                            break;
+                        }
+                    }
+                    Some(russh::ChannelMsg::ExtendedData { data, ext: _ }) => {
+                        let mut overflow = false;
+                        for chunk in data.chunks(MAX_TERMINAL_CHUNK_BYTES) {
+                            sequence += 1;
+                            let data_base64 = STANDARD.encode(chunk);
+                            let text = String::from_utf8_lossy(chunk).to_string();
+                            let event = TerminalOutputEvent {
+                                session_id: session_id.clone(),
+                                generation,
+                                sequence,
+                                kind: TerminalOutputKind::Stderr,
+                                data_base64,
+                                text,
+                                timestamp_utc: chrono::Utc::now().timestamp(),
+                            };
+                            if let Err(e) = event_sink.emit_output(&event) {
+                                close_reason = format!("event_sink_overflow_error: {}", e);
+                                overflow = true;
+                                break;
+                            }
+                        }
+                        if overflow {
+                            break;
+                        }
+                    }
+                    Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
+                        exit_status_code = Some(exit_status);
+                        sequence += 1;
+                        let event = TerminalStateEvent {
+                            session_id: session_id.clone(),
+                            generation,
+                            sequence,
+                            state: TerminalLifecycleState::Exit,
+                            exit_status: Some(exit_status),
+                            error_message: None,
+                            timestamp_utc: chrono::Utc::now().timestamp(),
+                        };
+                        let _ = event_sink.emit_state(&event);
+                    }
+                    Some(russh::ChannelMsg::Eof) => {
+                        sequence += 1;
+                        let event = TerminalStateEvent {
+                            session_id: session_id.clone(),
+                            generation,
+                            sequence,
+                            state: TerminalLifecycleState::Eof,
+                            exit_status: exit_status_code,
+                            error_message: None,
+                            timestamp_utc: chrono::Utc::now().timestamp(),
+                        };
+                        let _ = event_sink.emit_state(&event);
+                    }
+                    Some(russh::ChannelMsg::Close) => {
+                        close_reason = "remote_channel_closed".to_string();
+                        break;
+                    }
+                    None => {
+                        close_reason = "channel_stream_ended".to_string();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Emit exactly one Disconnected lifecycle event upon actor termination
+    sequence += 1;
+    let final_state_event = TerminalStateEvent {
+        session_id: session_id.clone(),
+        generation,
+        sequence,
+        state: TerminalLifecycleState::Disconnected,
+        exit_status: exit_status_code,
+        error_message: if close_reason == "normal_exit"
+            || close_reason == "closed_by_command"
+            || close_reason == "remote_channel_closed"
+            || close_reason == "cancelled_by_user"
+        {
+            None
+        } else {
+            Some(close_reason.clone())
+        },
+        timestamp_utc: chrono::Utc::now().timestamp(),
+    };
+    let _ = event_sink.emit_state(&final_state_event);
+
+    // Call on_close callback: guarantees only current generation mutates state
+    on_close_callback(&session_id, generation, &close_reason);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_event_serialization_contract() {
+        let out_event = TerminalOutputEvent {
+            session_id: "sess-01".to_string(),
+            generation: 2,
+            sequence: 42,
+            kind: TerminalOutputKind::Stdout,
+            data_base64: "aGVsbG8=".to_string(),
+            text: "hello".to_string(),
+            timestamp_utc: 1700000000,
+        };
+        let json = serde_json::to_string(&out_event).expect("serialize");
+        assert!(json.contains("\"sessionId\":\"sess-01\""));
+        assert!(json.contains("\"generation\":2"));
+        assert!(json.contains("\"sequence\":42"));
+        assert!(json.contains("\"kind\":\"stdout\""));
+        assert!(json.contains("\"dataBase64\":\"aGVsbG8=\""));
+        assert!(json.contains("\"text\":\"hello\""));
+        assert!(json.contains("\"timestampUtc\":1700000000"));
+
+        let state_event = TerminalStateEvent {
+            session_id: "sess-01".to_string(),
+            generation: 2,
+            sequence: 43,
+            state: TerminalLifecycleState::Disconnected,
+            exit_status: Some(0),
+            error_message: None,
+            timestamp_utc: 1700000001,
+        };
+        let s_json = serde_json::to_string(&state_event).expect("serialize");
+        assert!(s_json.contains("\"sessionId\":\"sess-01\""));
+        assert!(s_json.contains("\"state\":\"disconnected\""));
+        assert!(s_json.contains("\"exitStatus\":0"));
+    }
+
+    #[test]
+    fn test_pty_session_handle_backpressure_and_validation() {
+        let (tx, _rx) = mpsc::channel(2);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let handle = PtySessionHandle {
+            session_id: "sess-bp".to_string(),
+            generation: 1,
+            sender: tx,
+            cancel_token: cancel.clone(),
+        };
+
+        // Two successful sends fill the channel capacity of 2
+        assert!(handle.send_input(b"echo 1\n".to_vec()).is_ok());
+        assert!(handle.send_input(b"echo 2\n".to_vec()).is_ok());
+
+        // Third send must trigger backpressure error deterministically
+        let err = handle.send_input(b"echo 3\n".to_vec());
+        assert!(err.is_err());
+        assert!(err.unwrap_err().contains("Backpressure limit reached"));
+
+        // Invalid resize bounds must be rejected
+        assert!(handle.resize(0, 24).is_err());
+        assert!(handle.resize(80, 0).is_err());
+        assert!(handle.resize(1001, 24).is_err());
+        assert!(handle.resize(80, 1001).is_err());
+
+        // Cancellation prevents further inputs
+        cancel.store(true, Ordering::SeqCst);
+        let cancel_err = handle.send_input(b"ls\n".to_vec());
+        assert!(cancel_err.is_err());
+        assert!(cancel_err.unwrap_err().contains("已被取消"));
+    }
+
+    #[test]
+    fn test_in_memory_event_sink_isolation() {
+        let sink = InMemoryEventSink::new();
+        let ev1 = TerminalOutputEvent {
+            session_id: "sess-A".to_string(),
+            generation: 1,
+            sequence: 1,
+            kind: TerminalOutputKind::Stdout,
+            data_base64: "YWJj".to_string(),
+            text: "abc".to_string(),
+            timestamp_utc: 100,
+        };
+        let ev2 = TerminalOutputEvent {
+            session_id: "sess-B".to_string(),
+            generation: 1,
+            sequence: 1,
+            kind: TerminalOutputKind::Stdout,
+            data_base64: "eHl6".to_string(),
+            text: "xyz".to_string(),
+            timestamp_utc: 101,
+        };
+
+        sink.emit_output(&ev1).unwrap();
+        sink.emit_output(&ev2).unwrap();
+
+        let outs = sink.output_events();
+        assert_eq!(outs.len(), 2);
+        assert_eq!(outs[0].session_id, "sess-A");
+        assert_eq!(outs[1].session_id, "sess-B");
+    }
+}

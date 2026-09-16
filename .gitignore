@@ -1,0 +1,73 @@
+# JavaScript dependencies and frontend build output
+node_modules/
+dist/
+dist-ssr/
+.svelte-kit/
+.vite/
+.vitest/
+coverage/
+.nyc_output/
+*.tsbuildinfo
+
+# Rust and Tauri generated output
+src-tauri/target/
+src-tauri/gen/
+
+# Package-manager caches
+.npm-cache/
+.pnpm-store/
+.yarn/
+
+# Test and browser automation artifacts
+.playwright-cli/
+output/
+test-results/
+playwright-report/
+blob-report/
+
+# Local agent, hook, and bootstrap state
+.agy-worker-state/
+.agy-orchestration/
+.codex/
+.codex-minimal-staging/
+.hook-config-validation/
+.workbuddy-ai/
+.tooling/
+.agents/
+docs/worker-prompts/
+
+# Environment files, credentials, and private keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.ppk
+*.kdbx
+
+# Logs, process files, and temporary output
+*.log
+*.pid
+*.tmp
+*.temp
+*.part
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# IDE and editor-local settings
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.swp
+*.swo
+*~
+
+# Operating-system metadata
+.DS_Store
+Thumbs.db
+desktop.ini

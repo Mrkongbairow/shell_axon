@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="shieldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e1b4b" />
+      <stop offset="100%" stop-color="#0f172a" />
+    </linearGradient>
+    <linearGradient id="borderGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8b5cf6" />
+      <stop offset="100%" stop-color="#14b8a6" />
+    </linearGradient>
+  </defs>
+  <!-- Background Shield -->
+  <path d="M64 8 L112 28 V68 C112 96 64 120 64 120 C64 120 16 96 16 68 V28 Z"
+        fill="url(#shieldGrad)" stroke="url(#borderGrad)" stroke-width="4" stroke-linejoin="round" />
+  <!-- Axon Inner Terminal Prompt Chevron -->
+  <polyline points="44 48 64 64 44 80"
+            fill="none" stroke="#14b8a6" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" />
+  <!-- Security Node Dot -->
+  <circle cx="80" cy="78" r="5" fill="#8b5cf6" />
+</svg>
