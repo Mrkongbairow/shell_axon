@@ -6,27 +6,49 @@
     HostCredentialStatus,
     SessionInfo,
   } from '../types/workspace';
-  import { getHostCredentialStatus, setHostCredentials } from '../services/tauriClient';
+  import {
+    getHostCredentialStatus,
+    setHostCredentials,
+    listHostGroups,
+    createHostGroup,
+    renameHostGroup,
+    deleteHostGroup,
+    type HostGroup,
+  } from '../services/tauriClient';
 
   interface Props {
     hosts: HostItem[];
+    /**
+     * True while the initial native host read is in flight. Lets the panel show
+     * an honest loading state instead of "no hosts", which would be wrong.
+     */
+    isLoadingHosts?: boolean;
     selectedHostId?: string;
     onSelectHost?: (host: HostItem) => void;
     onSaveHost?: (host: Partial<HostItem> & { name: string; host: string }) => Promise<HostItem | void> | void;
     onConnectHost?: (host: HostItem) => Promise<SessionInfo | void> | void;
     onDeleteHost?: (hostId: string) => Promise<void> | void;
     onToggleFavorite?: (hostId: string) => Promise<void> | void;
+    /**
+     * Called after a group rename/delete. The native side has already re-pointed the
+     * member hosts, so the caller must refresh its host list to match.
+     */
+    onGroupsChanged?: () => Promise<void> | void;
     onCollapse?: () => void;
   }
 
   let {
     hosts,
-    selectedHostId = 'web-prod-01',
+    isLoadingHosts = false,
+    // No default host id: a default would select a host that does not exist in a
+    // real workspace, and would reference a fixture host by name.
+    selectedHostId = '',
     onSelectHost,
     onSaveHost,
     onConnectHost,
     onDeleteHost,
     onToggleFavorite,
+    onGroupsChanged,
     onCollapse,
   }: Props = $props();
 
@@ -64,7 +86,14 @@
   let isLoadingCreds = $state(false);
   let formError = $state<string | null>(null);
   let isSubmitting = $state(false);
-  let customGroups = $state<string[]>([]);
+  /**
+   * Persisted groups.
+   *
+   * These used to live only in component state, so an empty group vanished on
+   * reload and could never be renamed or deleted.
+   */
+  let hostGroups = $state<HostGroup[]>([]);
+  let groupLoadError = $state<string | null>(null);
   let isCreatingGroup = $state(false);
   let newGroupName = $state('');
   let groupError = $state<string | null>(null);
@@ -90,11 +119,27 @@
 
   const groups = $derived(() => {
     const set = new Set<string>(['未分组']);
+    for (const group of hostGroups) set.add(group.name);
+    // A host may still name a group that no longer exists. Showing it keeps that
+    // host reachable instead of hiding it in a group the UI does not render.
     for (const h of hosts) {
       if (h.group) set.add(h.group);
     }
-    for (const group of customGroups) set.add(group);
     return Array.from(set);
+  });
+
+  async function reloadHostGroups() {
+    groupLoadError = null;
+    try {
+      hostGroups = await listHostGroups();
+    } catch (err) {
+      hostGroups = [];
+      groupLoadError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  $effect(() => {
+    void reloadHostGroups();
   });
 
   function openGroupCreator() {
@@ -109,29 +154,86 @@
     isCreatingGroup = false;
   }
 
-  function createGroup() {
+  /**
+   * Creates a group through the native store.
+   *
+   * Rust is the authority for normalisation and uniqueness, so the same name cannot
+   * be accepted here and rejected there (or vice versa).
+   */
+  async function createGroup() {
     const name = newGroupName.trim().replace(/\s+/g, ' ');
+    groupError = null;
+
     if (!name) {
       groupError = '请输入分组名称';
       return;
     }
-    if (name.length > 64) {
-      groupError = '分组名称不能超过 64 个字符';
-      return;
+
+    try {
+      const created = await createHostGroup(name);
+      await reloadHostGroups();
+      expandedGroups[created.name] = true;
+      formGroup = created.name;
+      closeGroupCreator();
+    } catch (err) {
+      groupError = err instanceof Error ? err.message : String(err);
     }
-    if (/[\u0000-\u001f\u007f]/.test(name)) {
-      groupError = '分组名称不能包含控制字符';
-      return;
+  }
+
+  /**
+   * Renames a group. The native side also re-points its member hosts, so the group
+   * does not silently empty itself.
+   */
+  async function renameGroup(groupName: string) {
+    const target = hostGroups.find((g) => g.name === groupName);
+    if (!target) return;
+
+    const next = prompt('重命名分组', groupName);
+    if (next === null) return;
+
+    groupError = null;
+    try {
+      const renamed = await renameHostGroup(target.id, next);
+      await reloadHostGroups();
+      formGroup = renamed.name;
+      await onGroupsChanged?.();
+    } catch (err) {
+      groupError = err instanceof Error ? err.message : String(err);
     }
-    if (groups().some((group) => group.toLocaleLowerCase() === name.toLocaleLowerCase())) {
-      groupError = '该分组已存在';
+  }
+
+  /**
+   * Deletes a group.
+   *
+   * A group that still holds hosts asks where they should go; it never deletes or
+   * silently orphans them.
+   */
+  async function deleteGroup(groupName: string) {
+    const target = hostGroups.find((g) => g.name === groupName);
+    if (!target) return;
+
+    const memberCount = hosts.filter((h) => h.group === groupName).length;
+    let moveHostsTo: string | undefined;
+
+    if (memberCount > 0) {
+      const answer = prompt(
+        `分组「${groupName}」下仍有 ${memberCount} 台主机。\n请输入要移动到哪个分组（留空表示移入「未分组」，取消则不删除）：`,
+        ''
+      );
+      if (answer === null) return;
+      moveHostsTo = answer.trim();
+    } else if (!confirm(`确定删除空分组「${groupName}」吗？此操作不可恢复。`)) {
       return;
     }
 
-    customGroups = [...customGroups, name];
-    expandedGroups[name] = true;
-    formGroup = name;
-    closeGroupCreator();
+    groupError = null;
+    try {
+      await deleteHostGroup(target.id, moveHostsTo);
+      await reloadHostGroups();
+      await onGroupsChanged?.();
+    } catch (err) {
+      groupError = err instanceof Error ? err.message : String(err);
+    }
   }
 
   function hostsByGroup(group: string) {
@@ -415,12 +517,19 @@
   </div>
 
   <div class="host-groups-container" role="region" aria-label="主机列表">
-    {#if filteredHosts.length === 0}
+    {#if isLoadingHosts}
+      <div class="empty-state" data-testid="hosts-loading">
+        <p class="empty-title">正在读取主机列表…</p>
+        <p class="empty-desc">从本机凭据与配置存储加载已保存的主机。</p>
+      </div>
+    {:else if filteredHosts.length === 0}
       <div class="empty-state">
         <p class="empty-title">未找到匹配的主机</p>
         <p class="empty-desc">
           {#if searchQuery}
             尝试调整搜索关键词
+          {:else if hosts.length === 0}
+            还没有保存任何主机。点击下方按钮添加第一台主机。
           {:else}
             点击右上角 + 按钮添加第一台主机
           {/if}
@@ -452,6 +561,28 @@
               <span class="group-name">{group}</span>
               <span class="group-count">{groupHosts.length}</span>
             </button>
+
+            <!-- Rename and delete act on the persisted group entity, not on a
+                 frontend list. Only real groups can be changed; the implicit
+                 ungrouped bucket is not one. -->
+            {#if hostGroups.some((g) => g.name === group)}
+              <div class="group-actions">
+                <button
+                  class="group-action"
+                  title="重命名分组"
+                  aria-label={`重命名分组 ${group}`}
+                  onclick={() => renameGroup(group)}
+                  data-testid={`btn-rename-group-${group}`}
+                >✎</button>
+                <button
+                  class="group-action danger"
+                  title="删除分组"
+                  aria-label={`删除分组 ${group}`}
+                  onclick={() => deleteGroup(group)}
+                  data-testid={`btn-delete-group-${group}`}
+                >✕</button>
+              </div>
+            {/if}
 
             {#if expandedGroups[group] !== false}
               <div class="host-list">
@@ -615,11 +746,27 @@
         <div class="form-grid-2">
           <div class="form-row">
             <label for="f-proto">连接协议</label>
-            <select id="f-proto" bind:value={formProtocol}>
+            <!--
+              Only implemented protocols are offered.
+
+              Listing RDP/Serial/TIL as disabled entries still fills the form with
+              options the user can never pick, which invites the question of why they
+              are there at all. They are hidden instead — except when an existing
+              record already uses one, in which case the option is rendered so that
+              record stays editable and visibly flagged rather than silently
+              rewritten to SSH.
+            -->
+            <select id="f-proto" bind:value={formProtocol} data-testid="select-host-protocol">
               <option value="SSH">SSH</option>
-              <option value="RDP" disabled>RDP（尚未接入）</option>
-              <option value="Serial" disabled>Serial（尚未接入）</option>
-              <option value="TIL" disabled>TIL 本地终端（尚未接入）</option>
+              {#if formProtocol === 'RDP'}
+                <option value="RDP">RDP（尚未接入，仅用于保留此现有配置）</option>
+              {/if}
+              {#if formProtocol === 'Serial'}
+                <option value="Serial">Serial（尚未接入，仅用于保留此现有配置）</option>
+              {/if}
+              {#if formProtocol === 'TIL'}
+                <option value="TIL">TIL 本地终端（尚未接入，仅用于保留此现有配置）</option>
+              {/if}
             </select>
           </div>
 
@@ -1014,6 +1161,34 @@
   .group-name {
     flex: 1;
     text-align: left;
+  }
+
+  .group-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    margin-left: auto;
+    padding-right: 6px;
+  }
+
+  .group-action {
+    font-size: 11px;
+    line-height: 1;
+    padding: 2px 4px;
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    border-radius: var(--radius-sm);
+  }
+
+  .group-action:hover {
+    color: var(--text-primary);
+    background: var(--bg-surface-hover);
+  }
+
+  .group-action.danger:hover {
+    color: var(--status-red);
   }
 
   .group-count {

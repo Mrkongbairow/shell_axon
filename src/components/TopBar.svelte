@@ -62,15 +62,20 @@
       <span class="logo-text">AI SSH</span>
     </div>
 
-    <div class="workspace-dropdown">
+    <!--
+      A plain label, not a control.
+
+      This previously rendered a chevron, which reads as "click to switch
+      workspace". Multi-workspace switching is not implemented, so the affordance
+      is gone: an indicator that promises a menu and delivers nothing is worse than
+      no indicator.
+    -->
+    <div class="workspace-label" title="当前工作区（多工作区切换尚未实现）">
       <svg class="icon user-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
         <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
         <circle cx="12" cy="7" r="4" />
       </svg>
       <span class="workspace-name">{activeWorkspace}</span>
-      <svg class="chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
-        <polyline points="6 9 12 15 18 9" />
-      </svg>
     </div>
   </div>
 
@@ -173,7 +178,7 @@
     font-weight: bold;
   }
 
-  .workspace-dropdown {
+  .workspace-label {
     display: flex;
     align-items: center;
     gap: 6px;
@@ -183,12 +188,8 @@
     border-radius: var(--radius-sm);
     color: var(--text-secondary);
     font-size: 12px;
-    cursor: pointer;
-  }
-
-  .workspace-dropdown:hover {
-    color: var(--text-primary);
-    border-color: var(--border-strong);
+    /* No pointer cursor: this is a label, not a control. */
+    cursor: default;
   }
 
   .search-section {
