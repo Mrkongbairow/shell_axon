@@ -175,6 +175,22 @@ pub struct PtyOutputSinks {
     pub ring: crate::session::output_ring::TerminalOutputStore,
 }
 
+/// Whether a PTY actor close reason must be surfaced as an error.
+///
+/// A reason is benign when the session ended the way it was asked to, or when
+/// the remote reported a process exit status. `channel_stream_ended` is the
+/// ordinary outcome of a clean shell `exit`: sshd tears the session down after
+/// the shell exits and may never send an explicit channel `Close`, so it must
+/// not be reported as an error once an exit status has been observed. A silent
+/// end with no exit status remains an error.
+pub(crate) fn close_reason_is_benign(close_reason: &str, exit_status: Option<u32>) -> bool {
+    match close_reason {
+        "normal_exit" | "closed_by_command" | "remote_channel_closed" | "cancelled_by_user" => true,
+        "channel_stream_ended" => exit_status.is_some(),
+        _ => false,
+    }
+}
+
 /// Runs the single PTY actor task that exclusively owns the russh channel.
 ///
 /// `sinks.ring` receives the same raw bytes that are streamed to the renderer,
@@ -353,11 +369,7 @@ pub async fn run_pty_actor<F>(
         sequence,
         state: TerminalLifecycleState::Disconnected,
         exit_status: exit_status_code,
-        error_message: if close_reason == "normal_exit"
-            || close_reason == "closed_by_command"
-            || close_reason == "remote_channel_closed"
-            || close_reason == "cancelled_by_user"
-        {
+        error_message: if close_reason_is_benign(&close_reason, exit_status_code) {
             None
         } else {
             Some(close_reason.clone())
@@ -471,5 +483,31 @@ mod tests {
         assert_eq!(outs.len(), 2);
         assert_eq!(outs[0].session_id, "sess-A");
         assert_eq!(outs[1].session_id, "sess-B");
+    }
+
+    /// A clean shell `exit` must not be reported as an error.
+    ///
+    /// This is the Docker-free regression guard for the end-to-end finding that
+    /// `exit` produced a `Disconnected` event with `exit_status: Some(0)` but a
+    /// non-null `error_message`.
+    #[test]
+    fn close_reason_benign_classification() {
+        // Expected terminations are never errors.
+        assert!(close_reason_is_benign("normal_exit", None));
+        assert!(close_reason_is_benign("closed_by_command", None));
+        assert!(close_reason_is_benign("remote_channel_closed", None));
+        assert!(close_reason_is_benign("cancelled_by_user", None));
+
+        // A stream that ends after the remote reported an exit status is a clean
+        // exit, even without an explicit channel Close.
+        assert!(close_reason_is_benign("channel_stream_ended", Some(0)));
+        assert!(close_reason_is_benign("channel_stream_ended", Some(130)));
+
+        // A silent end with no exit status is still a real error.
+        assert!(!close_reason_is_benign("channel_stream_ended", None));
+
+        // Genuine faults stay errors regardless of exit status.
+        assert!(!close_reason_is_benign("channel_data_error: boom", Some(0)));
+        assert!(!close_reason_is_benign("command_sender_dropped", None));
     }
 }
