@@ -43,15 +43,24 @@ fn default_true() -> bool {
     true
 }
 
+/// Visibility default for panels that start collapsed.
+///
+/// The default workspace is the host list plus the terminal; the AI and SFTP
+/// panels are expanded on demand. Used both by `Default` and by the serde
+/// fallback so the two definitions of "the default" cannot drift apart.
+fn default_false() -> bool {
+    false
+}
+
 /// Which panels are visible and how large they are.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkspaceLayout {
     #[serde(default = "default_true")]
     pub host_panel_visible: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_false")]
     pub sftp_panel_visible: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_false")]
     pub ai_panel_visible: bool,
     #[serde(default = "default_true")]
     pub demo_log_visible: bool,
@@ -68,8 +77,8 @@ impl Default for WorkspaceLayout {
     fn default() -> Self {
         Self {
             host_panel_visible: true,
-            sftp_panel_visible: true,
-            ai_panel_visible: true,
+            sftp_panel_visible: false,
+            ai_panel_visible: false,
             demo_log_visible: true,
             host_panel_width: default_host_panel_width(),
             ai_panel_width: default_ai_panel_width(),
@@ -154,13 +163,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_show_every_panel_at_sane_sizes() {
+    fn defaults_show_only_hosts_and_terminal_at_sane_sizes() {
         let layout = WorkspaceLayout::default();
+        // The default workspace is the host list plus the terminal. The AI and
+        // SFTP panels start collapsed and are expanded on demand, so the default
+        // visibility is asserted explicitly: a regression that quietly re-enables
+        // them would otherwise leave the suite green.
+        assert!(
+            layout.host_panel_visible,
+            "the host list is visible by default"
+        );
+        assert!(
+            !layout.ai_panel_visible,
+            "the AI panel starts collapsed by default"
+        );
+        assert!(
+            !layout.sftp_panel_visible,
+            "the SFTP panel starts collapsed by default"
+        );
         assert!(layout.has_any_visible_panel());
         assert_eq!(
             layout,
             layout.clone().clamped(),
             "defaults must already be in range"
+        );
+    }
+
+    #[test]
+    fn a_layout_file_missing_visibility_fields_falls_back_to_the_default() {
+        // A hand-edited or older layout file may omit the visibility flags. The
+        // serde fallback must agree with `Default` — hosts visible, AI and SFTP
+        // collapsed — or the two definitions of "the default" could drift apart.
+        let layout: WorkspaceLayout =
+            serde_json::from_str(r#"{"hostPanelVisible": true}"#).expect("deserialize");
+        assert!(layout.host_panel_visible);
+        assert!(
+            !layout.ai_panel_visible,
+            "a missing aiPanelVisible must fall back to collapsed"
+        );
+        assert!(
+            !layout.sftp_panel_visible,
+            "a missing sftpPanelVisible must fall back to collapsed"
         );
     }
 
