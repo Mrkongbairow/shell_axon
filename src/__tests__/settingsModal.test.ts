@@ -442,6 +442,278 @@ describe('SettingsModal Security Policies, Provider Management & Audit Chain', (
     unmount(component);
   });
 
+  it('pulls the provider model list natively and fills the default model from it', async () => {
+    const spy = vi
+      .spyOn(tauriClient, 'fetchAiProviderModels')
+      .mockResolvedValue(['gpt-4o', 'gpt-4o-mini']);
+
+    const component = mount(SettingsModal, {
+      target,
+      props: { isOpen: true, onClose: vi.fn() },
+    });
+    await flushUi();
+
+    const providersTab = target.querySelector('[data-testid="tab-providers"]') as HTMLButtonElement;
+    providersTab.click();
+    await flushUi();
+
+    const addBtn = target.querySelector('[data-testid="btn-add-provider"]') as HTMLButtonElement;
+    addBtn.click();
+    await flushUi();
+
+    const typeSelect = target.querySelector('[data-testid="select-provider-type"]') as HTMLSelectElement;
+    typeSelect.value = 'openai';
+    typeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    const fetchBtn = target.querySelector('[data-testid="btn-fetch-models"]') as HTMLButtonElement;
+    expect(fetchBtn).not.toBeNull();
+    expect(fetchBtn.disabled).toBe(false);
+    fetchBtn.click();
+    await flushUi();
+
+    // The list is requested for the provider currently being edited.
+    expect(spy).toHaveBeenCalledWith('openai');
+
+    const list = target.querySelector('[data-testid="model-list"]');
+    expect(list).not.toBeNull();
+    expect(list?.textContent).toContain('gpt-4o-mini');
+
+    // Selecting a model fills the default-model field.
+    const chip = Array.from(target.querySelectorAll('.model-chip')).find(
+      (c) => c.textContent?.trim() === 'gpt-4o-mini'
+    ) as HTMLButtonElement;
+    chip.click();
+    await flushUi();
+
+    const modelInput = target.querySelector('#p-model') as HTMLInputElement;
+    expect(modelInput.value).toBe('gpt-4o-mini');
+
+    spy.mockRestore();
+    unmount(component);
+  });
+
+  it('reports why the model list could not be pulled instead of showing a stale list', async () => {
+    const spy = vi
+      .spyOn(tauriClient, 'fetchAiProviderModels')
+      .mockRejectedValue(new Error('拉取模型列表失败 (HTTP 401/403): API 密钥无效或未获授权。'));
+
+    const component = mount(SettingsModal, {
+      target,
+      props: { isOpen: true, onClose: vi.fn() },
+    });
+    await flushUi();
+
+    const providersTab = target.querySelector('[data-testid="tab-providers"]') as HTMLButtonElement;
+    providersTab.click();
+    await flushUi();
+
+    const addBtn = target.querySelector('[data-testid="btn-add-provider"]') as HTMLButtonElement;
+    addBtn.click();
+    await flushUi();
+
+    const typeSelect = target.querySelector('[data-testid="select-provider-type"]') as HTMLSelectElement;
+    typeSelect.value = 'openai';
+    typeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    const fetchBtn = target.querySelector('[data-testid="btn-fetch-models"]') as HTMLButtonElement;
+    fetchBtn.click();
+    await flushUi();
+
+    const errorBanner = target.querySelector('[data-testid="model-fetch-error"]');
+    expect(errorBanner).not.toBeNull();
+    expect(errorBanner?.textContent).toContain('401/403');
+    // No fabricated list is shown on failure.
+    expect(target.querySelector('[data-testid="model-list"]')).toBeNull();
+
+    spy.mockRestore();
+    unmount(component);
+  });
+
+  it('sends the generation parameters on save instead of silently dropping them', async () => {
+    const saveSpy = vi
+      .spyOn(tauriClient, 'saveAiProvider')
+      .mockResolvedValue({} as unknown as Awaited<ReturnType<typeof tauriClient.saveAiProvider>>);
+
+    const component = mount(SettingsModal, {
+      target,
+      props: { isOpen: true, onClose: vi.fn() },
+    });
+    await flushUi();
+
+    const providersTab = target.querySelector('[data-testid="tab-providers"]') as HTMLButtonElement;
+    providersTab.click();
+    await flushUi();
+
+    const addBtn = target.querySelector('[data-testid="btn-add-provider"]') as HTMLButtonElement;
+    addBtn.click();
+    await flushUi();
+
+    const typeSelect = target.querySelector('[data-testid="select-provider-type"]') as HTMLSelectElement;
+    typeSelect.value = 'openai';
+    typeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    // The form must actually offer the parameters; without them the backend values
+    // can never be changed by a user.
+    const tempInput = target.querySelector('[data-testid="input-temperature"]') as HTMLInputElement;
+    const tokensInput = target.querySelector('[data-testid="input-max-tokens"]') as HTMLInputElement;
+    const retriesInput = target.querySelector('[data-testid="input-max-retries"]') as HTMLInputElement;
+    const streamBox = target.querySelector('[data-testid="checkbox-stream"]') as HTMLInputElement;
+    expect(tempInput).not.toBeNull();
+    expect(tokensInput).not.toBeNull();
+    expect(retriesInput).not.toBeNull();
+    expect(streamBox).not.toBeNull();
+
+    tempInput.value = '1.2';
+    tempInput.dispatchEvent(new Event('input'));
+    tokensInput.value = '4096';
+    tokensInput.dispatchEvent(new Event('input'));
+    retriesInput.value = '2';
+    retriesInput.dispatchEvent(new Event('input'));
+
+    const urlInput = target.querySelector('#p-url') as HTMLInputElement;
+    urlInput.value = 'https://api.openai.com/v1';
+    urlInput.dispatchEvent(new Event('input'));
+
+    const form = target.querySelector('.modal-form') as HTMLFormElement;
+    form.dispatchEvent(new Event('submit'));
+    await flushUi();
+
+    expect(saveSpy).toHaveBeenCalled();
+    const payload = saveSpy.mock.calls[0]?.[0] as { generation?: Record<string, unknown> };
+    // The parameters travel with the config; omitting them would let the native
+    // default win and silently discard the user's choice.
+    expect(payload?.generation?.temperature).toBeCloseTo(1.2);
+    expect(payload?.generation?.maxTokens).toBe(4096);
+    expect(payload?.generation?.maxRetries).toBe(2);
+    expect(payload?.generation?.stream).toBe(true);
+
+    saveSpy.mockRestore();
+    unmount(component);
+  });
+
+  it('exports a configuration bundle and shows it without any credential', async () => {
+    const exportSpy = vi.spyOn(tauriClient, 'exportConfiguration').mockResolvedValue({
+      filenameSuggestion: 'shellaxon-config-1.json',
+      json: '{"formatVersion":1,"omittedSecretFields":["ai_provider_api_keys"]}',
+      sizeBytes: 58,
+    });
+
+    const component = mount(SettingsModal, {
+      target,
+      props: { isOpen: true, onClose: vi.fn() },
+    });
+    await flushUi();
+
+    (target.querySelector('[data-testid="tab-audit-log"]') as HTMLButtonElement).click();
+    await flushUi();
+
+    (target.querySelector('[data-testid="btn-export-config"]') as HTMLButtonElement).click();
+    await flushUi();
+
+    const result = target.querySelector('[data-testid="export-result"]');
+    expect(result).not.toBeNull();
+    expect(result?.textContent).toContain('shellaxon-config-1.json');
+    // The panel states that credentials are omitted, so the user is not left
+    // assuming a backup is complete.
+    expect(target.textContent).toContain('不包含任何 API Key');
+    // A textarea carries its content in `value`, not as a text node.
+    const exportedText = result?.querySelector('textarea') as HTMLTextAreaElement;
+    expect(exportedText.value).toContain('omittedSecretFields');
+
+    exportSpy.mockRestore();
+    unmount(component);
+  });
+
+  it('imports with the selected mode and reports what was applied', async () => {
+    const importSpy = vi.spyOn(tauriClient, 'importConfiguration').mockResolvedValue({
+      mode: 'replace',
+      hostsAdded: 2,
+      hostsUpdated: 1,
+      hostsRemoved: 3,
+      groupsAdded: 0,
+      groupsUpdated: 0,
+      groupsRemoved: 1,
+      providersAdded: 0,
+      providersUpdated: 1,
+      providersRemoved: 0,
+      settingsApplied: true,
+      layoutApplied: true,
+      credentialsRequired: ['deepseek'],
+    });
+
+    const component = mount(SettingsModal, {
+      target,
+      props: { isOpen: true, onClose: vi.fn() },
+    });
+    await flushUi();
+
+    (target.querySelector('[data-testid="tab-audit-log"]') as HTMLButtonElement).click();
+    await flushUi();
+
+    const textarea = target.querySelector('[data-testid="input-import-text"]') as HTMLTextAreaElement;
+    textarea.value = '{"formatVersion":1}';
+    textarea.dispatchEvent(new Event('input'));
+
+    // Choose replace explicitly: the two modes differ destructively.
+    const replaceRadio = target.querySelector('[data-testid="radio-import-replace"]') as HTMLInputElement;
+    replaceRadio.checked = true;
+    replaceRadio.dispatchEvent(new Event('change'));
+    await flushUi();
+
+    (target.querySelector('[data-testid="btn-import-config"]') as HTMLButtonElement).click();
+    await flushUi();
+
+    expect(importSpy).toHaveBeenCalledWith('{"formatVersion":1}', 'replace');
+
+    const outcome = target.querySelector('[data-testid="import-result"]');
+    expect(outcome).not.toBeNull();
+    expect(outcome?.textContent).toContain('替换');
+    // The removal counts are shown, not hidden: replace deletes data.
+    expect(outcome?.textContent).toContain('-3');
+
+    // Credentials that the file could not carry are called out.
+    const required = target.querySelector('[data-testid="import-credentials-required"]');
+    expect(required).not.toBeNull();
+    expect(required?.textContent).toContain('deepseek');
+
+    importSpy.mockRestore();
+    unmount(component);
+  });
+
+  it('reports an import failure instead of leaving the user unsure', async () => {
+    const importSpy = vi
+      .spyOn(tauriClient, 'importConfiguration')
+      .mockRejectedValue(new Error('配置文件解析失败: expected value at line 1 column 1'));
+
+    const component = mount(SettingsModal, {
+      target,
+      props: { isOpen: true, onClose: vi.fn() },
+    });
+    await flushUi();
+
+    (target.querySelector('[data-testid="tab-audit-log"]') as HTMLButtonElement).click();
+    await flushUi();
+
+    const textarea = target.querySelector('[data-testid="input-import-text"]') as HTMLTextAreaElement;
+    textarea.value = 'not json';
+    textarea.dispatchEvent(new Event('input'));
+    await flushUi();
+
+    (target.querySelector('[data-testid="btn-import-config"]') as HTMLButtonElement).click();
+    await flushUi();
+
+    const error = target.querySelector('[data-testid="import-error"]');
+    expect(error).not.toBeNull();
+    expect(error?.textContent).toContain('解析失败');
+    expect(target.querySelector('[data-testid="import-result"]')).toBeNull();
+
+    importSpy.mockRestore();
+    unmount(component);
+  });
+
   it('runs audit chain integrity verification and displays valid hash chain status', async () => {
     const handleClose = vi.fn();
     const component = mount(SettingsModal, {
@@ -466,7 +738,14 @@ describe('SettingsModal Security Policies, Provider Management & Audit Chain', (
     const statusBadge = target.querySelector('.audit-status-badge');
     expect(statusBadge).not.toBeNull();
     expect(statusBadge?.classList.contains('valid')).toBe(true);
-    expect(statusBadge?.textContent).toContain('审计链校验通过');
+    // Deliberately worded as *internal* consistency: a chain with its tail cut off
+    // still verifies against itself, so this must not read as "the log is complete".
+    expect(statusBadge?.textContent).toContain('审计链内部校验通过');
+
+    // The completeness check is reported separately, because it is a different claim.
+    const integrityBadge = target.querySelector('[data-testid="audit-integrity"]');
+    expect(integrityBadge).not.toBeNull();
+    expect(integrityBadge?.textContent).toContain('完整性');
 
     // Direct backend client check
     const verifyRes = await verifyAuditLog();

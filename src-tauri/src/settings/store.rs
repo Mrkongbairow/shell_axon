@@ -28,6 +28,12 @@ impl Default for SettingsStore {
     }
 }
 
+/// Maximum number of configured AI providers.
+///
+/// The authoritative registry has eight entries, so this is generous. It exists so a
+/// caller cannot grow the provider map without bound.
+pub const MAX_PROVIDERS: usize = 32;
+
 impl SettingsStore {
     pub fn new(secret_store: Arc<dyn SecretStore>, storage: Option<StorageManager>) -> Self {
         let mut store = Self {
@@ -237,6 +243,7 @@ impl SettingsStore {
                     status,
                     timeout_secs: 30,
                     is_default: is_def,
+                    generation: crate::settings::model::GenerationParams::default(),
                 },
             );
             // INVARIANT: Do NOT write any placeholder secrets or bindings to secret_store!
@@ -382,6 +389,12 @@ impl SettingsStore {
         let trimmed_id = config.id.trim();
         if trimmed_id.is_empty() {
             return Err("提供商 ID 不能为空".to_string());
+        }
+
+        // The cap applies to new providers only; updating an existing one must keep
+        // working once the map is full.
+        if !self.providers.contains_key(trimmed_id) && self.providers.len() >= MAX_PROVIDERS {
+            return Err(format!("AI 提供商数量已达上限 ({})", MAX_PROVIDERS));
         }
 
         validate_provider_id(trimmed_id)?;

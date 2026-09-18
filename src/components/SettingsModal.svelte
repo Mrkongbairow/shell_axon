@@ -6,10 +6,19 @@
     saveAiProvider,
     deleteAiProvider,
     testAiProvider,
+    fetchAiProviderModels,
+    listKnownHosts,
+    removeKnownHost,
+    exportConfiguration,
+    importConfiguration,
+    type KnownHostEntry,
+    type ImportMode,
+    type ImportOutcome,
     getAppSettings,
     saveAppSettings,
     getAuditEvents,
     verifyAuditLog,
+    type AuditVerification,
     previewContextRedaction,
   } from '../services/tauriClient';
   import type { SecurityPolicySummary, RedactionResult } from '../types/security';
@@ -29,7 +38,7 @@
   let providers = $state<AiProviderConfig[]>([]);
   let appSettings = $state<AppSettings | null>(null);
   let auditEvents = $state<AuditEventItem[]>([]);
-  let auditVerifyResult = $state<{ isValid: boolean; totalEvents: number; errorMessage?: string | null } | null>(null);
+  let auditVerifyResult = $state<AuditVerification | null>(null);
 
   // Provider Form State
   interface AuthoritativeProviderDef {
@@ -126,6 +135,13 @@
   let providerFormModel = $state('deepseek-chat');
   let providerFormKey = $state('');
   let providerFormTimeout = $state(30);
+  // Generation parameters. The bounds below mirror the Rust validation; the native
+  // side is still the authority, so a value edited past the bounds is rejected on
+  // save rather than silently clamped.
+  let providerFormTemperature = $state(0.3);
+  let providerFormMaxTokens = $state(2048);
+  let providerFormStream = $state(true);
+  let providerFormMaxRetries = $state(0);
   let providerFormDefault = $state(false);
   let providerFormError = $state<string | null>(null);
 
@@ -178,6 +194,10 @@
     }
     providerFormKey = '';
     providerFormTimeout = 30;
+    providerFormTemperature = 0.3;
+    providerFormMaxTokens = 2048;
+    providerFormStream = true;
+    providerFormMaxRetries = 0;
     providerFormDefault = false;
     providerFormError = null;
     isEditingProvider = true;
@@ -204,6 +224,10 @@
     providerFormModel = p.model ?? 'deepseek-chat';
     providerFormKey = ''; // Keep secret field empty unless updating
     providerFormTimeout = p.timeoutSecs ?? 30;
+    providerFormTemperature = p.generation?.temperature ?? 0.3;
+    providerFormMaxTokens = p.generation?.maxTokens ?? 2048;
+    providerFormStream = p.generation?.stream ?? true;
+    providerFormMaxRetries = p.generation?.maxRetries ?? 0;
     providerFormDefault = p.isDefault;
     providerFormError = null;
     isEditingProvider = true;
@@ -290,6 +314,12 @@
           model,
           timeoutSecs: Number(providerFormTimeout),
           isDefault: providerFormDefault,
+          generation: {
+            temperature: Number(providerFormTemperature),
+            maxTokens: Number(providerFormMaxTokens),
+            stream: providerFormStream,
+            maxRetries: Number(providerFormMaxRetries),
+          },
         },
         authDef.requiresKey ? (providerFormKey.trim() || undefined) : undefined
       );
@@ -308,6 +338,11 @@
     }
   }
 
+  /** Model ids pulled from the provider, if the user asked for them. */
+  let availableModels = $state<string[]>([]);
+  let fetchingModelsForId = $state<string | null>(null);
+  let modelFetchError = $state<string | null>(null);
+
   async function handleTestProvider(id: string) {
     testingProviderId = id;
     testResultMessage = null;
@@ -322,7 +357,161 @@
     }
   }
 
+  /**
+   * Pulls the provider's model list from the native side.
+   *
+   * The list comes from the provider itself, so it reflects what that account can
+   * actually use. On failure the panel shows why rather than leaving the previous
+   * list in place as if it were still current.
+   */
+  async function handleFetchModels(id: string) {
+    fetchingModelsForId = id;
+    modelFetchError = null;
+    try {
+      const models = await fetchAiProviderModels(id);
+      availableModels = models;
+      if (models.length === 0) {
+        modelFetchError = '提供商返回了空的模型列表。';
+      }
+    } catch (err) {
+      availableModels = [];
+      modelFetchError = err instanceof Error ? err.message : String(err);
+    } finally {
+      fetchingModelsForId = null;
+    }
+  }
+
+  // Configuration export / import
+  let exportPayload = $state<{ filename: string; json: string; sizeBytes: number } | null>(null);
+  let exportError = $state<string | null>(null);
+  let exportCopied = $state(false);
+  let importText = $state('');
+  let importMode = $state<ImportMode>('merge');
+  let importOutcome = $state<ImportOutcome | null>(null);
+  let importError = $state<string | null>(null);
+  let importBusy = $state(false);
+
+  async function handleExportConfiguration() {
+    exportError = null;
+    exportCopied = false;
+    try {
+      const result = await exportConfiguration();
+      exportPayload = {
+        filename: result.filenameSuggestion,
+        json: result.json,
+        sizeBytes: result.sizeBytes,
+      };
+    } catch (err) {
+      exportPayload = null;
+      exportError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function handleCopyExport() {
+    if (!exportPayload) return;
+    try {
+      await navigator.clipboard.writeText(exportPayload.json);
+      exportCopied = true;
+    } catch {
+      // Clipboard access can be denied; the textarea is selectable either way.
+      exportCopied = false;
+    }
+  }
+
+  function handleDownloadExport() {
+    if (!exportPayload) return;
+    const blob = new Blob([exportPayload.json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = exportPayload.filename;
+    anchor.click();
+    URL.revokeObjectURL(url);
+  }
+
+  /**
+   * Reads a user-selected file.
+   *
+   * The file is chosen explicitly through the file input, so this grants no general
+   * filesystem access to the renderer — only the one file the user picked.
+   */
+  async function handleImportFile(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    importError = null;
+    try {
+      importText = await file.text();
+    } catch (err) {
+      importError = err instanceof Error ? err.message : String(err);
+    } finally {
+      // Allow re-selecting the same file.
+      input.value = '';
+    }
+  }
+
+  async function handleImportConfiguration() {
+    importError = null;
+    importOutcome = null;
+    if (!importText.trim()) {
+      importError = '请先选择配置文件或粘贴配置内容';
+      return;
+    }
+    importBusy = true;
+    try {
+      importOutcome = await importConfiguration(importText, importMode);
+      // The import changed hosts, groups and providers, so refresh what is on screen.
+      providers = await listAiProviders();
+      await reloadKnownHosts();
+    } catch (err) {
+      importError = err instanceof Error ? err.message : String(err);
+    } finally {
+      importBusy = false;
+    }
+  }
+
+  /** Pinned SSH host keys, loaded on demand. */
+  let knownHosts = $state<KnownHostEntry[]>([]);
+  let knownHostsError = $state<string | null>(null);
+  let knownHostsLoading = $state(false);
+
+  async function reloadKnownHosts() {
+    knownHostsLoading = true;
+    knownHostsError = null;
+    try {
+      knownHosts = await listKnownHosts();
+    } catch (err) {
+      knownHosts = [];
+      knownHostsError = err instanceof Error ? err.message : String(err);
+    } finally {
+      knownHostsLoading = false;
+    }
+  }
+
+  /**
+   * Un-pins a host key.
+   *
+   * The native side shows a dialog naming the endpoint and fingerprint. A
+   * cancellation surfaces here as an error, so the list is only refreshed when the
+   * removal actually happened.
+   */
+  async function handleRemoveKnownHost(entry: KnownHostEntry) {
+    knownHostsError = null;
+    try {
+      await removeKnownHost(entry.host, entry.port);
+      await reloadKnownHosts();
+    } catch (err) {
+      knownHostsError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  function formatUtc(seconds: number): string {
+    if (!seconds) return '—';
+    return new Date(seconds * 1000).toISOString().replace('T', ' ').slice(0, 19);
+  }
+
   async function handleVerifyAudit() {
+    void reloadKnownHosts();
     auditVerifyResult = await verifyAuditLog();
     auditEvents = await getAuditEvents();
   }
@@ -684,6 +873,25 @@
                 <div class="model-params-grid">
                   <div class="form-row"><label for="p-model">默认模型</label><input id="p-model" type="text" bind:value={providerFormModel} required /></div>
                   <div class="form-row"><label for="p-timeout">请求超时（秒）</label><input id="p-timeout" type="number" min="5" max="300" bind:value={providerFormTimeout} /></div>
+                  <div class="form-row">
+                    <label for="p-temperature">温度 (0 ~ 2)</label>
+                    <input id="p-temperature" type="number" step="0.1" min="0" max="2" bind:value={providerFormTemperature} data-testid="input-temperature" />
+                  </div>
+                  <div class="form-row">
+                    <label for="p-max-tokens">最大输出 Token (1 ~ 128000)</label>
+                    <input id="p-max-tokens" type="number" min="1" max="128000" bind:value={providerFormMaxTokens} data-testid="input-max-tokens" />
+                  </div>
+                  <div class="form-row">
+                    <label for="p-retries">传输失败重试次数 (0 ~ 5)</label>
+                    <input id="p-retries" type="number" min="0" max="5" bind:value={providerFormMaxRetries} data-testid="input-max-retries" />
+                  </div>
+                  <div class="form-row">
+                    <label for="p-stream">流式响应</label>
+                    <label class="inline-check">
+                      <input id="p-stream" type="checkbox" bind:checked={providerFormStream} data-testid="checkbox-stream" />
+                      <span>逐字返回；关闭后长回答会一次性到达</span>
+                    </label>
+                  </div>
                 </div>
 
                 <label class="default-check"><input type="checkbox" bind:checked={providerFormDefault} /> 设为当前工作区默认服务商</label>
@@ -692,11 +900,37 @@
                   <div class="test-banner" class:error={!testResultMessage.success}>{testResultMessage.text}</div>
                 {/if}
 
+                {#if modelFetchError}
+                  <div class="test-banner error" role="alert" data-testid="model-fetch-error">{modelFetchError}</div>
+                {/if}
+
+                {#if availableModels.length > 0}
+                  <div class="model-picker" data-testid="model-list">
+                    <span class="field-label">从提供商拉取的可用模型（点击填入默认模型）</span>
+                    <div class="model-chips">
+                      {#each availableModels as model (model)}
+                        <button
+                          type="button"
+                          class="model-chip"
+                          onclick={() => (providerFormModel = model)}
+                        >{model}</button>
+                      {/each}
+                    </div>
+                  </div>
+                {/if}
+
                 <div class="provider-form-actions">
                   {#if isEditingExisting && providerFormId}
                     <button type="button" class="action-link danger" onclick={() => handleDeleteProvider(providerFormId!)}>删除配置</button>
                   {/if}
                   <span></span>
+                  <button
+                    type="button"
+                    class="action-link"
+                    onclick={() => providerFormId && handleFetchModels(providerFormId)}
+                    disabled={!providerFormId || fetchingModelsForId === providerFormId}
+                    data-testid="btn-fetch-models"
+                  >{fetchingModelsForId === providerFormId ? '拉取中…' : '拉取模型列表'}</button>
                   <button type="button" class="action-link test-action" onclick={() => providerFormId && handleTestProvider(providerFormId)} disabled={!providerFormId || testingProviderId === providerFormId}>{testingProviderId === providerFormId ? '测试中…' : '测试连接'}</button>
                   <button type="submit" class="btn-save">保存配置</button>
                 </div>
@@ -799,6 +1033,160 @@
           </div>
         {:else}
           <div class="section-block">
+            <!-- Pinned host keys. Read-only audit plus a confirmed un-pin; there is
+                 no way to silently re-trust a changed key. -->
+            <div class="section-header-row">
+              <div>
+                <h3 class="subsection-title">已固定的 SSH 主机密钥</h3>
+                <p class="section-intro">
+                  首次连接时固定的主机公钥指纹。删除后该端点将被视为首次连接，
+                  需重新确认指纹；删除操作会经过原生对话框并显示端点与指纹。
+                </p>
+              </div>
+              <button class="btn-verify-audit" onclick={reloadKnownHosts} data-testid="btn-reload-known-hosts">
+                {knownHostsLoading ? '读取中…' : '读取主机密钥'}
+              </button>
+            </div>
+
+            {#if knownHostsError}
+              <div class="form-error" role="alert" data-testid="known-hosts-error">{knownHostsError}</div>
+            {/if}
+
+            {#if knownHosts.length > 0}
+              <div class="audit-table-wrap" data-testid="known-hosts-table">
+                <table class="audit-table">
+                  <thead>
+                    <tr>
+                      <th>端点</th>
+                      <th>算法</th>
+                      <th>指纹 (SHA-256)</th>
+                      <th>首次固定</th>
+                      <th>最近验证</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {#each knownHosts as entry (`${entry.host}:${entry.port}:${entry.keyType}`)}
+                      <tr>
+                        <td class="mono">{entry.host}:{entry.port}</td>
+                        <td class="mono">{entry.keyType}</td>
+                        <td class="mono fingerprint-cell">{entry.fingerprintSha256}</td>
+                        <td class="mono">{formatUtc(entry.firstSeenUtc)}</td>
+                        <td class="mono">{formatUtc(entry.lastVerifiedUtc)}</td>
+                        <td>
+                          <button
+                            class="action-link danger"
+                            onclick={() => handleRemoveKnownHost(entry)}
+                            data-testid={`btn-remove-known-host-${entry.host}-${entry.port}`}
+                          >删除固定</button>
+                        </td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            {:else if !knownHostsLoading && !knownHostsError}
+              <div class="form-hint">尚未固定任何主机密钥，或尚未读取。</div>
+            {/if}
+
+            <!-- Configuration export / import. The export never contains a
+                 credential, and an import can never supply one. -->
+            <div class="section-header-row">
+              <div>
+                <h3 class="subsection-title">配置导出与导入</h3>
+                <p class="section-intro">
+                  导出内容包含主机、分组、AI 提供商配置、偏好设置与布局，
+                  <strong>不包含任何 API Key、密码、私钥或 passphrase</strong>。
+                  导入后需要重新输入凭据。
+                </p>
+              </div>
+              <button
+                class="btn-verify-audit"
+                onclick={handleExportConfiguration}
+                data-testid="btn-export-config"
+              >导出配置</button>
+            </div>
+
+            {#if exportError}
+              <div class="form-error" role="alert" data-testid="export-error">{exportError}</div>
+            {/if}
+
+            {#if exportPayload}
+              <div class="portable-box" data-testid="export-result">
+                <div class="portable-head">
+                  <span class="mono">{exportPayload.filename}</span>
+                  <span class="portable-size">{exportPayload.sizeBytes} 字节</span>
+                  <button class="action-link" onclick={handleCopyExport} data-testid="btn-copy-export">
+                    {exportCopied ? '已复制' : '复制'}
+                  </button>
+                  <button class="action-link" onclick={handleDownloadExport} data-testid="btn-download-export">
+                    下载
+                  </button>
+                </div>
+                <textarea class="portable-textarea" readonly rows="6">{exportPayload.json}</textarea>
+              </div>
+            {/if}
+
+            <div class="portable-box">
+              <div class="portable-head">
+                <span>导入配置</span>
+                <input
+                  type="file"
+                  accept="application/json,.json"
+                  onchange={handleImportFile}
+                  data-testid="input-import-file"
+                />
+              </div>
+
+              <div class="import-modes">
+                <label class="inline-check">
+                  <input type="radio" name="import-mode" value="merge"
+                    bind:group={importMode} data-testid="radio-import-merge" />
+                  <span>合并：只新增与更新，<strong>不删除</strong>文件中未提及的数据</span>
+                </label>
+                <label class="inline-check">
+                  <input type="radio" name="import-mode" value="replace"
+                    bind:group={importMode} data-testid="radio-import-replace" />
+                  <span>替换：删除文件中未提及的主机、分组与提供商（<strong>含其凭据</strong>）</span>
+                </label>
+              </div>
+
+              <textarea
+                class="portable-textarea"
+                rows="6"
+                placeholder="选择文件，或在此粘贴配置内容"
+                bind:value={importText}
+                data-testid="input-import-text"
+              ></textarea>
+
+              <div class="portable-actions">
+                <button
+                  class="action-link"
+                  onclick={handleImportConfiguration}
+                  disabled={importBusy}
+                  data-testid="btn-import-config"
+                >{importBusy ? '导入中…' : '导入配置'}</button>
+              </div>
+
+              {#if importError}
+                <div class="form-error" role="alert" data-testid="import-error">{importError}</div>
+              {/if}
+
+              {#if importOutcome}
+                <div class="form-hint" data-testid="import-result">
+                  导入完成（{importOutcome.mode === 'replace' ? '替换' : '合并'}）：
+                  主机 +{importOutcome.hostsAdded}/~{importOutcome.hostsUpdated}/-{importOutcome.hostsRemoved}，
+                  分组 +{importOutcome.groupsAdded}/~{importOutcome.groupsUpdated}/-{importOutcome.groupsRemoved}，
+                  提供商 +{importOutcome.providersAdded}/~{importOutcome.providersUpdated}/-{importOutcome.providersRemoved}
+                </div>
+                {#if importOutcome.credentialsRequired.length > 0}
+                  <div class="form-error" data-testid="import-credentials-required">
+                    以下提供商需要重新输入凭据（导出文件不包含密钥）：{importOutcome.credentialsRequired.join('、')}
+                  </div>
+                {/if}
+              {/if}
+            </div>
+
             <div class="section-header-row">
               <div>
                 <h3 class="subsection-title">防篡改追加式审计哈希链</h3>
@@ -814,9 +1202,28 @@
             {#if auditVerifyResult}
               <div class="audit-status-badge" class:valid={auditVerifyResult.isValid} class:invalid={!auditVerifyResult.isValid}>
                 {#if auditVerifyResult.isValid}
-                  <span>✔ 审计链校验通过：共 {auditVerifyResult.totalEvents} 条事件链接完整，无中间篡改</span>
+                  <span>✔ 审计链内部校验通过：共 {auditVerifyResult.totalEvents} 条事件链接完整</span>
                 {:else}
                   <span>✖ 审计链损坏：{auditVerifyResult.errorMessage}</span>
+                {/if}
+              </div>
+
+              <!--
+                Internal consistency and completeness are different claims. A chain
+                with its tail cut off still verifies against itself, so "链完整"
+                above must not be read as "日志完整". The checkpoint comparison is
+                the part that can see truncation or replacement.
+              -->
+              <div
+                class="audit-status-badge"
+                class:valid={auditVerifyResult.integrityTrustworthy}
+                class:invalid={!auditVerifyResult.integrityTrustworthy}
+                data-testid="audit-integrity"
+              >
+                {#if auditVerifyResult.integrityTrustworthy}
+                  <span>✔ 完整性：{auditVerifyResult.integritySummary ?? '未评估'}</span>
+                {:else}
+                  <span>⚠ 完整性：{auditVerifyResult.integritySummary ?? '尚未评估审计链完整性'}</span>
                 {/if}
               </div>
             {/if}
@@ -1145,6 +1552,74 @@
     overflow-x: auto;
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-md);
+  }
+
+  .portable-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 8px 0 14px;
+  }
+
+  .portable-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .portable-size {
+    color: var(--text-muted);
+  }
+
+  .portable-textarea {
+    width: 100%;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    padding: 6px;
+    resize: vertical;
+  }
+
+  .import-modes {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .portable-actions {
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .fingerprint-cell {
+    font-size: 10px;
+    max-width: 260px;
+    overflow-wrap: anywhere;
+  }
+
+  .form-hint {
+    font-size: 11px;
+    color: var(--text-muted);
+    margin: 6px 0 12px;
+  }
+
+  .inline-check {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .form-error {
+    font-size: 11px;
+    color: var(--status-red);
+    margin: 6px 0 12px;
   }
 
   .audit-table {
@@ -1488,6 +1963,37 @@
   .provider-rail-head,
   .provider-page-head,
   .provider-title-row,
+  .model-picker {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 8px 0;
+  }
+
+  .model-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-height: 140px;
+    overflow-y: auto;
+  }
+
+  .model-chip {
+    font-size: 11px;
+    font-family: var(--font-mono);
+    padding: 2px 8px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  .model-chip:hover {
+    color: var(--text-primary);
+    border-color: var(--accent-teal);
+  }
+
   .provider-form-actions {
     display: flex;
     align-items: center;
@@ -1495,6 +2001,37 @@
 
   .provider-rail-head,
   .provider-page-head,
+  .model-picker {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 8px 0;
+  }
+
+  .model-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-height: 140px;
+    overflow-y: auto;
+  }
+
+  .model-chip {
+    font-size: 11px;
+    font-family: var(--font-mono);
+    padding: 2px 8px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  .model-chip:hover {
+    color: var(--text-primary);
+    border-color: var(--accent-teal);
+  }
+
   .provider-form-actions {
     justify-content: space-between;
   }
@@ -1714,6 +2251,37 @@
   .default-check {
     color: var(--text-secondary);
     font-size: 10px;
+  }
+
+  .model-picker {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 8px 0;
+  }
+
+  .model-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-height: 140px;
+    overflow-y: auto;
+  }
+
+  .model-chip {
+    font-size: 11px;
+    font-family: var(--font-mono);
+    padding: 2px 8px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  .model-chip:hover {
+    color: var(--text-primary);
+    border-color: var(--accent-teal);
   }
 
   .provider-form-actions {
