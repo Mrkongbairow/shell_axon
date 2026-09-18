@@ -36,8 +36,121 @@ export function setUseMockTerminal(useMock: boolean): void {
   forceMockTerminalGlobal = useMock;
 }
 
+/**
+ * Maximum bytes retained by an adapter's diagnostic text buffer.
+ *
+ * The adapter keeps a plain-text tail of what was written so callers can inspect
+ * recent output without touching the renderer. A terminal session can stream
+ * hundreds of megabytes (a `tail -f`, a build log, `yes`), so this copy must be
+ * bounded independently of the terminal's own scrollback. When the cap is
+ * exceeded the oldest output is dropped and the most recent output is kept.
+ */
+export const MAX_ADAPTER_BUFFER_BYTES = 64 * 1024;
+
+/** UTF-8 byte length of a string, without allocating an encoded copy. */
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      // High surrogate: assume a following low surrogate (4-byte sequence).
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+/**
+ * Byte-bounded tail buffer with deterministic eviction.
+ *
+ * Eviction drops whole chunks from the front, so the retained text is always a
+ * clean suffix of the stream. A single oversized chunk is truncated from the
+ * front at a UTF-8 character boundary, never mid-codepoint.
+ *
+ * The live range is tracked with a cursor rather than `Array.prototype.shift`,
+ * which is O(n): a terminal streaming small chunks would otherwise degrade to
+ * quadratic time and stall the renderer.
+ */
+class BoundedTailBuffer {
+  private chunks: string[] = [];
+  /** Index of the first live chunk; everything before it is dead. */
+  private head = 0;
+  private bytes = 0;
+
+  constructor(private readonly maxBytes: number) {}
+
+  append(text: string): void {
+    if (!text) return;
+
+    let chunk = text;
+    let chunkBytes = utf8ByteLength(chunk);
+
+    if (chunkBytes > this.maxBytes) {
+      // Keep the tail of the oversized chunk, cut on a character boundary.
+      const dropBytes = chunkBytes - this.maxBytes;
+      let dropChars = 0;
+      let dropped = 0;
+      while (dropChars < chunk.length && dropped < dropBytes) {
+        const code = chunk.charCodeAt(dropChars);
+        if (code >= 0xd800 && code <= 0xdbff && dropChars + 1 < chunk.length) {
+          dropped += 4;
+          dropChars += 2;
+        } else if (code < 0x80) {
+          dropped += 1;
+          dropChars += 1;
+        } else if (code < 0x800) {
+          dropped += 2;
+          dropChars += 1;
+        } else {
+          dropped += 3;
+          dropChars += 1;
+        }
+      }
+      chunk = chunk.slice(dropChars);
+      chunkBytes = utf8ByteLength(chunk);
+      this.chunks = [];
+      this.head = 0;
+      this.bytes = 0;
+    }
+
+    this.chunks.push(chunk);
+    this.bytes += chunkBytes;
+
+    while (this.bytes > this.maxBytes && this.chunks.length - this.head > 1) {
+      this.bytes -= utf8ByteLength(this.chunks[this.head]!);
+      // Drop the reference so the evicted chunk can be collected.
+      this.chunks[this.head] = '';
+      this.head += 1;
+    }
+
+    // Compact once the dead prefix dominates, keeping the array proportional to
+    // the live range rather than to total bytes ever written.
+    if (this.head > 64 && this.head * 2 > this.chunks.length) {
+      this.chunks = this.chunks.slice(this.head);
+      this.head = 0;
+    }
+  }
+
+  clear(): void {
+    this.chunks = [];
+    this.head = 0;
+    this.bytes = 0;
+  }
+
+  toString(): string {
+    return this.head === 0 ? this.chunks.join('') : this.chunks.slice(this.head).join('');
+  }
+}
+
 export class MockTerminalAdapter implements ITerminalAdapter {
-  private buffer = '';
+  private buffer = new BoundedTailBuffer(MAX_ADAPTER_BUFFER_BYTES);
   private container: HTMLElement | null = null;
   private cols = 80;
   private rows = 24;
@@ -66,18 +179,18 @@ export class MockTerminalAdapter implements ITerminalAdapter {
   write(data: string | Uint8Array): void {
     if (this.disposed) return;
     const str = typeof data === 'string' ? data : this.textDecoder.decode(data);
-    this.buffer += str;
+    this.buffer.append(str);
 
     if (this.container) {
       const screenEl = this.container.querySelector('.xterm-mock-screen');
       if (screenEl) {
-        screenEl.textContent = this.buffer;
+        screenEl.textContent = this.buffer.toString();
       }
     }
   }
 
   clear(): void {
-    this.buffer = '';
+    this.buffer.clear();
     if (this.container) {
       const screenEl = this.container.querySelector('.xterm-mock-screen');
       if (screenEl) {
@@ -90,6 +203,9 @@ export class MockTerminalAdapter implements ITerminalAdapter {
     this.disposed = true;
     this.dataListeners = [];
     this.resizeListeners = [];
+    // Release the retained output rather than holding it for the lifetime of the
+    // adapter instance.
+    this.buffer.clear();
     if (this.container) {
       while (this.container.firstChild) {
         this.container.removeChild(this.container.firstChild);
@@ -144,7 +260,7 @@ export class MockTerminalAdapter implements ITerminalAdapter {
   }
 
   getBufferText(): string {
-    return this.buffer;
+    return this.buffer.toString();
   }
 
   isDisposed(): boolean {
@@ -175,7 +291,14 @@ export class XtermAdapter implements ITerminalAdapter {
   private fitAddon: FitAddon | null = null;
   private container: HTMLElement | null = null;
   private disposed = false;
-  private bufferCopy = '';
+  /**
+   * Bounded tail of what has been written, for diagnostics.
+   *
+   * This is deliberately NOT an unbounded mirror of the stream: xterm already
+   * owns the scrollback, and a session can emit hundreds of megabytes. Keeping a
+   * second unbounded copy would grow renderer memory without bound.
+   */
+  private bufferCopy = new BoundedTailBuffer(MAX_ADAPTER_BUFFER_BYTES);
   private textDecoder = new TextDecoder('utf-8', { fatal: false });
   private dataListeners: Array<(data: string) => void> = [];
   private resizeListeners: Array<(size: { cols: number; rows: number }) => void> = [];
@@ -232,14 +355,14 @@ export class XtermAdapter implements ITerminalAdapter {
   write(data: string | Uint8Array): void {
     if (this.disposed) return;
     const str = typeof data === 'string' ? data : this.textDecoder.decode(data);
-    this.bufferCopy += str;
+    this.bufferCopy.append(str);
     if (this.term) {
       this.term.write(data);
     }
   }
 
   clear(): void {
-    this.bufferCopy = '';
+    this.bufferCopy.clear();
     this.term?.clear();
   }
 
@@ -247,6 +370,8 @@ export class XtermAdapter implements ITerminalAdapter {
     this.disposed = true;
     this.dataListeners = [];
     this.resizeListeners = [];
+    // Release retained output instead of holding it until the adapter is GC'd.
+    this.bufferCopy.clear();
     try {
       this.fitAddon?.dispose();
     } catch {
@@ -302,7 +427,7 @@ export class XtermAdapter implements ITerminalAdapter {
   }
 
   getBufferText(): string {
-    return this.bufferCopy;
+    return this.bufferCopy.toString();
   }
 
   isDisposed(): boolean {

@@ -1152,6 +1152,67 @@ pub mod tests {
             Ok(true)
         }
 
+        /// Serves a real `direct-tcpip` channel by proxying to the requested
+        /// target. This is what makes a port-forward test meaningful: without it
+        /// the client could only be shown to open a channel, not to carry bytes.
+        async fn channel_open_direct_tcpip(
+            &mut self,
+            mut channel: russh::Channel<russh::server::Msg>,
+            host_to_connect: &str,
+            port_to_connect: u32,
+            _originator_address: &str,
+            _originator_port: u32,
+            _session: &mut russh::server::Session,
+        ) -> Result<bool, Self::Error> {
+            let target = format!("{host_to_connect}:{port_to_connect}");
+            let stream = match tokio::net::TcpStream::connect(&target).await {
+                Ok(s) => s,
+                Err(_) => return Ok(false),
+            };
+
+            let mut stream = stream;
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                loop {
+                    tokio::select! {
+                        msg = channel.wait() => {
+                            match msg {
+                                Some(russh::ChannelMsg::Data { data }) => {
+                                    use tokio::io::AsyncWriteExt;
+                                    if stream.write_all(&data).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(russh::ChannelMsg::Eof) | None => break,
+                                _ => {}
+                            }
+                        }
+                        read = async {
+                            use tokio::io::AsyncReadExt;
+                            let n = stream.read(&mut buf).await;
+                            (n, buf.clone())
+                        } => {
+                            let (n, data) = read;
+                            match n {
+                                Ok(0) => {
+                                    let _ = channel.eof().await;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    if channel.data(&data[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            });
+
+            Ok(true)
+        }
+
         async fn pty_request(
             &mut self,
             channel: russh::ChannelId,

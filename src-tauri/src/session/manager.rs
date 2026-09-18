@@ -72,8 +72,15 @@ pub struct SessionManager {
     transport: Arc<SshTransportHandler>,
     known_hosts: KnownHostsStore,
     sftp: Arc<SftpManager>,
-    port_forwards: Arc<std::sync::Mutex<PortForwardManager>>,
+    /// The manager owns its own internal locking, so no outer mutex is needed.
+    /// Wrapping it again would force a guard to be held across an await point.
+    port_forwards: Arc<PortForwardManager>,
     pending_host_key_challenges: Arc<std::sync::RwLock<HashMap<String, PendingHostKeyChallenge>>>,
+    /// Bounded, generation-scoped normalised output per session.
+    ///
+    /// Written by each PTY actor and read when assembling AI context, so the
+    /// exported text is the real terminal content rather than a reconstruction.
+    pty_output: crate::session::output_ring::TerminalOutputStore,
 }
 
 impl Default for SessionManager {
@@ -85,7 +92,7 @@ impl Default for SessionManager {
             secrets,
             TransportConfig::default(),
         ));
-        let mgr = Self {
+        Self {
             sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
             session_cancel_tokens: Arc::new(std::sync::RwLock::new(HashMap::new())),
             session_generations: Arc::new(std::sync::RwLock::new(HashMap::new())),
@@ -94,15 +101,18 @@ impl Default for SessionManager {
             transport,
             known_hosts,
             sftp: Arc::new(SftpManager::new()),
-            port_forwards: Arc::new(std::sync::Mutex::new(PortForwardManager::new())),
+            port_forwards: Arc::new(PortForwardManager::new()),
             pending_host_key_challenges: Arc::new(std::sync::RwLock::new(HashMap::new())),
-        };
-        mgr.load_default_fixtures();
-        mgr
+            pty_output: crate::session::output_ring::TerminalOutputStore::new(),
+        }
     }
 }
-
 impl SessionManager {
+    /// Creates an empty session manager.
+    ///
+    /// No demo session is registered. A real workspace with no connections must
+    /// report zero active sessions rather than a fabricated one, otherwise status
+    /// counters and the session list lie about the machine's state.
     pub fn try_new(
         known_hosts: KnownHostsStore,
         secret_store: Arc<dyn SecretStore>,
@@ -112,7 +122,7 @@ impl SessionManager {
             secret_store,
             TransportConfig::default(),
         ));
-        let mgr = Self {
+        Ok(Self {
             sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
             session_cancel_tokens: Arc::new(std::sync::RwLock::new(HashMap::new())),
             session_generations: Arc::new(std::sync::RwLock::new(HashMap::new())),
@@ -121,9 +131,21 @@ impl SessionManager {
             transport,
             known_hosts,
             sftp: Arc::new(SftpManager::try_new()?),
-            port_forwards: Arc::new(std::sync::Mutex::new(PortForwardManager::new())),
+            port_forwards: Arc::new(PortForwardManager::new()),
             pending_host_key_challenges: Arc::new(std::sync::RwLock::new(HashMap::new())),
-        };
+            pty_output: crate::session::output_ring::TerminalOutputStore::new(),
+        })
+    }
+
+    /// Creates a session manager pre-populated with the demo session fixture.
+    ///
+    /// Only for tests and for an explicitly requested demo session. Never call
+    /// this on the normal application startup path.
+    pub fn try_new_with_demo_fixtures(
+        known_hosts: KnownHostsStore,
+        secret_store: Arc<dyn SecretStore>,
+    ) -> Result<Self, String> {
+        let mgr = Self::try_new(known_hosts, secret_store)?;
         mgr.load_default_fixtures();
         Ok(mgr)
     }
@@ -206,6 +228,7 @@ impl SessionManager {
                     error_message: None,
                     is_demo: true,
                     pending_host_key_challenge: None,
+                    generation: 1,
                 },
                 lines,
                 host_name: default_host.to_string(),
@@ -298,6 +321,7 @@ impl SessionManager {
                 error_message: Some("连接尝试已被更新的会话代次覆盖".to_string()),
                 is_demo,
                 pending_host_key_challenge: None,
+                generation,
             };
         }
 
@@ -355,7 +379,12 @@ impl SessionManager {
                 (SessionStatus::Error, err_msg, lines, pending_summary)
             }
             ConnectionAttemptOutcome::Failed { error } => {
-                let err_str = error.to_string();
+                // A transport error wraps a third-party library error, which is untrusted
+                // text: it is shown in the terminal *and* emitted as the session's
+                // error_message, so it is scrubbed and bounded once here rather than at
+                // each of the error's construction sites.
+                let err_str =
+                    crate::security::redaction::sanitize_error_message(&error.to_string());
                 let lines = vec![TerminalLine {
                     line_type: TerminalLineType::Error,
                     content: format!("连接失败: {}", err_str),
@@ -392,6 +421,7 @@ impl SessionManager {
             error_message: error_message.clone(),
             is_demo,
             pending_host_key_challenge: pending_challenge,
+            generation,
         };
 
         {
@@ -478,6 +508,7 @@ impl SessionManager {
                         let sessions_ref = self.sessions.clone();
                         let gens_ref = self.session_generations.clone();
                         let pty_actors_ref = self.pty_actors.clone();
+                        let output_store = self.pty_output.clone();
 
                         tokio::spawn(run_pty_actor(
                             session_id.clone(),
@@ -485,15 +516,23 @@ impl SessionManager {
                             channel,
                             cmd_rx,
                             cancel_token.clone(),
-                            sink.clone(),
+                            crate::session::pty::PtyOutputSinks {
+                                events: sink.clone(),
+                                ring: output_store,
+                            },
                             move |sid, gen, _reason| {
                                 let mut gens = gens_ref.write().expect("lock generations");
                                 if gens.get(sid).copied() == Some(gen) {
-                                    gens.insert(sid.to_string(), gen + 1);
+                                    let next_gen = gen + 1;
+                                    gens.insert(sid.to_string(), next_gen);
                                     pty_actors_ref.write().expect("lock pty").remove(sid);
                                     if let Ok(mut sessions) = sessions_ref.write() {
                                         if let Some(session) = sessions.get_mut(sid) {
                                             session.info.status = SessionStatus::Disconnected;
+                                            // Keep the reported generation aligned with the
+                                            // authoritative generation map so consumers can
+                                            // discard anything bound to the dead generation.
+                                            session.info.generation = next_gen;
                                         }
                                     }
                                 }
@@ -550,6 +589,11 @@ impl SessionManager {
         generation: u64,
         now_utc: i64,
     ) -> SessionInfo {
+        // Callers build this message by formatting a third-party library error, which is
+        // untrusted text. Scrubbing here rather than at each call site means the three
+        // channel-acquisition failures — and any added later — are covered by construction.
+        let error_message = crate::security::redaction::sanitize_error_message(error_message);
+
         let sink = self.event_sink();
         let _ = sink.emit_state(&TerminalStateEvent {
             session_id: session_id.to_string(),
@@ -557,7 +601,7 @@ impl SessionManager {
             sequence: 0,
             state: TerminalLifecycleState::Error,
             exit_status: None,
-            error_message: Some(error_message.to_string()),
+            error_message: Some(error_message.clone()),
             timestamp_utc: now_utc,
         });
 
@@ -568,9 +612,10 @@ impl SessionManager {
             status: SessionStatus::Error,
             connected_at_utc: None,
             last_activity_utc: now_utc,
-            error_message: Some(error_message.to_string()),
+            error_message: Some(error_message.clone()),
             is_demo: host.is_demo,
             pending_host_key_challenge: None,
+            generation,
         };
 
         let mut sessions = self.sessions.write().expect("lock sessions");
@@ -578,7 +623,7 @@ impl SessionManager {
             session.info = info.clone();
             session.lines.push(TerminalLine {
                 line_type: TerminalLineType::Error,
-                content: error_message.to_string(),
+                content: error_message,
                 timestamp_utc: now_utc,
             });
         }
@@ -593,6 +638,20 @@ impl SessionManager {
             gens.insert(session_id.to_string(), next_gen);
             next_gen
         };
+        // Publish an explicit "disconnecting" state before tearing resources down so
+        // that observers never see a session reported as `connected` while its PTY,
+        // SFTP handles and transport are being torn down.
+        {
+            let mut sessions = self.sessions.write().expect("lock sessions");
+            if let Some(session) = sessions.get_mut(session_id) {
+                session.info.status = SessionStatus::Disconnecting;
+                session.info.generation = generation;
+                session.info.pending_host_key_challenge = None;
+                session.info.last_activity_utc = now_utc;
+            } else {
+                return Err("未找到指定会话".to_string());
+            }
+        }
         {
             let mut tokens = self
                 .session_cancel_tokens
@@ -615,6 +674,13 @@ impl SessionManager {
             .on_session_disconnected(session_id, Some(generation))
             .await;
 
+        // A listener must never outlive the session that authorised it.
+        let _ = self.port_forwards.stop_all_for_session(session_id);
+
+        // Release retained output so a closed session cannot be exported to AI,
+        // and so its buffer does not linger in memory.
+        self.pty_output.forget(session_id);
+
         let sink = self.event_sink();
         let _ = sink.emit_state(&TerminalStateEvent {
             session_id: session_id.to_string(),
@@ -631,6 +697,7 @@ impl SessionManager {
         let mut sessions = self.sessions.write().expect("lock sessions");
         if let Some(session) = sessions.get_mut(session_id) {
             session.info.status = SessionStatus::Disconnected;
+            session.info.generation = generation;
             session.info.pending_host_key_challenge = None;
             session.info.last_activity_utc = now_utc;
             session.lines.push(TerminalLine {
@@ -642,6 +709,46 @@ impl SessionManager {
         } else {
             Err("未找到指定会话".to_string())
         }
+    }
+
+    /// Fully closes a session: tears down every resource it owns and forgets the
+    /// session entry so that reopening the host creates a genuinely new session.
+    ///
+    /// Distinct from [`Self::disconnect_session`], which keeps the (disconnected)
+    /// session record so the host can be reconnected in place.
+    pub async fn close_session(&self, session_id: &str, now_utc: i64) -> Result<bool, String> {
+        let existed = {
+            let sessions = self.sessions.read().expect("lock sessions");
+            sessions.contains_key(session_id)
+        };
+
+        if existed {
+            // Cancels PTY actor, SFTP handles, port-forward listeners, host-key
+            // challenges and the transport for this session.
+            self.disconnect_session(session_id, now_utc).await?;
+        }
+
+        let mut sessions = self.sessions.write().expect("lock sessions");
+        let removed = sessions.remove(session_id).is_some();
+        drop(sessions);
+
+        // Drop every remaining trace of the session id so that a later connect
+        // cannot accidentally inherit a stale generation or cancellation token.
+        self.session_generations
+            .write()
+            .expect("lock generations")
+            .remove(session_id);
+        self.session_cancel_tokens
+            .write()
+            .expect("lock cancel tokens")
+            .remove(session_id);
+        self.pty_actors
+            .write()
+            .expect("lock pty_actors")
+            .remove(session_id);
+        self.invalidate_session_challenges(session_id);
+
+        Ok(removed || existed)
     }
 
     /// Reconnects an existing session with a fresh cancellation context and advanced generation.
@@ -800,6 +907,45 @@ impl SessionManager {
                 c.state = HostKeyChallengeState::Rejected;
             }
         }
+    }
+
+    /// Rejects every pending host-key challenge for a host profile.
+    ///
+    /// Called when a host is deleted: a challenge left in `Prompting` would keep a
+    /// native dialog reachable for a host that no longer exists, and approving it
+    /// would pin a key for a deleted configuration.
+    ///
+    /// Returns the ids that were rejected.
+    pub fn cancel_challenges_for_host(&self, host_profile_id: &str) -> Vec<String> {
+        let mut cancelled = Vec::new();
+        if let Ok(mut challenges) = self.pending_host_key_challenges.write() {
+            for (id, challenge) in challenges.iter_mut() {
+                if challenge.host_profile_id == host_profile_id
+                    && challenge.state != HostKeyChallengeState::Rejected
+                {
+                    challenge.state = HostKeyChallengeState::Rejected;
+                    cancelled.push(id.clone());
+                }
+            }
+        }
+        cancelled.sort();
+        cancelled
+    }
+
+    /// Number of challenges still awaiting a decision for a host profile.
+    pub fn pending_challenge_count_for_host(&self, host_profile_id: &str) -> usize {
+        self.pending_host_key_challenges
+            .read()
+            .map(|challenges| {
+                challenges
+                    .values()
+                    .filter(|c| {
+                        c.host_profile_id == host_profile_id
+                            && c.state != HostKeyChallengeState::Rejected
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
     }
 
     pub fn revalidate_and_persist_challenge(
@@ -1045,11 +1191,73 @@ impl SessionManager {
             .ok_or_else(|| "未找到指定会话".to_string())?;
 
         let prompt = format!("{}@{}:~$", session.username, session.host_name);
+
+        // For a real session the authoritative output lives in the bounded ring,
+        // not in `session.lines` (which only carries system notices). Returning the
+        // ring keeps this accessor honest instead of reporting an empty terminal.
+        if !session.info.is_demo {
+            let generation = self.get_session_generation(session_id);
+            let lines = match self
+                .pty_output
+                .excerpt(session_id, crate::session::output_ring::MAX_CONTEXT_LINES)
+            {
+                Some((text, _, ring_generation)) if ring_generation == generation => text
+                    .lines()
+                    .map(|content| TerminalLine {
+                        line_type: TerminalLineType::Output,
+                        content: content.to_string(),
+                        timestamp_utc: session.info.last_activity_utc,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+
+            return Ok(TerminalOutputChunk {
+                session_id: session_id.to_string(),
+                lines,
+                active_prompt: prompt,
+            });
+        }
+
         Ok(TerminalOutputChunk {
             session_id: session_id.to_string(),
             lines: session.lines.clone(),
             active_prompt: prompt,
         })
+    }
+
+    /// Returns the real, normalised terminal tail for a session, for AI context.
+    ///
+    /// Fails closed (returns `None`) unless the session is a live, non-demo
+    /// session whose retained output belongs to the current generation. Output
+    /// from a superseded connection, a demo fixture, or another session can never
+    /// be exported.
+    pub fn ai_context_excerpt(&self, session_id: &str, max_lines: usize) -> Option<(String, bool)> {
+        let generation = {
+            let sessions = self.sessions.read().ok()?;
+            let session = sessions.get(session_id)?;
+            if session.info.is_demo || session.info.status != SessionStatus::Connected {
+                return None;
+            }
+            self.session_generations
+                .read()
+                .ok()?
+                .get(session_id)
+                .copied()
+                .filter(|g| *g != 0)?
+        };
+
+        let (text, truncated, ring_generation) = self.pty_output.excerpt(session_id, max_lines)?;
+        if ring_generation != generation {
+            // The ring still holds a superseded generation's output.
+            return None;
+        }
+        Some((text, truncated))
+    }
+
+    /// Number of sessions currently retaining bounded output.
+    pub fn retained_output_session_count(&self) -> usize {
+        self.pty_output.retained_session_count()
     }
 
     pub fn clear_terminal(&self, session_id: &str) -> Result<(), String> {
@@ -1063,23 +1271,39 @@ impl SessionManager {
 
     // Port forward forwarding
     pub fn list_port_forwards(&self) -> Vec<PortForwardRule> {
-        let pf = self.port_forwards.lock().unwrap();
-        pf.list_rules()
+        self.port_forwards.list_rules()
     }
 
-    pub fn start_port_forward(&self, rule: PortForwardRule) -> Result<PortForwardRule, String> {
-        let pf = self.port_forwards.lock().unwrap();
-        pf.start_forward(rule)
+    /// Starts a local forward bound to the rule's session and generation.
+    ///
+    /// The SSH handle is resolved here so the tunnel carries real traffic. When
+    /// the session is not connected the rule becomes a port reservation, which
+    /// the rule's `is_tunnel` flag reports honestly.
+    pub async fn start_port_forward(
+        &self,
+        mut rule: PortForwardRule,
+    ) -> Result<PortForwardRule, String> {
+        let generation = self.get_session_generation(&rule.session_id);
+        if generation != 0 {
+            // Bind to the authoritative generation, so a reconnect supersedes it.
+            rule.session_generation = generation;
+        }
+
+        let handle = if rule.session_id.is_empty() {
+            None
+        } else {
+            self.get_ssh_handle(&rule.session_id).await
+        };
+
+        self.port_forwards.start_forward(rule, handle).await
     }
 
     pub fn pause_port_forward(&self, rule_id: &str) -> Result<bool, String> {
-        let pf = self.port_forwards.lock().unwrap();
-        pf.pause_forward(rule_id)
+        self.port_forwards.pause_forward(rule_id)
     }
 
     pub fn delete_port_forward(&self, rule_id: &str) -> Result<bool, String> {
-        let pf = self.port_forwards.lock().unwrap();
-        pf.delete_forward(rule_id)
+        self.port_forwards.delete_forward(rule_id)
     }
 }
 
@@ -1088,6 +1312,34 @@ mod tests {
     use super::*;
     use crate::hosts::model::{AuthMethod, HostProtocol};
     use std::time::Duration;
+
+    /// A real installation must report zero sessions until the user connects.
+    ///
+    /// Regression guard: the manager used to register a demo session on
+    /// construction, so a fresh install reported an active connection that did
+    /// not exist and inflated the connected-session counter.
+    #[test]
+    fn test_new_manager_starts_without_demo_session() {
+        let mgr = SessionManager::new(
+            KnownHostsStore::default(),
+            Arc::new(crate::settings::secrets::InMemorySecretStore::new()),
+        );
+        assert!(mgr.list_sessions().is_empty());
+    }
+
+    #[test]
+    fn test_demo_session_requires_explicit_opt_in() {
+        let mgr = SessionManager::try_new_with_demo_fixtures(
+            KnownHostsStore::default(),
+            Arc::new(crate::settings::secrets::InMemorySecretStore::new()),
+        )
+        .expect("build demo manager");
+
+        let sessions = mgr.list_sessions();
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].is_demo);
+        assert_eq!(sessions[0].status, SessionStatus::Connected);
+    }
 
     #[test]
     fn test_sanitize_terminal_output() {

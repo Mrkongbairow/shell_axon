@@ -3,17 +3,22 @@
 pub mod known_hosts;
 pub mod manager;
 pub mod model;
+pub mod output_ring;
 pub mod port_forward;
 pub mod pty;
 pub mod sftp;
 pub mod tools;
 pub mod transport;
 
-pub use known_hosts::{HostKeyVerificationResult, KnownHostsStore};
+pub use known_hosts::{HostKeyVerificationResult, KnownHostEntry, KnownHostsStore};
 pub use manager::{sanitize_terminal_output, SessionManager, MAX_TERMINAL_BUFFER_LINES};
 pub use model::{
     HostKeyChallengeState, HostKeyChallengeSummary, PendingHostKeyChallenge, SessionInfo,
     SessionStatus, TerminalLine, TerminalLineType, TerminalOutputChunk,
+};
+pub use output_ring::{
+    normalize_terminal_chunk, TerminalOutputRing, MAX_CONTEXT_BYTES, MAX_CONTEXT_LINES,
+    MAX_CONTEXT_LINE_CHARS,
 };
 pub use port_forward::{ForwardStatus, PortForwardManager, PortForwardRule, PortForwardType};
 pub use pty::{

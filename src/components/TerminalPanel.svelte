@@ -390,11 +390,28 @@
   }
 
   export function prefillCommand(cmd: string) {
-    // Prefill only sets a bounded single-line input.
-    // It strips/rejects CR/LF/NUL and never submits, invokes Tauri, or writes to the PTY.
-    // User must press Enter manually.
-    const sanitized = cmd.replace(/[\r\n\0]/g, '').trim();
-    commandInput = sanitized.slice(0, 1024);
+    // Strips/rejects CR/LF/NUL and bounds the length. It never appends a newline,
+    // so the command is never submitted on the user's behalf.
+    const sanitized = cmd.replace(/[\r\n\0]/g, '').trim().slice(0, 1024);
+    if (!sanitized) return;
+
+    // A real session has exactly one input surface: the terminal itself. Sending
+    // the text as typed input (no trailing newline) makes the remote echo it onto
+    // the prompt, and the user decides when to press Enter. Writing it into a
+    // second box instead would leave the user facing two inputs that both look
+    // executable.
+    if (activeSession && activeHost?.isDemo !== true) {
+      const entry = sessionTabs.get(activeSession.sessionId);
+      void sendTerminalInput(activeSession.sessionId, sanitized).catch(() => {
+        // A failed prefill is not worth interrupting the user for; the terminal
+        // shows the error if the session is actually broken.
+      });
+      entry?.adapter.focus();
+      return;
+    }
+
+    // The demo view has no interactive terminal surface, so its dock is the input.
+    commandInput = sanitized;
   }
 
   export function getActiveAdapter(): ITerminalAdapter | undefined {
@@ -544,28 +561,44 @@
         </div>
       {/if}
 
-      <!-- Interactive Command Input Line (Provides direct input & accessible query target) -->
-      <div class="command-input-dock">
-        <form class="cmd-line current-line" onsubmit={handleCommandSubmit}>
-          {#if activeHost?.isDemo === true && activePrompt}
-            <span class="prompt">{activePrompt}</span>
-          {/if}
-          <input
-            type="text"
-            class="terminal-inline-input"
-            bind:value={commandInput}
-            placeholder={isExecuting ? "执行中..." : (!activeSession ? "无活动会话" : (activeHost?.isDemo === true ? "输入命令 (例如: help, systemctl is-active app, clear)..." : "输入命令..."))}
-            disabled={isExecuting || !activeSession}
-            aria-label="终端命令输入"
-            data-testid="input-terminal-cmd"
-          />
-          {#if isExecuting}
-            <span class="spinner"></span>
-          {:else}
-            <span class="cursor">█</span>
-          {/if}
-        </form>
-      </div>
+      <!--
+        Command input dock.
+
+        A real session has exactly one input surface: the terminal above. Offering a
+        second box that also executes would leave the user unsure which one is "the"
+        terminal, and the box would hide the shell's own line editing and echo.
+
+        The demo view has no interactive terminal surface, so its dock is the input.
+      -->
+      {#if activeHost?.isDemo === true}
+        <div class="command-input-dock">
+          <form class="cmd-line current-line" onsubmit={handleCommandSubmit}>
+            {#if activePrompt}
+              <span class="prompt">{activePrompt}</span>
+            {/if}
+            <input
+              type="text"
+              class="terminal-inline-input"
+              bind:value={commandInput}
+              placeholder={isExecuting ? "执行中..." : (!activeSession ? "无活动会话" : "输入命令 (例如: help, systemctl is-active app, clear)...")}
+              disabled={isExecuting || !activeSession}
+              aria-label="演示终端命令输入"
+              data-testid="input-terminal-cmd"
+            />
+            {#if isExecuting}
+              <span class="spinner"></span>
+            {:else}
+              <span class="cursor">█</span>
+            {/if}
+          </form>
+        </div>
+      {:else}
+        <div class="command-input-dock terminal-hint-dock" data-testid="terminal-input-hint">
+          <span class="terminal-hint">
+            请直接在上方终端中输入。填入终端只会把命令放到提示符处，需由你按 Enter 执行。
+          </span>
+        </div>
+      {/if}
     </div>
 
     <!-- Right Pane: Demo Log Viewer Showcase (Strictly gated behind activeHost.isDemo === true) -->
@@ -886,6 +919,17 @@
     font-family: var(--font-mono);
     font-size: 12px;
     line-height: 1.6;
+  }
+
+  .terminal-hint-dock {
+    display: flex;
+    align-items: center;
+    padding: 6px 12px;
+  }
+
+  .terminal-hint {
+    font-size: 11px;
+    color: var(--text-muted);
   }
 
   .command-input-dock {

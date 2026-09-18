@@ -35,6 +35,7 @@ const mockSession: SessionInfo = {
   connectedAtUtc: 1700000000,
   lastActivityUtc: 1700000000,
   isDemo: true,
+  generation: 1,
 };
 
 describe('TerminalPanel Interactive Command Loop & Broker Interception', () => {
@@ -229,6 +230,7 @@ describe('HostTabBar Tab Lifecycle & Session Indicators', () => {
         lastActivityUtc: 1700000000,
         errorMessage: 'Connection refused',
         isDemo: false,
+        generation: 1,
       },
     };
 
@@ -289,6 +291,7 @@ describe('HostTabBar Tab Lifecycle & Session Indicators', () => {
           lastActivityUtc: 1700000000,
           errorMessage: '首次连接未信任主机: 主机指纹 [SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU] (ssh-ed25519)。',
           isDemo: false,
+          generation: 1,
         },
         onReconnect,
       },

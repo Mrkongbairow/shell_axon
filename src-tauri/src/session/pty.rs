@@ -164,18 +164,36 @@ impl PtySessionHandle {
     }
 }
 
+/// Where a PTY actor's output goes.
+///
+/// Both destinations receive the same bytes: the event sink streams them to the
+/// renderer, and the ring retains a bounded normalised copy for AI context. They
+/// are grouped so the actor cannot be started with one wired up and the other
+/// silently missing.
+pub struct PtyOutputSinks {
+    pub events: Arc<dyn TerminalEventSink>,
+    pub ring: crate::session::output_ring::TerminalOutputStore,
+}
+
 /// Runs the single PTY actor task that exclusively owns the russh channel.
+///
+/// `sinks.ring` receives the same raw bytes that are streamed to the renderer,
+/// normalised and bounded, so an AI request can be assembled from text the user
+/// can preview. Retaining it here — rather than reconstructing output later — is
+/// what makes the exported context the real terminal content.
 pub async fn run_pty_actor<F>(
     session_id: String,
     generation: u64,
     mut channel: russh::Channel<russh::client::Msg>,
     mut cmd_rx: mpsc::Receiver<PtyCommand>,
     cancel_token: Arc<AtomicBool>,
-    event_sink: Arc<dyn TerminalEventSink>,
+    sinks: PtyOutputSinks,
     on_close_callback: F,
 ) where
     F: Fn(&str, u64, &str) + Send + Sync + 'static,
 {
+    let event_sink = sinks.events;
+    let output_store = sinks.ring;
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
 
@@ -237,6 +255,10 @@ pub async fn run_pty_actor<F>(
                             sequence += 1;
                             let data_base64 = STANDARD.encode(chunk);
                             let text = String::from_utf8_lossy(chunk).to_string();
+                            // Retain the real output for AI context export. This is
+                            // the only place the exported context comes from, so it
+                            // can never diverge from what the user saw.
+                            output_store.append(&session_id, generation, chunk);
                             let event = TerminalOutputEvent {
                                 session_id: session_id.clone(),
                                 generation,
@@ -262,6 +284,7 @@ pub async fn run_pty_actor<F>(
                             sequence += 1;
                             let data_base64 = STANDARD.encode(chunk);
                             let text = String::from_utf8_lossy(chunk).to_string();
+                            output_store.append(&session_id, generation, chunk);
                             let event = TerminalOutputEvent {
                                 session_id: session_id.clone(),
                                 generation,

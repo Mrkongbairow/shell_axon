@@ -10,7 +10,30 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Unknown fields are rejected rather than ignored.
+///
+/// These files are written only by this application, so an unexpected field means
+/// the file is corrupt, hand-edited, or from an incompatible build. Silently
+/// dropping it would hide the mismatch; the schema version check already rejects
+/// files from a newer build, so failing closed here is consistent.
+#[serde(deny_unknown_fields)]
 pub struct HostKeyRecord {
+    pub fingerprint_sha256: String,
+    pub key_type: String,
+    pub first_seen_utc: i64,
+    pub last_verified_utc: i64,
+}
+
+/// Read-only projection of a pinned host key, for the audit list.
+///
+/// `HostKeyRecord` deliberately does not carry the endpoint: it is stored as the map
+/// key. The list needs it, so it is reconstructed explicitly here rather than
+/// inferred by the caller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownHostEntry {
+    pub host: String,
+    pub port: u16,
     pub fingerprint_sha256: String,
     pub key_type: String,
     pub first_seen_utc: i64,
@@ -34,6 +57,12 @@ pub enum HostKeyVerificationResult {
         actual_fingerprint: String,
     },
 }
+
+/// Maximum number of pinned host keys.
+///
+/// The store is held in memory and rewritten whole on every change, so the count must
+/// be bounded. Far above any realistic inventory of distinct endpoints.
+pub const MAX_KNOWN_HOSTS: usize = 1000;
 
 #[derive(Debug, Clone)]
 pub struct KnownHostsStore {
@@ -128,6 +157,16 @@ impl KnownHostsStore {
     ) -> Result<bool, String> {
         let key = Self::host_key(host, port);
         let mut records = self.records.write().expect("lock known hosts");
+
+        // The cap applies to new endpoints only: re-trusting an endpoint that is
+        // already pinned must keep working once the store is full.
+        if !records.contains_key(&key) && records.len() >= MAX_KNOWN_HOSTS {
+            return Err(format!(
+                "已固定的主机密钥数量已达上限 ({})",
+                MAX_KNOWN_HOSTS
+            ));
+        }
+
         if let Some(existing) = records.get(&key) {
             if existing.fingerprint_sha256 != fingerprint {
                 return Err(format!(
@@ -180,6 +219,86 @@ impl KnownHostsStore {
             .read()
             .map_err(|_| "failed to acquire known hosts read lock".to_string())?;
         Ok(records.get(&key).cloned())
+    }
+
+    /// Lists every pinned host key, ordered by endpoint.
+    ///
+    /// The record map is keyed by `host:port`, so the endpoint is reconstructed
+    /// here. Records whose key cannot be split are skipped rather than surfaced
+    /// with a bogus endpoint: the list exists so the user can audit and un-pin
+    /// keys, and a wrong endpoint would make that dangerous.
+    pub fn list(&self) -> Vec<KnownHostEntry> {
+        let records = match self.records.read() {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+
+        let mut list: Vec<KnownHostEntry> = records
+            .iter()
+            .filter_map(|(key, record)| {
+                // `host:port`; the host itself may contain colons for IPv6, so the
+                // port is taken from the last segment.
+                let (host, port_text) = key.rsplit_once(':')?;
+                let port: u16 = port_text.parse().ok()?;
+                Some(KnownHostEntry {
+                    host: host.to_string(),
+                    port,
+                    fingerprint_sha256: record.fingerprint_sha256.clone(),
+                    key_type: record.key_type.clone(),
+                    first_seen_utc: record.first_seen_utc,
+                    last_verified_utc: record.last_verified_utc,
+                })
+            })
+            .collect();
+
+        list.sort_by(|a, b| {
+            a.host
+                .cmp(&b.host)
+                .then_with(|| a.port.cmp(&b.port))
+                .then_with(|| a.key_type.cmp(&b.key_type))
+        });
+        list
+    }
+
+    /// Number of pinned keys.
+    pub fn count(&self) -> usize {
+        self.records.read().map(|r| r.len()).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+
+    /// The store is rewritten whole on every change, so the number of pinned keys is
+    /// bounded. Re-trusting an existing endpoint must keep working when full.
+    #[test]
+    fn test_known_host_count_is_capped_but_retrusting_works() {
+        let store = KnownHostsStore::new(None);
+
+        for i in 0..MAX_KNOWN_HOSTS {
+            store
+                .trust_host_key(
+                    &format!("host-{i}.internal"),
+                    22,
+                    &format!("SHA256:fp{i}"),
+                    "ssh-ed25519",
+                    1,
+                )
+                .expect("pin below the cap");
+        }
+        assert_eq!(store.count(), MAX_KNOWN_HOSTS);
+
+        let refused =
+            store.trust_host_key("host-over.internal", 22, "SHA256:over", "ssh-ed25519", 1);
+        assert!(refused.is_err());
+        assert_eq!(store.count(), MAX_KNOWN_HOSTS);
+
+        // Re-trusting the same endpoint with the same fingerprint still succeeds: a
+        // full store must not become read-only for existing hosts.
+        assert!(store
+            .trust_host_key("host-0.internal", 22, "SHA256:fp0", "ssh-ed25519", 2)
+            .is_ok());
     }
 }
 

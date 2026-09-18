@@ -2,9 +2,23 @@
   import type { HostItem, SessionInfo } from '../types/workspace';
 
   interface Props {
-    activeHost: HostItem;
+    /**
+     * Currently selected host, or null when the workspace has no host selected
+     * (for example a fresh install with no saved hosts yet). A real workspace
+     * must never fall back to placeholder demo hosts, so "nothing selected" is a
+     * first-class state rather than a fabricated host.
+     */
+    activeHost?: HostItem | null;
     openHosts: HostItem[];
     sessions?: Record<string, SessionInfo>;
+    /**
+     * In-flight connect/close operations, keyed by host id.
+     *
+     * The native session list only reports a session once the backend has created
+     * one, so without this the strip would claim "已断开" while a connect is still
+     * running. Purely presentational: it never overrides an authoritative status.
+     */
+    pendingHosts?: Record<string, 'connecting' | 'closing'>;
     onSelectTab?: (hostId: string) => void;
     onCloseTab?: (hostId: string) => void;
     onReconnectTab?: (hostId: string) => void;
@@ -12,9 +26,10 @@
   }
 
   let {
-    activeHost,
+    activeHost = null,
     openHosts,
     sessions = {},
+    pendingHosts = {},
     onSelectTab,
     onCloseTab,
     onReconnectTab,
@@ -23,7 +38,14 @@
 
   function getSessionStatus(hostId: string): 'connected' | 'connecting' | 'error' | 'disconnected' {
     const s = sessions[hostId];
-    return s ? s.status : 'disconnected';
+    if (s) {
+      // A teardown in flight is reported as connecting/disconnecting rather than
+      // as a still-live connection.
+      if (pendingHosts[hostId] === 'closing' && s.status === 'connected') return 'connecting';
+      if (s.status === 'disconnecting') return 'connecting';
+      return s.status;
+    }
+    return pendingHosts[hostId] === 'connecting' ? 'connecting' : 'disconnected';
   }
 
   function getSessionStatusLabel(status: string): string {
@@ -36,7 +58,7 @@
     }
   }
 
-  const activeSessionStatus = $derived(getSessionStatus(activeHost.id));
+  const activeSessionStatus = $derived(activeHost ? getSessionStatus(activeHost.id) : 'disconnected');
 </script>
 
 <div class="host-tab-container">
@@ -46,9 +68,9 @@
         {@const status = getSessionStatus(host.id)}
         <div
           class="tab"
-          class:active={host.id === activeHost.id}
+          class:active={host.id === activeHost?.id}
           role="tab"
-          aria-selected={host.id === activeHost.id}
+          aria-selected={host.id === activeHost?.id}
           onclick={() => onSelectTab?.(host.id)}
           onkeydown={(e) => e.key === 'Enter' && onSelectTab?.(host.id)}
           tabindex="0"
@@ -96,26 +118,31 @@
 
   <div class="host-subbar">
     <div class="host-breadcrumbs">
-      <span class="env-tag">{activeHost.group}</span>
-      <span class="divider">/</span>
-      <span class="hostname">{activeHost.name}</span>
-      <span class="host-specs">
-        {activeHost.protocol} {activeHost.port} · {activeHost.username}@{activeHost.host} ·
-        <span
-          class="status-badge"
-          class:badge-error={activeSessionStatus === 'error'}
-          class:badge-connected={activeSessionStatus === 'connected'}
-        >
-          {getSessionStatusLabel(activeSessionStatus)}
+      {#if activeHost}
+        <span class="env-tag">{activeHost.group}</span>
+        <span class="divider">/</span>
+        <span class="hostname">{activeHost.name}</span>
+        <span class="host-specs">
+          {activeHost.protocol} {activeHost.port} · {activeHost.username}@{activeHost.host} ·
+          <span
+            class="status-badge"
+            class:badge-error={activeSessionStatus === 'error'}
+            class:badge-connected={activeSessionStatus === 'connected'}
+          >
+            {getSessionStatusLabel(activeSessionStatus)}
+          </span>
         </span>
-      </span>
+      {:else}
+        <span class="host-specs">未选择主机 · 从左侧连接管理中选择或新建主机</span>
+      {/if}
     </div>
 
     <div class="subbar-actions">
       <button
         class="sub-btn"
-        onclick={() => onReconnectTab?.(activeHost.id)}
+        onclick={() => activeHost && onReconnectTab?.(activeHost.id)}
         title="重新连接会话"
+        disabled={!activeHost}
         data-testid="btn-reconnect-session"
       >
         <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
@@ -295,6 +322,16 @@
   .sub-btn:hover {
     background: var(--bg-surface-hover);
     color: var(--text-primary);
+  }
+
+  .sub-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .sub-btn:disabled:hover {
+    background: transparent;
+    color: var(--text-secondary);
   }
 
 </style>

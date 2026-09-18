@@ -8,6 +8,9 @@ pub enum SessionStatus {
     Disconnected,
     Connecting,
     Connected,
+    /// A disconnect/reconnect is in flight. Treated as "not connected" by every
+    /// equality check, so security-relevant gates fail closed during teardown.
+    Disconnecting,
     Error,
 }
 
@@ -69,6 +72,14 @@ pub struct SessionInfo {
     pub is_demo: bool,
     #[serde(alias = "pendingHostKeyChallenge", default)]
     pub pending_host_key_challenge: Option<HostKeyChallengeSummary>,
+    /// Authoritative session generation for this session id.
+    ///
+    /// Advanced on every disconnect/reconnect. Frontend consumers must treat a
+    /// reported generation as authoritative and discard any event, terminal
+    /// chunk, transfer or approval bound to an older generation. This is the
+    /// single source of truth for "is this event still about the live session?".
+    #[serde(default)]
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
