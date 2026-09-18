@@ -6,6 +6,7 @@ import type { HostItem, SessionInfo, TerminalOutputEvent, TerminalStateEvent } f
 import {
   MockTerminalAdapter,
   createTerminalAdapter,
+  MAX_ADAPTER_BUFFER_BYTES,
 } from '../services/terminalAdapter';
 import * as tauriClient from '../services/tauriClient';
 
@@ -110,6 +111,78 @@ describe('Terminal Adapter & Mock Implementation', () => {
     expect(adapter.getBufferText()).toContain('test-create');
     adapter.dispose();
   });
+
+  it('bounds the diagnostic buffer so a long-running session cannot grow it without limit', () => {
+    const adapter = new MockTerminalAdapter();
+    adapter.open(container);
+
+    // Stream far more than the cap, as a noisy remote command would.
+    const chunk = 'x'.repeat(4096);
+    for (let i = 0; i < 200; i++) {
+      adapter.write(chunk);
+    }
+
+    const retained = adapter.getBufferText();
+    expect(retained.length).toBeLessThanOrEqual(MAX_ADAPTER_BUFFER_BYTES);
+    // The tail is kept, so recent output is still inspectable.
+    expect(retained.endsWith('x')).toBe(true);
+
+    adapter.dispose();
+  });
+
+  it('keeps the retained buffer a clean UTF-8 suffix when truncating multibyte output', () => {
+    const adapter = new MockTerminalAdapter();
+    adapter.open(container);
+
+    // A single chunk larger than the cap, made of 3-byte codepoints so the byte
+    // boundary cannot coincide with a chunk boundary.
+    adapter.write('中'.repeat(40000));
+
+    const retained = adapter.getBufferText();
+    expect(retained.length).toBeGreaterThan(0);
+    // No replacement characters: truncation must not split a codepoint.
+    expect(retained).not.toContain('\uFFFD');
+    expect(retained).toMatch(/^中+$/);
+    expect(new TextEncoder().encode(retained).length).toBeLessThanOrEqual(
+      MAX_ADAPTER_BUFFER_BYTES
+    );
+
+    adapter.dispose();
+  });
+
+  it('evicts oldest output first under sustained streaming without quadratic slowdown', () => {
+    const adapter = new MockTerminalAdapter();
+    adapter.open(container);
+
+    // ~1.6 MB across realistic chunk sizes, well past the 64 KiB cap.
+    const started = Date.now();
+    for (let i = 0; i < 400; i++) {
+      adapter.write(`line-${i}-`.padEnd(4096, 'z'));
+    }
+    const elapsed = Date.now() - started;
+
+    const retained = adapter.getBufferText();
+    expect(new TextEncoder().encode(retained).length).toBeLessThanOrEqual(
+      MAX_ADAPTER_BUFFER_BYTES
+    );
+    // The newest output survives; the oldest is gone.
+    expect(retained).toContain('line-399-');
+    expect(retained).not.toContain('line-0-');
+    // Guards the eviction data structure against a return to O(n) shifting.
+    expect(elapsed).toBeLessThan(2000);
+
+    adapter.dispose();
+  });
+
+  it('releases the retained buffer on dispose', () => {
+    const adapter = new MockTerminalAdapter();
+    adapter.open(container);
+    adapter.write('sensitive remote output');
+
+    adapter.dispose();
+
+    expect(adapter.getBufferText()).toBe('');
+  });
 });
 
 describe('Tauri Event Bridge Payload & Streaming Integration', () => {
@@ -208,6 +281,7 @@ describe('TerminalPanel Real SSH & Multi-Session Tab Isolation', () => {
     lastActivityUtc: 1700000000,
     errorMessage: null,
     isDemo: false,
+    generation: 1,
   };
 
   const sessionB: SessionInfo = {
@@ -219,6 +293,7 @@ describe('TerminalPanel Real SSH & Multi-Session Tab Isolation', () => {
     lastActivityUtc: 1700000010,
     errorMessage: null,
     isDemo: false,
+    generation: 1,
   };
 
   beforeEach(() => {
@@ -409,16 +484,19 @@ describe('TerminalPanel Real SSH & Multi-Session Tab Isolation', () => {
 
     await flushUi();
 
-    // Simulate input submission via command dock
-    const inputEl = target.querySelector('[data-testid="input-terminal-cmd"]') as HTMLInputElement;
-    inputEl.value = 'cat /etc/os-release';
-    inputEl.dispatchEvent(new Event('input'));
+    // A real session has one input surface: the terminal. `prefillCommand` is that
+    // surface's programmatic path (used by "填入终端"), and it must target the
+    // active session only.
+    expect(target.querySelector('[data-testid="input-terminal-cmd"]')).toBeNull();
 
-    const form = inputEl.closest('form') as HTMLFormElement;
-    form.dispatchEvent(new Event('submit'));
+    component.prefillCommand('cat /etc/os-release');
     await flushUi();
 
-    expect(sendInputSpy).toHaveBeenCalledWith('sess-real-a', 'cat /etc/os-release\r');
+    expect(sendInputSpy).toHaveBeenCalledTimes(1);
+    const [routedSessionId, routedPayload] = sendInputSpy.mock.calls[0] as [string, string];
+    expect(routedSessionId).toBe('sess-real-a');
+    // Typed, not submitted: no trailing newline.
+    expect(routedPayload).toBe('cat /etc/os-release');
 
     unmount(component);
   });
@@ -433,6 +511,7 @@ describe('TerminalPanel Real SSH & Multi-Session Tab Isolation', () => {
       lastActivityUtc: Date.now(),
       errorMessage: null,
       isDemo: false,
+      generation: 1,
     };
 
     const component = mount(TerminalPanel, {
@@ -465,6 +544,7 @@ describe('TerminalPanel Real SSH & Multi-Session Tab Isolation', () => {
       lastActivityUtc: Date.now(),
       errorMessage: '首次连接未信任主机: 主机指纹 [SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU] (ssh-ed25519)。',
       isDemo: false,
+      generation: 1,
       pendingHostKeyChallenge: {
         challengeId: 'hkc-test-999',
         hostId: 'ssh-server-a',
@@ -529,6 +609,7 @@ describe('TerminalPanel Real SSH & Multi-Session Tab Isolation', () => {
       lastActivityUtc: Date.now(),
       errorMessage: null,
       isDemo: false,
+      generation: 2,
     };
 
     const component = mount(TerminalPanel, {
@@ -581,5 +662,144 @@ describe('TerminalPanel Real SSH & Multi-Session Tab Isolation', () => {
         timestampUtc: Date.now(),
       });
     }).not.toThrow();
+  });
+});
+
+/**
+ * Native events are asserted, not checked, by TypeScript's `listen<T>`.
+ *
+ * A malformed payload must be dropped rather than delivered: a dropped event degrades
+ * one interaction, whereas a malformed one can corrupt ordering or generation checks
+ * and produce a silently wrong UI.
+ */
+describe('Native event payload validation', () => {
+  let target: HTMLElement;
+
+  beforeEach(() => {
+    target = document.createElement('div');
+    document.body.appendChild(target);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    document.body.innerHTML = '';
+  });
+
+  function mountHarness() {
+    return mount(TerminalConnectionHarness, { target });
+  }
+
+  it('delivers a well-formed terminal output event', async () => {
+    const received: TerminalOutputEvent[] = [];
+    const unlisten = await tauriClient.listenTerminalOutput((event) => received.push(event));
+
+    tauriClient.emitMockTerminalOutput({
+      sessionId: 'sess-valid-01',
+      generation: 1,
+      sequence: 1,
+      kind: 'stdout',
+      dataBase64: '',
+      text: 'hello from the remote\r\n',
+      timestampUtc: Date.now(),
+    });
+
+    expect(received).toHaveLength(1);
+    expect(received[0]?.text).toContain('hello from the remote');
+    unlisten();
+  });
+
+  it('drops terminal output events with a missing or malformed identity', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const received: TerminalOutputEvent[] = [];
+    const unlisten = await tauriClient.listenTerminalOutput((event) => received.push(event));
+
+    const base = {
+      sessionId: 'sess-bad-01',
+      generation: 1,
+      sequence: 1,
+      kind: 'stdout' as const,
+      dataBase64: '',
+      text: 'SHOULD NOT APPEAR',
+      timestampUtc: Date.now(),
+    };
+
+    // Each of these would corrupt ordering or generation checks if it were delivered.
+    tauriClient.emitMockTerminalOutput({ ...base, sessionId: '' });
+    tauriClient.emitMockTerminalOutput({ ...base, generation: Number.NaN } as any);
+    tauriClient.emitMockTerminalOutput({ ...base, sequence: '1' } as any);
+    tauriClient.emitMockTerminalOutput({ ...base, kind: 'nonsense' } as any);
+    tauriClient.emitMockTerminalOutput({ ...base, dataBase64: undefined } as any);
+
+    expect(received).toHaveLength(0);
+    // Dropping silently would hide a version mismatch; the drop is reported.
+    expect(warnSpy).toHaveBeenCalled();
+    unlisten();
+  });
+
+  it('drops terminal state events with an unknown state', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const received: TerminalStateEvent[] = [];
+    const unlisten = await tauriClient.listenTerminalState((event) => received.push(event));
+
+    tauriClient.emitMockTerminalState({
+      sessionId: 'sess-bad-02',
+      generation: 1,
+      state: 'teleported' as any,
+      timestampUtc: Date.now(),
+    });
+
+    // An unrecognised state must never be treated as connected.
+    expect(received).toHaveLength(0);
+
+    // A known state still gets through.
+    tauriClient.emitMockTerminalState({
+      sessionId: 'sess-bad-02',
+      generation: 1,
+      state: 'connected',
+      timestampUtc: Date.now(),
+    });
+    expect(received).toHaveLength(1);
+    unlisten();
+  });
+
+  it('drops AI token and state events with a missing requestId', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const tokenSpy = vi.fn();
+    const stateSpy = vi.fn();
+
+    const unlistenToken = await tauriClient.listenAiToken(tokenSpy);
+    const unlistenState = await tauriClient.listenAiState(stateSpy);
+
+    // A token with no requestId cannot be matched to a stream.
+    tauriClient.emitMockAiToken({
+      requestId: '',
+      sequence: 1,
+      delta: 'orphan',
+      timestamp: Date.now(),
+    } as any);
+    tauriClient.emitMockAiState({
+      requestId: '',
+      conversationId: 'conv-1',
+      state: 'streaming',
+      providerId: 'deepseek',
+      modelId: 'deepseek-chat',
+      timestamp: Date.now(),
+    } as any);
+
+    expect(tokenSpy).not.toHaveBeenCalled();
+    expect(stateSpy).not.toHaveBeenCalled();
+    expect(warnSpy).toHaveBeenCalled();
+
+    // A well-formed pair still gets through.
+    tauriClient.emitMockAiToken({
+      requestId: 'req-ok-01',
+      sequence: 1,
+      delta: 'ok',
+      timestamp: Date.now(),
+    });
+    expect(tokenSpy).toHaveBeenCalledTimes(1);
+
+    unlistenToken();
+    unlistenState();
   });
 });

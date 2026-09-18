@@ -1,0 +1,28 @@
+# Disposable Linux/OpenSSH + SFTP target for Shellaxon end-to-end testing.
+#
+#   docker compose -f tests/e2e/sshd/docker-compose.yml up -d --build
+#   docker compose -f tests/e2e/sshd/docker-compose.yml down -v   # full reset
+#
+# Bind address is loopback-only: the fixture must never be reachable from the
+# network, because its credentials are intentionally trivial.
+services:
+  shellaxon-e2e-sshd:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: shellaxon-e2e-sshd:local
+    container_name: shellaxon-e2e-sshd
+    ports:
+      - "127.0.0.1:2222:22"
+    volumes:
+      # Host keys persist across restarts so that "known host" pinning can be
+      # tested across a reconnect. Removing the volume yields new fingerprints,
+      # which is how the changed-key path is exercised.
+      - shellaxon-e2e-hostkeys:/etc/ssh/keys
+      # Fixture files for SFTP read/write/mutation tests.
+      - shellaxon-e2e-files:/srv/shellaxon-e2e
+    restart: "no"
+
+volumes:
+  shellaxon-e2e-hostkeys:
+  shellaxon-e2e-files:
