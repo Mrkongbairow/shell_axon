@@ -468,10 +468,15 @@ pub struct StagingDirectory {
 }
 
 impl StagingDirectory {
-    pub fn new() -> Result<Self, String> {
-        let rand_id =
-            generate_os_random_id("stg").map_err(|_| "生成暂存目录随机标识失败".to_string())?;
-
+    /// The shared, process-wide staging base for this platform.
+    ///
+    /// Production uses a per-user protected location on Windows and the system
+    /// temp directory elsewhere. It is deliberately *shared*: every instance and
+    /// every thread writes here, so one sweep can reclaim artifacts left behind
+    /// by dead instances. A caller that needs to reason about the exact contents
+    /// of a base (notably a test) must therefore use [`StagingDirectory::new_in`]
+    /// with a directory of its own.
+    fn default_base() -> Result<PathBuf, String> {
         #[cfg(all(windows, not(test)))]
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
@@ -481,6 +486,26 @@ impl StagingDirectory {
 
         #[cfg(any(not(windows), test))]
         let base = std::env::temp_dir().join("shellaxon-staging");
+
+        Ok(base)
+    }
+
+    /// Creates a staging directory under the shared platform default.
+    pub fn new() -> Result<Self, String> {
+        Self::new_in(Self::default_base()?)
+    }
+
+    /// Creates a staging directory under an explicit `base`.
+    ///
+    /// The base is injectable so callers can isolate their staging area. Tests
+    /// give every test its own unique base: the shared default is written by
+    /// every process and thread, so a concurrent sweep or liveness probe from an
+    /// unrelated instance can transiently hold a lock file open and make a
+    /// best-effort delete fail — which is a property of the *environment*, not of
+    /// the staging code.
+    pub fn new_in(base: PathBuf) -> Result<Self, String> {
+        let rand_id =
+            generate_os_random_id("stg").map_err(|_| "生成暂存目录随机标识失败".to_string())?;
 
         std::fs::create_dir_all(&base).map_err(|_| "创建受保护暂存根目录失败".to_string())?;
 
@@ -559,13 +584,52 @@ impl StagingDirectory {
     }
 }
 
+/// Best-effort removal with a few short retries.
+///
+/// A concurrent instance's liveness probe opens a staging lock file with
+/// deny-all sharing (`share_mode(0)` on Windows, an advisory lock elsewhere), so
+/// a delete can transiently fail while that probe holds the file. A handful of
+/// short retries close that window. `NotFound` is treated as success.
+///
+/// If the artifact is *still* held after the retries it is left behind — that is
+/// expected, not a leak: an orphaned lock file whose directory no longer exists
+/// is reclaimed by the next startup sweep
+/// ([`sweep_abandoned_staging_directories`]), so a residual is self-healing.
+fn remove_best_effort_with_retry(path: &Path, remove: impl Fn(&Path) -> std::io::Result<()>) {
+    const ATTEMPTS: u32 = 5;
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
+    for attempt in 0..ATTEMPTS {
+        match remove(path) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if attempt + 1 < ATTEMPTS => std::thread::sleep(RETRY_DELAY),
+            Err(_) => return,
+        }
+    }
+}
+
 impl Drop for StagingDirectory {
     fn drop(&mut self) {
         // Release the liveness lock first: on Windows an exclusively-held file
         // would otherwise block removal of the lock file itself.
+        //
+        // Releasing the lock re-opens a narrow window: another instance that is
+        // starting up may probe this exact lock file to decide whether we are
+        // still alive, opening it with deny-all sharing
+        // (`open_exclusive_lock(..., false)` -> `share_mode(0)`), and on Windows a
+        // file held with deny-all sharing cannot be deleted. That probe is
+        // short-lived, so `remove_best_effort_with_retry` absorbs the transient
+        // failure instead of giving up on the first error.
+        //
+        // If an artifact still survives after the retries it is left behind on
+        // purpose: this is expected and self-healing, not a leak. The next
+        // startup sweep (`sweep_abandoned_staging_directories`) reclaims an
+        // orphaned lock file whose staging directory is gone, and a staging
+        // directory whose lock is free.
         drop(self.lock_guard.take());
-        let _ = std::fs::remove_dir_all(&self.path);
-        let _ = std::fs::remove_file(&self.lock_path);
+        remove_best_effort_with_retry(&self.path, |path| std::fs::remove_dir_all(path));
+        remove_best_effort_with_retry(&self.lock_path, |path| std::fs::remove_file(path));
     }
 }
 
@@ -575,12 +639,21 @@ pub struct BackendTicketStore {
 }
 
 impl BackendTicketStore {
-    pub fn new() -> Result<Self, String> {
-        let staging = StagingDirectory::new()?;
-        Ok(Self {
+    fn with_staging(staging: StagingDirectory) -> Self {
+        Self {
             tickets: Mutex::new(HashMap::new()),
             staging,
-        })
+        }
+    }
+
+    pub fn new() -> Result<Self, String> {
+        Ok(Self::with_staging(StagingDirectory::new()?))
+    }
+
+    /// Test-only constructor that isolates the staging base.
+    #[cfg(test)]
+    fn new_in(base: PathBuf) -> Result<Self, String> {
+        Ok(Self::with_staging(StagingDirectory::new_in(base)?))
     }
 
     pub fn staging(&self) -> &StagingDirectory {
@@ -2116,6 +2189,50 @@ mod tests {
     use super::*;
     use crate::security::ids::ProposalId;
 
+    /// A staging base private to a single test.
+    ///
+    /// The production base is shared by every process and thread. Using it from
+    /// tests makes them race with each other (and with any other running
+    /// instance): a peer's sweep can transiently hold a lock file open and make a
+    /// best-effort delete fail. Each test that asserts on the contents of a base
+    /// therefore gets its own directory here.
+    fn unique_test_base() -> PathBuf {
+        let id = generate_os_random_id("tbase").expect("random test base id");
+        std::env::temp_dir().join(format!("shellaxon-staging-test-{id}"))
+    }
+
+    /// A `BackendTicketStore` bound to a private staging base.
+    ///
+    /// Dereferences to the store, and removes the private base on drop, so tests
+    /// neither share the process-wide staging directory nor leave temporary
+    /// directories behind.
+    struct IsolatedTicketStore {
+        base: PathBuf,
+        store: BackendTicketStore,
+    }
+
+    impl IsolatedTicketStore {
+        fn new() -> Self {
+            let base = unique_test_base();
+            let store = BackendTicketStore::new_in(base.clone()).expect("isolated ticket store");
+            Self { base, store }
+        }
+    }
+
+    impl std::ops::Deref for IsolatedTicketStore {
+        type Target = BackendTicketStore;
+
+        fn deref(&self) -> &Self::Target {
+            &self.store
+        }
+    }
+
+    impl Drop for IsolatedTicketStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
     #[test]
     fn test_path_canonicalization_and_validation() {
         assert_eq!(canonicalize_remote_path("/").unwrap(), "/");
@@ -2268,7 +2385,7 @@ mod tests {
 
     #[test]
     fn test_ticket_store_lifecycle_and_pruning() {
-        let store = BackendTicketStore::new().unwrap();
+        let store = IsolatedTicketStore::new();
 
         let text_ticket = TextTicket {
             ticket_id: "tkt-01".to_string(),
@@ -2296,7 +2413,7 @@ mod tests {
     fn test_duplicate_ticket_key_is_rejected_and_new_staging_is_cleaned() {
         use std::io::Write;
 
-        let store = BackendTicketStore::new().unwrap();
+        let store = IsolatedTicketStore::new();
         let now = 1_700_000_000;
         let proposal_id = ProposalId::new("prop-duplicate");
         let first = TextTicket {
@@ -2457,7 +2574,7 @@ mod tests {
 
     #[test]
     fn test_ticket_one_shot_consumption_prevents_reuse() {
-        let store = BackendTicketStore::new().unwrap();
+        let store = IsolatedTicketStore::new();
         let text_ticket = TextTicket {
             ticket_id: "tkt-one-shot".to_string(),
             proposal_id: ProposalId::new("prop-one-shot"),
@@ -2484,7 +2601,7 @@ mod tests {
 
     #[test]
     fn test_ticket_field_binding_session_generation() {
-        let store = BackendTicketStore::new().unwrap();
+        let store = IsolatedTicketStore::new();
         let ticket = TextTicket {
             ticket_id: "tkt-bind".to_string(),
             proposal_id: ProposalId::new("prop-bind"),
@@ -2515,7 +2632,7 @@ mod tests {
 
     #[test]
     fn test_ticket_cleanup_on_session_disconnect() {
-        let store = BackendTicketStore::new().unwrap();
+        let store = IsolatedTicketStore::new();
 
         // Insert tickets for two sessions
         let t1 = TextTicket {
@@ -2554,7 +2671,7 @@ mod tests {
 
     #[test]
     fn test_ticket_cleanup_generation_boundary() {
-        let store = BackendTicketStore::new().unwrap();
+        let store = IsolatedTicketStore::new();
         let t_gen3 = TextTicket {
             ticket_id: "tkt-g3".to_string(),
             proposal_id: ProposalId::new("prop-g3"),
@@ -2588,7 +2705,7 @@ mod tests {
 
     #[test]
     fn test_ticket_capacity_limit() {
-        let store = BackendTicketStore::new().unwrap();
+        let store = IsolatedTicketStore::new();
         for i in 0..MAX_PENDING_TICKETS {
             let t = TextTicket {
                 ticket_id: format!("tkt-cap-{}", i),
@@ -2958,7 +3075,8 @@ mod tests {
 
     #[test]
     fn test_staging_directory_lifecycle() {
-        let stg = StagingDirectory::new().unwrap();
+        let base = unique_test_base();
+        let stg = StagingDirectory::new_in(base.clone()).unwrap();
         assert!(stg.path().exists());
         assert!(stg.path().is_dir());
 
@@ -2975,11 +3093,13 @@ mod tests {
         drop(stg);
         // Best-effort cleanup: directory should be removed
         assert!(!stg_path.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn test_staging_sweep_removes_legacy_directory_without_lock() {
-        let base = std::env::temp_dir().join("shellaxon-staging");
+        let base = unique_test_base();
         std::fs::create_dir_all(&base).unwrap();
 
         // A leftover from a build that predates the liveness lock: it has no
@@ -2991,7 +3111,7 @@ mod tests {
         std::fs::create_dir_all(&legacy).unwrap();
         assert!(legacy.exists());
 
-        let stg = StagingDirectory::new().unwrap();
+        let stg = StagingDirectory::new_in(base.clone()).unwrap();
 
         assert!(
             !legacy.exists(),
@@ -2999,11 +3119,14 @@ mod tests {
         );
         assert!(stg.path().exists(), "the new staging directory must exist");
         assert_ne!(stg.path(), legacy.as_path());
+
+        drop(stg);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn test_staging_sweep_preserves_directory_with_held_lock() {
-        let base = std::env::temp_dir().join("shellaxon-staging");
+        let base = unique_test_base();
         std::fs::create_dir_all(&base).unwrap();
 
         // Simulate a *live* peer instance: a staging directory whose sibling
@@ -3014,7 +3137,7 @@ mod tests {
         std::fs::create_dir_all(&live).unwrap();
         let held = open_exclusive_lock(&staging_lock_path(&base, &live_name), true).unwrap();
 
-        let stg = StagingDirectory::new().unwrap();
+        let stg = StagingDirectory::new_in(base.clone()).unwrap();
 
         assert!(
             live.exists(),
@@ -3023,13 +3146,15 @@ mod tests {
         assert!(stg.path().exists());
 
         drop(held);
+        drop(stg);
         let _ = std::fs::remove_dir_all(&live);
         let _ = std::fs::remove_file(staging_lock_path(&base, &live_name));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn test_staging_sweep_preserves_lock_held_before_directory_exists() {
-        let base = std::env::temp_dir().join("shellaxon-staging");
+        let base = unique_test_base();
         std::fs::create_dir_all(&base).unwrap();
 
         // The precise state of an instance that has taken its liveness lock but
@@ -3040,7 +3165,7 @@ mod tests {
         let pending_lock = staging_lock_path(&base, &pending_name);
         let held = open_exclusive_lock(&pending_lock, true).unwrap();
 
-        let stg = StagingDirectory::new().unwrap();
+        let stg = StagingDirectory::new_in(base.clone()).unwrap();
         assert!(stg.path().exists());
         assert!(
             pending_lock.exists(),
@@ -3048,12 +3173,19 @@ mod tests {
         );
 
         drop(held);
+        drop(stg);
         let _ = std::fs::remove_file(&pending_lock);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn test_staging_drop_removes_directory_and_lock() {
-        let stg = StagingDirectory::new().unwrap();
+        // A private base: with the shared one, an unrelated process's sweep can
+        // probe this exact lock file while the drop deletes it, which is what
+        // made this assertion flaky under concurrency. The assertions are
+        // unchanged.
+        let test_base = unique_test_base();
+        let stg = StagingDirectory::new_in(test_base.clone()).unwrap();
         let dir = stg.path().to_path_buf();
         let base = dir.parent().unwrap().to_path_buf();
         let dir_name = dir.file_name().unwrap().to_string_lossy().into_owned();
@@ -3072,20 +3204,27 @@ mod tests {
             !lock.exists(),
             "the liveness lock file must be removed on drop (no lock leak)"
         );
+
+        let _ = std::fs::remove_dir_all(&test_base);
     }
 
     #[test]
     fn test_staging_concurrent_instances_never_reclaim_each_other() {
-        // Many instances start up concurrently against the shared staging base
-        // (exactly as the test suite itself does). The liveness lock is taken
+        // Many instances start up concurrently against one shared base (a private
+        // one, so only this test's threads contend). The liveness lock is taken
         // before the directory is created, so no instance may ever reclaim a
         // peer: every creation must succeed and every directory must survive
         // until it is dropped.
+        let base = unique_test_base();
+        std::fs::create_dir_all(&base).unwrap();
+
         let workers: Vec<std::thread::JoinHandle<()>> = (0..8)
             .map(|_| {
-                std::thread::spawn(|| {
+                let base = base.clone();
+                std::thread::spawn(move || {
                     for _ in 0..25 {
-                        let stg = StagingDirectory::new().expect("concurrent new must succeed");
+                        let stg = StagingDirectory::new_in(base.clone())
+                            .expect("concurrent new must succeed");
                         assert!(
                             stg.path().is_dir(),
                             "a live staging directory must never be reclaimed by a peer"
@@ -3098,11 +3237,13 @@ mod tests {
         for worker in workers {
             worker.join().expect("worker thread must not panic");
         }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn test_staging_sweep_failure_does_not_block_new() {
-        let base = std::env::temp_dir().join("shellaxon-staging");
+        let base = unique_test_base();
         std::fs::create_dir_all(&base).unwrap();
 
         // A stale directory that cannot be removed. On Windows its child file is
@@ -3129,17 +3270,19 @@ mod tests {
         };
 
         // A cleanup failure must never surface as an error from `new`.
-        let stg = StagingDirectory::new().unwrap();
+        let stg = StagingDirectory::new_in(base.clone()).unwrap();
         assert!(stg.path().exists());
 
         #[cfg(windows)]
         drop(blocker);
         let _ = std::fs::remove_dir_all(&stuck);
+        drop(stg);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn test_upload_ticket_staging_cleanup_on_remove() {
-        let store = BackendTicketStore::new().unwrap();
+        let store = IsolatedTicketStore::new();
         let (staging_path, _file) = store.staging().create_staging_file().unwrap();
         std::fs::write(&staging_path, b"upload data").unwrap();
         assert!(staging_path.exists());
