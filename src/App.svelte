@@ -455,6 +455,25 @@
     activeNav = 'connections';
   }
 
+  /**
+   * Handles a click on a global navigation destination.
+   *
+   * Showing the host list is gated on *two* pieces of workspace state — `activeNav`
+   * and `isHostPanelVisible` — but a navigation click previously set only the
+   * former. Once the panel had been collapsed (from its own control, or from the
+   * top-bar layout menu), clicking "连接" re-assigned `activeNav` to the value it
+   * already held: no state change, no re-render, and the button appeared dead,
+   * with the layout menu as the only way back. Re-asserting visibility here makes
+   * navigation and the collapse control consistent: asking for the connections
+   * view always reveals it.
+   */
+  function handleNavChange(nav: string) {
+    activeNav = nav;
+    if (nav === 'connections') {
+      isHostPanelVisible = true;
+    }
+  }
+
   function handleReviewOperation(op: ProposedOperation | {
     hostId: string;
     sessionId?: string;
@@ -532,7 +551,7 @@
   <div class="workspace-layout">
     <SidebarNav
       {activeNav}
-      onNavChange={(nav) => (activeNav = nav)}
+      onNavChange={handleNavChange}
       onOpenSettings={handleOpenSettings}
     />
 
