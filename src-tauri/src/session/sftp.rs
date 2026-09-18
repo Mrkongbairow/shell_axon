@@ -326,9 +326,145 @@ impl BackendTicket {
     }
 }
 
+/// Prefix shared by every per-process staging directory name.
+const STAGING_DIR_PREFIX: &str = "process_";
+
+/// Suffix of the sibling liveness-lock file that guards a staging directory.
+const STAGING_LOCK_SUFFIX: &str = ".lock";
+
+/// Upper bound on how many direct children of the staging base directory a
+/// single startup sweep inspects, keeping worst-case startup work bounded.
+const MAX_STAGING_SWEEP_ENTRIES: usize = 256;
+
+/// Opens `lock_path` and holds it exclusively for the lifetime of the returned
+/// handle, creating the file first when `create` is set.
+///
+/// While the handle is alive no other process can take the same lock, so a peer
+/// can tell whether the owning process is still running by attempting the same
+/// exclusive open. On Windows this uses `share_mode(0)` (deny all sharing);
+/// elsewhere an advisory exclusive lock is taken via [`std::fs::File::try_lock`].
+fn open_exclusive_lock(lock_path: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+    if create {
+        opts.create(true);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Deny every other handle so a concurrent instance's probe fails while
+        // we hold the lock.
+        opts.share_mode(0);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let file = opts.open(lock_path)?;
+
+    #[cfg(not(windows))]
+    {
+        // Advisory exclusive lock; `WouldBlock` means a live process holds it.
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "staging liveness lock is held by a live process",
+                ));
+            }
+            Err(std::fs::TryLockError::Error(inner)) => return Err(inner),
+        }
+    }
+
+    Ok(file)
+}
+
+/// Path of the sibling liveness-lock file that guards the directory `dir_name`.
+fn staging_lock_path(base: &Path, dir_name: &str) -> PathBuf {
+    base.join(format!("{dir_name}{STAGING_LOCK_SUFFIX}"))
+}
+
+/// Runs `remove` only when `lock_path` is not held by a live process.
+///
+/// The probe handle is released before `remove` runs, because on Windows an
+/// exclusively-held file cannot itself be deleted. Returns `true` on removal.
+fn reclaim_if_unlocked(lock_path: &Path, remove: impl FnOnce() -> std::io::Result<()>) -> bool {
+    match open_exclusive_lock(lock_path, false) {
+        Ok(guard) => {
+            drop(guard);
+            remove().is_ok()
+        }
+        // Still held by a running instance (or unreadable): never touch it.
+        Err(_) => false,
+    }
+}
+
+/// Sweeps `base` for staging artifacts left behind by processes that are no
+/// longer running, and reclaims them.
+///
+/// A staging directory's liveness lock is always created *before* the directory
+/// itself, so a visible `process_*` directory always already has a lock: a
+/// concurrent sweep can never delete a directory that another instance is still
+/// bringing up. Cleanup is best-effort and never reports an error, so it can
+/// never prevent the application from starting.
+fn sweep_abandoned_staging_directories(base: &Path) {
+    let entries = match std::fs::read_dir(base) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+
+    // Bounded: only the first `MAX_STAGING_SWEEP_ENTRIES` direct children are
+    // inspected, so worst-case startup work stays bounded.
+    for entry in entries.flatten().take(MAX_STAGING_SWEEP_ENTRIES) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(STAGING_DIR_PREFIX) {
+            continue;
+        }
+
+        let path = entry.path();
+
+        if path.is_dir() {
+            // A directory is only ever created after its lock is already held,
+            // so a directory without a sibling lock can only be a leftover from
+            // a build that predates this mechanism: it is safe to reclaim.
+            let lock_path = staging_lock_path(base, &name);
+            if !lock_path.exists() {
+                let _ = std::fs::remove_dir_all(&path);
+                continue;
+            }
+            let _ = reclaim_if_unlocked(&lock_path, || {
+                std::fs::remove_dir_all(&path)?;
+                let _ = std::fs::remove_file(&lock_path);
+                Ok(())
+            });
+        } else if let Some(dir_name) = name.strip_suffix(STAGING_LOCK_SUFFIX) {
+            // Orphan lock file: its directory never materialised, i.e. the
+            // process died right after taking the lock. Reclaim it if unlocked;
+            // if it is still held, another instance is mid-startup.
+            if base.join(dir_name).exists() {
+                // The matching directory entry drives its own reclamation.
+                continue;
+            }
+            let _ = reclaim_if_unlocked(&path, || std::fs::remove_file(&path));
+        }
+    }
+}
+
 /// Backend-owned per-process random staging directory.
 pub struct StagingDirectory {
     path: PathBuf,
+    /// Path of the sibling liveness-lock file held for this directory.
+    lock_path: PathBuf,
+    /// Liveness guard: holds an exclusive OS lock on `lock_path` while this
+    /// directory is alive, so concurrent instances can recognise it as owned by
+    /// a running process. `None` only after [`Drop`] has released it.
+    lock_guard: Option<std::fs::File>,
 }
 
 impl StagingDirectory {
@@ -347,18 +483,46 @@ impl StagingDirectory {
         let base = std::env::temp_dir().join("shellaxon-staging");
 
         std::fs::create_dir_all(&base).map_err(|_| "创建受保护暂存根目录失败".to_string())?;
-        let path = base.join(format!("process_{}_{}", std::process::id(), rand_id));
-        std::fs::create_dir(&path).map_err(|_| "创建独占暂存目录失败".to_string())?;
+
+        // Reclaim staging artifacts abandoned by earlier, now-dead instances
+        // before creating our own. Best-effort: never blocks startup.
+        sweep_abandoned_staging_directories(&base);
+
+        let stem = format!("{}{}_{}", STAGING_DIR_PREFIX, std::process::id(), rand_id);
+        let path = base.join(&stem);
+        let lock_path = staging_lock_path(&base, &stem);
+
+        // Take the liveness lock *before* creating the directory, so the
+        // directory is never observable by a concurrent sweep without a held
+        // lock. Roll back on any failure so nothing is left behind.
+        let lock_guard = match open_exclusive_lock(&lock_path, true) {
+            Ok(guard) => guard,
+            Err(_) => return Err("创建暂存目录存活锁失败".to_string()),
+        };
+
+        if std::fs::create_dir(&path).is_err() {
+            drop(lock_guard);
+            let _ = std::fs::remove_file(&lock_path);
+            return Err("创建独占暂存目录失败".to_string());
+        }
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let perms = std::fs::Permissions::from_mode(0o700);
-            std::fs::set_permissions(&path, perms)
-                .map_err(|_| "设置暂存目录权限失败".to_string())?;
+            if std::fs::set_permissions(&path, perms).is_err() {
+                drop(lock_guard);
+                let _ = std::fs::remove_dir_all(&path);
+                let _ = std::fs::remove_file(&lock_path);
+                return Err("设置暂存目录权限失败".to_string());
+            }
         }
 
-        Ok(Self { path })
+        Ok(Self {
+            path,
+            lock_path,
+            lock_guard: Some(lock_guard),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -397,7 +561,11 @@ impl StagingDirectory {
 
 impl Drop for StagingDirectory {
     fn drop(&mut self) {
+        // Release the liveness lock first: on Windows an exclusively-held file
+        // would otherwise block removal of the lock file itself.
+        drop(self.lock_guard.take());
         let _ = std::fs::remove_dir_all(&self.path);
+        let _ = std::fs::remove_file(&self.lock_path);
     }
 }
 
@@ -1677,6 +1845,23 @@ impl SftpManager {
             return Err("下载目标所在父目录不存在或不是有效目录".to_string());
         }
 
+        // Fail closed on an existing destination that is not a plain file.
+        //
+        // `symlink_metadata` deliberately does not follow the link, so a symlink is
+        // seen as a symlink. Replacing one would silently redirect or destroy
+        // something the user did not choose — and an existing directory would make the
+        // final rename fail with a confusing error instead of a clear one.
+        if let Ok(meta) = std::fs::symlink_metadata(dest_path) {
+            if meta.file_type().is_symlink() {
+                return Err(
+                    "下载目标是一个符号链接，已拒绝覆盖。请选择一个普通文件路径。".to_string(),
+                );
+            }
+            if meta.is_dir() {
+                return Err("下载目标是一个目录，已拒绝覆盖。请指定文件名。".to_string());
+            }
+        }
+
         let transfer_id = format!(
             "xfer-dl-{}",
             generate_os_random_id("dl").map_err(|_| "生成下载传输标识失败".to_string())?
@@ -2474,6 +2659,63 @@ mod tests {
         assert!(!tok_g5.load(Ordering::SeqCst));
     }
 
+    /// A directory at the destination must be refused before any work starts, rather
+    /// than failing later at the rename with a confusing error.
+    #[tokio::test]
+    async fn test_download_refuses_a_directory_destination() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("shellaxon_dl_dir_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let mgr = SftpManager::new();
+        let dir_dest = temp_dir.join("a-directory");
+        std::fs::create_dir_all(&dir_dest).unwrap();
+
+        let err = mgr
+            .execute_download(None, true, "sess-dl-01", 1, "/remote/file.txt", &dir_dest)
+            .await
+            .expect_err("a directory destination must be refused");
+        assert!(err.contains("目录"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// A symlink at the destination must be refused rather than replaced: the user
+    /// chose a path, not whatever it happens to point at.
+    ///
+    /// Unix-only because creating a symlink on Windows needs elevation, so the test
+    /// could not run there without changing its meaning.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_download_refuses_a_symlink_destination() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("shellaxon_dl_link_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let mgr = SftpManager::new();
+        let target = temp_dir.join("real-target.txt");
+        std::fs::write(&target, b"do not replace me").unwrap();
+        let link_dest = temp_dir.join("a-link.txt");
+        symlink(&target, &link_dest).unwrap();
+
+        let err = mgr
+            .execute_download(None, true, "sess-dl-01", 1, "/remote/file.txt", &link_dest)
+            .await
+            .expect_err("a symlink destination must be refused");
+        assert!(err.contains("符号链接"), "unexpected error: {err}");
+
+        // The link and its target are both untouched.
+        assert_eq!(std::fs::read(&target).unwrap(), b"do not replace me");
+        assert!(std::fs::symlink_metadata(&link_dest)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
     #[test]
     fn test_download_preservation_on_atomic_failure() {
         let temp_dir = std::env::temp_dir().join(format!("test_preserve_{}", date_now()));
@@ -2733,6 +2975,166 @@ mod tests {
         drop(stg);
         // Best-effort cleanup: directory should be removed
         assert!(!stg_path.exists());
+    }
+
+    #[test]
+    fn test_staging_sweep_removes_legacy_directory_without_lock() {
+        let base = std::env::temp_dir().join("shellaxon-staging");
+        std::fs::create_dir_all(&base).unwrap();
+
+        // A leftover from a build that predates the liveness lock: it has no
+        // sibling lock, so no live holder can exist.
+        let legacy = base.join(format!(
+            "process_999999_{}",
+            generate_os_random_id("stg").unwrap()
+        ));
+        std::fs::create_dir_all(&legacy).unwrap();
+        assert!(legacy.exists());
+
+        let stg = StagingDirectory::new().unwrap();
+
+        assert!(
+            !legacy.exists(),
+            "a legacy staging directory without a lock must be reclaimed"
+        );
+        assert!(stg.path().exists(), "the new staging directory must exist");
+        assert_ne!(stg.path(), legacy.as_path());
+    }
+
+    #[test]
+    fn test_staging_sweep_preserves_directory_with_held_lock() {
+        let base = std::env::temp_dir().join("shellaxon-staging");
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Simulate a *live* peer instance: a staging directory whose sibling
+        // lock is held exclusively. This is the key guard against deleting the
+        // staging directory of another running Shellaxon instance.
+        let live_name = format!("process_999998_{}", generate_os_random_id("stg").unwrap());
+        let live = base.join(&live_name);
+        std::fs::create_dir_all(&live).unwrap();
+        let held = open_exclusive_lock(&staging_lock_path(&base, &live_name), true).unwrap();
+
+        let stg = StagingDirectory::new().unwrap();
+
+        assert!(
+            live.exists(),
+            "a staging directory whose liveness lock is held must never be reclaimed"
+        );
+        assert!(stg.path().exists());
+
+        drop(held);
+        let _ = std::fs::remove_dir_all(&live);
+        let _ = std::fs::remove_file(staging_lock_path(&base, &live_name));
+    }
+
+    #[test]
+    fn test_staging_sweep_preserves_lock_held_before_directory_exists() {
+        let base = std::env::temp_dir().join("shellaxon-staging");
+        std::fs::create_dir_all(&base).unwrap();
+
+        // The precise state of an instance that has taken its liveness lock but
+        // has not yet created its directory: a held lock with no matching
+        // directory. This is the window the previous design left open, and it
+        // must never be reclaimed.
+        let pending_name = format!("process_999995_{}", generate_os_random_id("stg").unwrap());
+        let pending_lock = staging_lock_path(&base, &pending_name);
+        let held = open_exclusive_lock(&pending_lock, true).unwrap();
+
+        let stg = StagingDirectory::new().unwrap();
+        assert!(stg.path().exists());
+        assert!(
+            pending_lock.exists(),
+            "a lock held by a starting instance must never be reclaimed"
+        );
+
+        drop(held);
+        let _ = std::fs::remove_file(&pending_lock);
+    }
+
+    #[test]
+    fn test_staging_drop_removes_directory_and_lock() {
+        let stg = StagingDirectory::new().unwrap();
+        let dir = stg.path().to_path_buf();
+        let base = dir.parent().unwrap().to_path_buf();
+        let dir_name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let lock = staging_lock_path(&base, &dir_name);
+
+        assert!(dir.exists());
+        assert!(lock.exists(), "a live staging directory must hold its lock");
+
+        drop(stg);
+
+        assert!(
+            !dir.exists(),
+            "the staging directory must be removed on drop"
+        );
+        assert!(
+            !lock.exists(),
+            "the liveness lock file must be removed on drop (no lock leak)"
+        );
+    }
+
+    #[test]
+    fn test_staging_concurrent_instances_never_reclaim_each_other() {
+        // Many instances start up concurrently against the shared staging base
+        // (exactly as the test suite itself does). The liveness lock is taken
+        // before the directory is created, so no instance may ever reclaim a
+        // peer: every creation must succeed and every directory must survive
+        // until it is dropped.
+        let workers: Vec<std::thread::JoinHandle<()>> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..25 {
+                        let stg = StagingDirectory::new().expect("concurrent new must succeed");
+                        assert!(
+                            stg.path().is_dir(),
+                            "a live staging directory must never be reclaimed by a peer"
+                        );
+                    }
+                })
+            })
+            .collect();
+
+        for worker in workers {
+            worker.join().expect("worker thread must not panic");
+        }
+    }
+
+    #[test]
+    fn test_staging_sweep_failure_does_not_block_new() {
+        let base = std::env::temp_dir().join("shellaxon-staging");
+        std::fs::create_dir_all(&base).unwrap();
+
+        // A stale directory that cannot be removed. On Windows its child file is
+        // held with an exclusive share mode, which makes `remove_dir_all` fail;
+        // on other platforms the removal simply succeeds. Either way the sweep
+        // must stay best-effort.
+        let stuck = base.join(format!(
+            "process_999997_{}",
+            generate_os_random_id("stg").unwrap()
+        ));
+        std::fs::create_dir_all(&stuck).unwrap();
+
+        #[cfg(windows)]
+        let blocker = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(stuck.join("stg_blocker.dat"))
+                .unwrap()
+        };
+
+        // A cleanup failure must never surface as an error from `new`.
+        let stg = StagingDirectory::new().unwrap();
+        assert!(stg.path().exists());
+
+        #[cfg(windows)]
+        drop(blocker);
+        let _ = std::fs::remove_dir_all(&stuck);
     }
 
     #[test]

@@ -2,7 +2,26 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mount, unmount, tick } from 'svelte';
 import SftpPanel from '../components/SftpPanel.svelte';
 import SftpConnectionHarness from './fixtures/SftpConnectionHarness.svelte';
-import { DEMO_SFTP_FILES, DEMO_TRANSFERS } from '../data/demoWorkspace';
+import type { SftpFileItem } from '../types/workspace';
+import {
+  emitMockSftpTransferProgress,
+  clearMockSftpProgressListeners,
+  type SftpTransferProgressEvent,
+} from '../services/tauriClient';
+
+/**
+ * SFTP listing used by these tests.
+ *
+ * Defined locally so the tests do not depend on the demo fixture, which is kept
+ * deliberately minimal. The panel needs a directory to navigate into, so this
+ * fixture carries one.
+ */
+const TEST_SFTP_FILES: SftpFileItem[] = [
+  { name: 'logs', isDirectory: true, size: '-', permissions: 'drwxr-xr-x', modifiedAt: '2024-05-14 09:12' },
+  { name: 'config', isDirectory: true, size: '-', permissions: 'drwxr-xr-x', modifiedAt: '2024-05-12 16:08' },
+  { name: 'nginx.conf', isDirectory: false, size: '2.4 KB', permissions: 'rw-r--r--', modifiedAt: '2024-05-14 09:40' },
+  { name: 'app.service', isDirectory: false, size: '1.2 KB', permissions: 'rw-r--r--', modifiedAt: '2024-05-10 11:21' },
+];
 
 async function flushUi() {
   for (let i = 0; i < 5; i++) {
@@ -27,8 +46,8 @@ describe('SftpPanel & Auxiliary Tools Workflow', () => {
     const component = mount(SftpPanel, {
       target,
       props: {
-        files: DEMO_SFTP_FILES,
-        transfers: DEMO_TRANSFERS,
+        files: TEST_SFTP_FILES,
+        transfers: [],
         activeHostId: 'web-prod-01',
       },
     });
@@ -51,9 +70,12 @@ describe('SftpPanel & Auxiliary Tools Workflow', () => {
     logsRow?.click();
     await flushUi();
 
-    // Path input should update to /var/www/app/logs
+    // Path input reflects the navigation. The panel no longer hardcodes a demo
+    // root: with no session it starts from the filesystem root, so the assertion
+    // is on the absolute result rather than on a fixture-specific path.
     const pathInput = target.querySelector('.path-bar input') as HTMLInputElement;
-    expect(pathInput.value).toBe('/var/www/app/logs');
+    expect(pathInput.value.startsWith('/')).toBe(true);
+    expect(pathInput.value.endsWith('/logs')).toBe(true);
 
     unmount(component);
   });
@@ -63,13 +85,14 @@ describe('SftpPanel & Auxiliary Tools Workflow', () => {
     await flushUi();
 
     expect(target.textContent).toContain('SSH 会话尚未连接');
-    expect(target.textContent).not.toContain('nginx.conf');
+    expect(target.textContent).not.toContain('readme.txt');
 
     component.setSessionStatus('connected');
     await flushUi();
 
     expect(target.textContent).not.toContain('SSH 会话尚未连接');
-    expect(target.textContent).toContain('nginx.conf');
+    // The browser-preview listing now resolves from the demo fixture.
+    expect(target.textContent).toContain('readme.txt');
 
     unmount(component);
   });
@@ -79,8 +102,8 @@ describe('SftpPanel & Auxiliary Tools Workflow', () => {
     const component = mount(SftpPanel, {
       target,
       props: {
-        files: DEMO_SFTP_FILES,
-        transfers: DEMO_TRANSFERS,
+        files: TEST_SFTP_FILES,
+        transfers: [],
         activeHostId: 'web-prod-01',
         activeSessionId: 'sess-demo-01',
         onReviewCommand,
@@ -89,18 +112,23 @@ describe('SftpPanel & Auxiliary Tools Workflow', () => {
 
     await flushUi();
 
-    const nginxRow = Array.from(target.querySelectorAll('tr')).find((row) =>
-      row.textContent?.includes('nginx.conf')
+    // With a session id present the panel loads its listing from the client, so
+    // the row to preview is the one the browser-preview backend actually serves.
+    const fileRow = Array.from(target.querySelectorAll('tr')).find((row) =>
+      row.textContent?.includes('readme.txt')
     );
-    const previewBtn = nginxRow?.querySelector('.inline-btn') as HTMLButtonElement;
-    expect(previewBtn).not.toBeNull();
+    expect(fileRow).toBeDefined();
+    const previewBtn = fileRow?.querySelector('.inline-btn') as HTMLButtonElement | undefined;
+    expect(previewBtn).toBeDefined();
 
-    previewBtn.click();
+    previewBtn!.click();
     await flushUi();
 
     const previewPanel = target.querySelector('.file-preview-panel');
     expect(previewPanel).not.toBeNull();
-    expect(previewPanel?.textContent).toContain('server');
+    // No remote filesystem in the browser preview: the panel must show the honest
+    // response rather than fixture content that looks like a real file.
+    expect(previewPanel?.textContent).toContain('浏览器预览');
     expect(previewPanel?.textContent).toContain('只读预览');
     expect(onReviewCommand).not.toHaveBeenCalled();
 
@@ -111,8 +139,8 @@ describe('SftpPanel & Auxiliary Tools Workflow', () => {
     const component = mount(SftpPanel, {
       target,
       props: {
-        files: DEMO_SFTP_FILES,
-        transfers: DEMO_TRANSFERS,
+        files: TEST_SFTP_FILES,
+        transfers: [],
         activeHostId: 'web-prod-01',
       },
     });
@@ -158,8 +186,8 @@ describe('SftpPanel & Auxiliary Tools Workflow', () => {
     const component = mount(SftpPanel, {
       target,
       props: {
-        files: DEMO_SFTP_FILES,
-        transfers: DEMO_TRANSFERS,
+        files: TEST_SFTP_FILES,
+        transfers: [],
         activeHostId: 'web-prod-01',
         activeSessionId: 'sess-demo-01',
         onReviewCommand,
@@ -208,9 +236,13 @@ describe('SftpPanel & Auxiliary Tools Workflow', () => {
     const component = mount(SftpPanel, {
       target,
       props: {
-        files: DEMO_SFTP_FILES,
-        transfers: DEMO_TRANSFERS,
+        files: TEST_SFTP_FILES,
+        transfers: [],
         activeHostId: 'web-prod-01',
+        // A controlled operation requires a live session: without one the panel
+        // must refuse rather than build a proposal for a session that is not there.
+        activeSessionId: 'sess-prod-01',
+        activeSessionStatus: 'connected',
         onPrefillCommand,
         onReviewCommand,
       },
@@ -235,7 +267,11 @@ describe('SftpPanel & Auxiliary Tools Workflow', () => {
     expect(onPrefillCommand).toHaveBeenCalledTimes(1);
     expect(onPrefillCommand).toHaveBeenCalledWith(expect.stringContaining('nginx'));
 
-    // High risk snippet: triggers review
+    // Prefill must never submit anything by itself.
+    expect(onReviewCommand).not.toHaveBeenCalled();
+
+    // High risk snippet: routed through the native proposal builder so the
+    // command that would run is the authoritative one, not the display string.
     const reviewBtn = target.querySelector('.btn-snip-action.review') as HTMLButtonElement;
     expect(reviewBtn).not.toBeNull();
     reviewBtn.click();
@@ -244,11 +280,41 @@ describe('SftpPanel & Auxiliary Tools Workflow', () => {
     expect(onReviewCommand).toHaveBeenCalledTimes(1);
     expect(onReviewCommand).toHaveBeenCalledWith(
       expect.objectContaining({
-        command: 'sudo systemctl restart app.service',
+        command: 'sudo systemctl restart app',
         risk: 'high',
         capability: 'service:control',
       })
     );
+
+    unmount(component);
+  });
+
+  it('refuses to review a snippet that has no controlled capability', async () => {
+    const onReviewCommand = vi.fn();
+    const component = mount(SftpPanel, {
+      target,
+      props: {
+        files: TEST_SFTP_FILES,
+        transfers: [],
+        activeHostId: 'prod-01',
+        activeSessionId: 'sess-prod-01',
+        activeSessionStatus: 'connected',
+        onReviewCommand,
+      },
+    });
+
+    await flushUi();
+
+    const snipTab = target.querySelector('[data-testid="tool-tab-snippets"]') as HTMLButtonElement;
+    snipTab.click();
+    await flushUi();
+
+    // A high-risk-looking snippet with no typed capability must not open a review
+    // dialog that could never be approved, and must not send a raw command.
+    // Only snippets carrying a capability expose the review button.
+    const reviewButtons = target.querySelectorAll('.btn-snip-action.review');
+    expect(reviewButtons.length).toBe(1);
+    expect(onReviewCommand).not.toHaveBeenCalled();
 
     unmount(component);
   });
@@ -259,8 +325,8 @@ describe('SftpPanel & Auxiliary Tools Workflow', () => {
     const component = mount(SftpPanel, {
       target,
       props: {
-        files: DEMO_SFTP_FILES,
-        transfers: DEMO_TRANSFERS,
+        files: TEST_SFTP_FILES,
+        transfers: [],
         activeHostId: 'web-prod-01',
         activeSessionId: 'sess-demo-01',
         onPrefillCommand,
@@ -338,10 +404,12 @@ describe('SftpPanel & Auxiliary Tools Workflow', () => {
     // SFTP file list and read
     const files = await listSftpFiles('sess-demo-01', '/var/www/app');
     expect(files.length).toBeGreaterThan(0);
-    expect(files.some((f) => f.name === 'nginx.conf')).toBe(true);
+    expect(files.some((f) => f.name === 'readme.txt')).toBe(true);
 
-    const content = await readSftpFile('sess-demo-01', '/var/www/app/nginx.conf');
-    expect(content).toContain('server');
+    const content = await readSftpFile('sess-demo-01', '/var/www/app/readme.txt');
+    // The browser preview has no remote filesystem and must say so rather than
+    // returning fixture content that looks real.
+    expect(content).toContain('浏览器预览');
 
     // SFTP mutations
     const created = await createSftpFile({ sessionId: 'sess-demo-01', path: '/var/www/app/test.txt' });
@@ -445,8 +513,8 @@ describe('SftpPanel & Auxiliary Tools Workflow', () => {
     const component = mount(SftpPanel, {
       target,
       props: {
-        files: DEMO_SFTP_FILES,
-        transfers: DEMO_TRANSFERS,
+        files: TEST_SFTP_FILES,
+        transfers: [],
         activeHostId: 'web-prod-01',
         activeSessionId: undefined,
       },
@@ -478,8 +546,8 @@ describe('SftpPanel & Auxiliary Tools Workflow', () => {
     const component = mount(SftpPanel, {
       target,
       props: {
-        files: DEMO_SFTP_FILES,
-        transfers: DEMO_TRANSFERS,
+        files: TEST_SFTP_FILES,
+        transfers: [],
         activeHostId: 'web-prod-01',
         activeSessionId: 'sess-demo-01',
         onReviewCommand,
@@ -538,6 +606,226 @@ describe('SftpPanel & Auxiliary Tools Workflow', () => {
     expect(typeof lastDockerCall.onSuccess).toBe('function');
     lastDockerCall.onSuccess();
     await flushUi();
+
+    unmount(component);
+  });
+});
+
+/**
+ * The transfer queue must reflect real native progress events.
+ *
+ * Before this, the strip rendered a fixture row labelled "模拟演示" and nothing
+ * subscribed to `shellaxon://sftp-transfer-progress`, so a real upload showed no
+ * progress at all.
+ */
+describe('SFTP transfer queue', () => {
+  let target: HTMLElement;
+
+  const baseEvent = (
+    overrides: Partial<SftpTransferProgressEvent> = {}
+  ): SftpTransferProgressEvent => ({
+    transferId: 't-1',
+    sessionId: 'sess-prod-01',
+    generation: 1,
+    direction: 'upload',
+    filename: 'backup.tar.gz',
+    bytesCompleted: 512,
+    bytesTotal: 1024,
+    progressPercent: 50,
+    speedFormatted: '1.2 MB/s',
+    status: 'in_progress',
+    ...overrides,
+  });
+
+  function mountPanel(sessionId: string | undefined = 'sess-prod-01') {
+    return mount(SftpPanel, {
+      target,
+      props: {
+        files: TEST_SFTP_FILES,
+        transfers: [],
+        activeHostId: 'prod-01',
+        activeSessionId: sessionId,
+        activeSessionStatus: 'connected',
+      },
+    });
+  }
+
+  beforeEach(() => {
+    clearMockSftpProgressListeners();
+    target = document.createElement('div');
+    document.body.appendChild(target);
+  });
+
+  afterEach(() => {
+    clearMockSftpProgressListeners();
+    document.body.innerHTML = '';
+  });
+
+  it('renders a row for a real progress event', async () => {
+    const component = mountPanel();
+    await flushUi();
+
+    expect(target.querySelector('[data-testid="transfer-queue"]')).toBeNull();
+
+    emitMockSftpTransferProgress(baseEvent());
+    await flushUi();
+
+    const queue = target.querySelector('[data-testid="transfer-queue"]');
+    expect(queue).not.toBeNull();
+    expect(queue?.textContent).toContain('backup.tar.gz');
+    expect(queue?.textContent).toContain('50%');
+
+    unmount(component);
+  });
+
+  it('updates an existing row instead of duplicating it', async () => {
+    const component = mountPanel();
+    await flushUi();
+
+    emitMockSftpTransferProgress(baseEvent());
+    await flushUi();
+    emitMockSftpTransferProgress(baseEvent({ progressPercent: 80, bytesCompleted: 819 }));
+    await flushUi();
+
+    expect(target.querySelectorAll('[data-testid^="transfer-t-1"]').length).toBe(1);
+    expect(target.querySelector('[data-testid="transfer-queue"]')?.textContent).toContain('80%');
+
+    unmount(component);
+  });
+
+  it('ignores events belonging to another session', async () => {
+    const component = mountPanel('sess-prod-01');
+    await flushUi();
+
+    emitMockSftpTransferProgress(baseEvent({ sessionId: 'sess-other-99' }));
+    await flushUi();
+
+    // A transfer from a different host must not appear in this host's queue.
+    expect(target.querySelector('[data-testid="transfer-queue"]')).toBeNull();
+
+    unmount(component);
+  });
+
+  it('does not let a superseded generation overwrite the current row', async () => {
+    const component = mountPanel();
+    await flushUi();
+
+    emitMockSftpTransferProgress(baseEvent({ generation: 5, progressPercent: 90 }));
+    await flushUi();
+    // A late event from the previous connection attempt.
+    emitMockSftpTransferProgress(baseEvent({ generation: 4, progressPercent: 10 }));
+    await flushUi();
+
+    expect(target.querySelector('[data-testid="transfer-queue"]')?.textContent).toContain('90%');
+
+    unmount(component);
+  });
+
+  it('shows completed and failed states, and can clear finished rows', async () => {
+    const component = mountPanel();
+    await flushUi();
+
+    emitMockSftpTransferProgress(baseEvent({ transferId: 't-done', status: 'completed', progressPercent: 100 }));
+    emitMockSftpTransferProgress(baseEvent({ transferId: 't-fail', status: 'failed', errorMessage: 'disk full' }));
+    emitMockSftpTransferProgress(baseEvent({ transferId: 't-live' }));
+    await flushUi();
+
+    const text = target.querySelector('[data-testid="transfer-queue"]')?.textContent ?? '';
+    expect(text).toContain('完成');
+    expect(text).toContain('失败');
+
+    const clearBtn = target.querySelector('[data-testid="btn-clear-transfers"]') as HTMLButtonElement;
+    expect(clearBtn).not.toBeNull();
+    clearBtn.click();
+    await flushUi();
+
+    // Only the in-flight transfer survives.
+    const after = target.querySelector('[data-testid="transfer-queue"]')?.textContent ?? '';
+    expect(after).not.toContain('完成');
+    expect(after).toContain('backup.tar.gz');
+
+    unmount(component);
+  });
+});
+
+/**
+ * Remote file content is untrusted input: a binary file must be reported rather
+ * than rendered into the DOM.
+ */
+describe('SFTP preview safety', () => {
+  let target: HTMLElement;
+
+  beforeEach(() => {
+    target = document.createElement('div');
+    document.body.appendChild(target);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    document.body.innerHTML = '';
+  });
+
+  async function openPreviewFor(content: string) {
+    const client = await import('../services/tauriClient');
+    vi.spyOn(client, 'readSftpFile').mockResolvedValue(content);
+
+    const component = mount(SftpPanel, {
+      target,
+      props: {
+        files: TEST_SFTP_FILES,
+        transfers: [],
+        activeHostId: 'prod-01',
+        activeSessionId: 'sess-prod-01',
+        activeSessionStatus: 'connected',
+      },
+    });
+    await flushUi();
+
+    // With a session id present the panel loads its listing from the client, so
+    // the previewable row is the one the browser-preview backend serves.
+    const row = Array.from(target.querySelectorAll('tr')).find((r) =>
+      r.textContent?.includes('readme.txt')
+    );
+    expect(row).toBeDefined();
+    const btn = row?.querySelector('.inline-btn') as HTMLButtonElement | undefined;
+    expect(btn).toBeDefined();
+    btn!.click();
+    await flushUi();
+    return component;
+  }
+
+  it('refuses to render a binary file and says why', async () => {
+    const component = await openPreviewFor('ELF\u0000\u0001\u0002\u0003binary payload');
+    await flushUi();
+
+    expect(target.querySelector('[data-testid="preview-binary"]')).not.toBeNull();
+    expect(target.querySelector('[data-testid="preview-binary"]')?.textContent).toContain(
+      '二进制'
+    );
+    // The payload must not have reached the DOM.
+    expect(target.textContent).not.toContain('binary payload');
+
+    unmount(component);
+  });
+
+  it('renders text and flags truncation for a large file', async () => {
+    const component = await openPreviewFor('line\n'.repeat(5000));
+    await flushUi();
+
+    expect(target.querySelector('[data-testid="preview-binary"]')).toBeNull();
+    expect(target.querySelector('[data-testid="preview-truncated"]')).not.toBeNull();
+    expect(target.querySelector('.file-preview-panel')?.textContent).toContain('只读预览');
+
+    unmount(component);
+  });
+
+  it('renders a small text file without a truncation notice', async () => {
+    const component = await openPreviewFor('server {\n  listen 80;\n}\n');
+    await flushUi();
+
+    expect(target.querySelector('[data-testid="preview-truncated"]')).toBeNull();
+    expect(target.querySelector('[data-testid="preview-binary"]')).toBeNull();
+    expect(target.querySelector('.file-preview-panel')?.textContent).toContain('listen 80');
 
     unmount(component);
   });

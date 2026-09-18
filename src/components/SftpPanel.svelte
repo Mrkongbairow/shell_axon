@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount, onDestroy } from 'svelte';
   import type { SftpFileItem, TransferQueueItem, PortForwardRule, HostProcessItem, DockerContainerItem, CronTaskItem, SessionStatus } from '../types/workspace';
   import {
     listPortForwards,
@@ -10,6 +11,10 @@
     listCronTasks,
     listSftpFiles,
     readSftpFile,
+    resolveSftpHome,
+    listenSftpTransferProgress,
+    cancelSftpTransfer,
+    type SftpTransferProgressEvent,
     prepareSftpCreateFile,
     prepareSftpCreateDir,
     prepareSftpRename,
@@ -19,6 +24,7 @@
     getDockerLogs,
     proposeKillProcess,
     proposeRestartContainer,
+    evaluateOperationProposal,
   } from '../services/tauriClient';
 
   interface Props {
@@ -55,8 +61,16 @@
 
   let activeToolTab = $state<'sftp' | 'ports' | 'processes' | 'docker' | 'snippets' | 'tasks'>('sftp');
   let showToolsMenu = $state(false);
-  let currentPath = $state('/var/www/app');
-  let selectedFile = $state<string | null>('nginx.conf');
+  /**
+   * Current remote directory.
+   *
+   * Empty until the server tells us where the user's home is. A hardcoded default
+   * would make a healthy connection look broken on any host that does not happen
+   * to have that exact path.
+   */
+  let currentPath = $state('');
+  /** No file is selected until the user selects one. */
+  let selectedFile = $state<string | null>(null);
   let sftpFiles = $state<SftpFileItem[]>([]);
   let sftpLoading = $state(false);
   let sftpError = $state<string | null>(null);
@@ -68,6 +82,111 @@
   );
   let firstTransfer = $derived(transfers[0]);
   let selectedEntry = $derived(sftpFiles.find((file) => file.name === selectedFile) ?? null);
+
+  // ---------------------------------------------------------------------------
+  // Transfer queue (driven by real native progress events)
+  // ---------------------------------------------------------------------------
+
+  /** Transfers observed for the current session, newest first. */
+  let liveTransfers = $state<SftpTransferProgressEvent[]>([]);
+  let unlistenTransferProgress: (() => void) | null = null;
+  /** Session id the queue belongs to, so a switch clears stale rows. */
+  let transferQueueSessionId: string | null = null;
+
+  /** Maximum rows kept, so a long transfer history cannot grow without bound. */
+  const MAX_TRANSFER_ROWS = 50;
+
+  function applyTransferProgress(event: SftpTransferProgressEvent) {
+    // Ignore anything not belonging to the session on screen. Without this check a
+    // transfer from a previous connection would keep animating after a reconnect.
+    if (activeSessionId && event.sessionId && event.sessionId !== activeSessionId) {
+      return;
+    }
+
+    const existingIndex = liveTransfers.findIndex((t) => t.transferId === event.transferId);
+    if (existingIndex >= 0) {
+      const existing = liveTransfers[existingIndex]!;
+      // A superseded generation must not overwrite the current row.
+      if (event.generation < existing.generation) return;
+      const next = [...liveTransfers];
+      next[existingIndex] = event;
+      liveTransfers = next;
+      return;
+    }
+
+    liveTransfers = [event, ...liveTransfers].slice(0, MAX_TRANSFER_ROWS);
+  }
+
+  function clearFinishedTransfers() {
+    liveTransfers = liveTransfers.filter((t) => t.status === 'in_progress');
+  }
+
+  /** Requests cancellation of an in-flight transfer. */
+  async function handleCancelTransfer(transferId: string) {
+    if (!activeSessionId) return;
+    try {
+      await cancelSftpTransfer(activeSessionId, transferId);
+    } catch (err) {
+      sftpError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  onMount(async () => {
+    try {
+      unlistenTransferProgress = await listenSftpTransferProgress(applyTransferProgress);
+    } catch {
+      // Event subsystem unavailable; the queue simply stays empty.
+    }
+  });
+
+  onDestroy(() => {
+    if (unlistenTransferProgress) {
+      unlistenTransferProgress();
+      unlistenTransferProgress = null;
+    }
+  });
+
+  // A new session owns a new queue.
+  $effect(() => {
+    const sessionId = activeSessionId ?? null;
+    if (sessionId !== transferQueueSessionId) {
+      transferQueueSessionId = sessionId;
+      liveTransfers = [];
+    }
+  });
+
+  /**
+   * Resolves the remote home directory once per connected session.
+   *
+   * Runs before the first listing so the browser opens a path that exists.
+   */
+  $effect(() => {
+    const sessionId = activeSessionId;
+    const status = activeSessionStatus;
+    if (!sessionId) {
+      currentPath = '';
+      return;
+    }
+    if (status !== undefined && status !== 'connected') {
+      // Do not keep showing the previous host's directory while connecting.
+      currentPath = '';
+      return;
+    }
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const home = await resolveSftpHome(sessionId);
+        if (!cancelled) currentPath = home;
+      } catch {
+        // Leave the path empty; the listing effect reports the real error.
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  });
 
   // Port Forwarding state
   let portForwards = $state<PortForwardRule[]>([]);
@@ -94,14 +213,46 @@
   );
 
   // Command snippets
-  let snippets = $state([
+  //
+  // A snippet is either a **display-only** command the user copies or pre-fills
+  // into their own terminal, or a descriptor of a **typed capability** the native
+  // side can turn into an authoritative proposal.
+  //
+  // A snippet must never carry a raw command string into the execution path: the
+  // command that runs is always assembled by Rust from the typed capability, so a
+  // model- or fixture-supplied string can never reach the shell.
+  type SnippetCapability =
+    | { kind: 'service_control'; serviceName: string; action: 'start' | 'stop' | 'restart' | 'reload' }
+    | { kind: 'service_inspect'; serviceName: string };
+
+  type Snippet = {
+    id: string;
+    title: string;
+    /** Shown to the user only. Never sent as an executable command. */
+    command: string;
+    category: string;
+    risk: 'low' | 'high';
+    capability?: SnippetCapability;
+  };
+
+  let snippets = $state<Snippet[]>([
     { id: 'snip-1', title: '检查 Nginx 状态', command: 'sudo systemctl status nginx', category: '服务管理', risk: 'low' },
     { id: 'snip-2', title: '查看近期错误日志', command: 'sudo journalctl -u app.service -n 50 --no-pager', category: '日志排障', risk: 'low' },
-    { id: 'snip-3', title: '平滑重启主应用', command: 'sudo systemctl restart app.service', category: '服务控制', risk: 'high', capability: 'service:control' },
+    {
+      id: 'snip-3',
+      title: '平滑重启主应用',
+      command: 'sudo systemctl restart app',
+      category: '服务控制',
+      risk: 'high',
+      capability: { kind: 'service_control', serviceName: 'app', action: 'restart' },
+    },
     { id: 'snip-4', title: '检查端口监听', command: 'sudo netstat -tlpn | grep :80', category: '网络排查', risk: 'low' },
     { id: 'snip-5', title: '内存使用分析', command: 'free -h && vmstat 1 3', category: '系统诊断', risk: 'low' },
     { id: 'snip-6', title: '磁盘剩余空间', command: 'df -h && du -sh /var/log/*', category: '系统诊断', risk: 'low' },
   ]);
+
+  /** Surfaced when a snippet cannot be routed to a controlled operation. */
+  let snippetError = $state<string | null>(null);
 
   // Docker containers state - truthful dynamic initialization (empty array by default)
   let dockerContainers = $state<DockerContainerItem[]>([]);
@@ -125,6 +276,56 @@
   let previewContent = $state('');
   let previewLoading = $state(false);
   let previewError = $state<string | null>(null);
+  /** Set when the previewed file is not safe to render as text. */
+  let previewBinaryReason = $state<string | null>(null);
+  /** Set when the preview shows only the head of a longer file. */
+  let previewTruncated = $state(false);
+
+  /** Maximum characters rendered in the preview pane. */
+  const PREVIEW_MAX_CHARS = 8000;
+
+  /**
+   * Decides whether remote file content is safe to render as text.
+   *
+   * Remote file content is untrusted input. Dumping a binary file into the DOM
+   * produces mojibake at best and can smuggle control characters into the UI at
+   * worst, so binary files are reported rather than rendered.
+   */
+  function analyzePreviewContent(raw: string): {
+    binaryReason: string | null;
+    truncated: boolean;
+    text: string;
+  } {
+    const truncated = raw.length > PREVIEW_MAX_CHARS;
+    const sample = truncated ? raw.slice(0, PREVIEW_MAX_CHARS) : raw;
+
+    // A NUL byte is the conventional signal that a file is not text.
+    if (sample.includes('\0')) {
+      return { binaryReason: '文件包含空字节，判定为二进制文件，未渲染内容', truncated, text: '' };
+    }
+
+    // Count characters that do not belong in a text file. U+FFFD means the bytes
+    // were not valid UTF-8, which is itself a strong binary signal.
+    let suspicious = 0;
+    for (const ch of sample) {
+      const code = ch.codePointAt(0) ?? 0;
+      if (code === 0xfffd) {
+        suspicious += 4; // an encoding failure is a stronger signal than one byte
+      } else if (code < 9 || (code > 13 && code < 32)) {
+        suspicious += 1;
+      }
+    }
+    const ratio = sample.length > 0 ? suspicious / sample.length : 0;
+    if (ratio > 0.05) {
+      return {
+        binaryReason: '文件包含大量不可打印字符或编码错误，判定为二进制文件，未渲染内容',
+        truncated,
+        text: '',
+      };
+    }
+
+    return { binaryReason: null, truncated, text: sample };
+  }
 
   // Async load functions
   async function reloadPorts() {
@@ -348,10 +549,15 @@
     previewFileName = file.name;
     previewContent = '';
     previewError = null;
+    previewBinaryReason = null;
+    previewTruncated = false;
     previewLoading = true;
     try {
-      const content = await readSftpFile(activeSessionId, remoteChildPath(file.name));
-      previewContent = content.slice(0, 8000);
+      const raw = await readSftpFile(activeSessionId, remoteChildPath(file.name));
+      const analysis = analyzePreviewContent(raw);
+      previewBinaryReason = analysis.binaryReason;
+      previewTruncated = analysis.truncated;
+      previewContent = analysis.text;
     } catch (err) {
       previewError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -399,6 +605,15 @@
       return;
     }
 
+    // Wait for the home directory to resolve. Listing "" would be a request for a
+    // path that does not exist.
+    if (!path) {
+      sftpLoading = true;
+      sftpError = null;
+      sftpNotice = '正在解析远端主目录…';
+      return;
+    }
+
     void reloadSftp(sessionId, path);
   });
 
@@ -429,6 +644,9 @@
       remoteTarget: newRemoteTarget.trim(),
       status: 'active',
       desc: newPortDesc.trim() || '自定义转发',
+      // Without a live session the native side can only reserve the port, and the
+      // status column will say so rather than claiming a tunnel.
+      sessionId: activeSessionId ?? '',
     };
     try {
       const saved = await startPortForward(rule);
@@ -470,22 +688,59 @@
   }
 
   function prefillSnippet(command: string) {
+    // Fills the terminal input only. It never submits, so the user stays in
+    // control of what actually runs.
+    snippetError = null;
     if (onPrefillCommand) {
       onPrefillCommand(command);
     }
   }
 
-  function reviewSnippet(snip: typeof snippets[0]) {
-    if (!activeHostId) return;
-    if (onReviewCommand) {
-      onReviewCommand({
+  /**
+   * Routes a snippet to a controlled operation.
+   *
+   * The command that ends up executing is assembled by the native side from the
+   * snippet's typed capability — the displayed string is never sent. A snippet
+   * with no typed capability cannot be reviewed at all, and says so instead of
+   * opening a dialog that could never be approved.
+   */
+  async function reviewSnippet(snip: Snippet) {
+    snippetError = null;
+
+    if (!activeHostId || !activeSessionId) {
+      snippetError = '未处于已连接主机与会话中，无法发起操作审查';
+      return;
+    }
+    if (!snip.capability) {
+      snippetError = `片段「${snip.title}」没有对应的受控能力，请填入终端后自行确认执行`;
+      return;
+    }
+
+    try {
+      const evalRes = await evaluateOperationProposal({
         hostId: activeHostId,
         sessionId: activeSessionId,
-        command: snip.command,
+        capabilityType: snip.capability.kind,
+        target: snip.capability.serviceName,
+        action: snip.capability.kind === 'service_control' ? snip.capability.action : undefined,
         summary: snip.title,
-        risk: snip.risk,
-        capability: snip.capability ?? 'service:control',
       });
+
+      if (onReviewCommand) {
+        onReviewCommand({
+          hostId: evalRes.hostId,
+          sessionId: evalRes.sessionId,
+          proposalId: evalRes.proposalId,
+          digest: evalRes.digest,
+          // The authoritative command from the native side, not the display string.
+          command: evalRes.command,
+          summary: snip.title,
+          risk: evalRes.riskLevel,
+          capability: evalRes.capability,
+        });
+      }
+    } catch (err) {
+      snippetError = err instanceof Error ? err.message : String(err);
     }
   }
 
@@ -628,7 +883,7 @@
         <button class="tool-tab" class:active={activeToolTab === 'processes'} onclick={() => handleTabChange('processes')} role="tab" aria-selected={activeToolTab === 'processes'} data-testid="tool-tab-processes">进程</button>
         <button class="tool-tab" class:active={activeToolTab === 'docker'} onclick={() => handleTabChange('docker')} role="tab" aria-selected={activeToolTab === 'docker'} data-testid="tool-tab-docker">Docker</button>
         <button class="tool-tab" class:active={activeToolTab === 'snippets'} onclick={() => handleTabChange('snippets')} role="tab" aria-selected={activeToolTab === 'snippets'} data-testid="tool-tab-snippets">命令片段</button>
-        <button class="tool-tab" class:active={activeToolTab === 'ports'} onclick={() => handleTabChange('ports')} role="tab" aria-selected={activeToolTab === 'ports'} data-testid="tool-tab-ports">端口转发 <span class="experimental-tag">实验</span></button>
+        <button class="tool-tab" class:active={activeToolTab === 'ports'} onclick={() => handleTabChange('ports')} role="tab" aria-selected={activeToolTab === 'ports'} data-testid="tool-tab-ports">端口转发</button>
         <button class="tool-tab" class:active={activeToolTab === 'tasks'} onclick={() => handleTabChange('tasks')} role="tab" aria-selected={activeToolTab === 'tasks'} data-testid="tool-tab-tasks">定时任务</button>
       </div>
     </div>
@@ -768,36 +1023,61 @@
       </table>
     </div>
 
-    <!-- Transfer Queue Strip -->
-    {#if firstTransfer}
-      <div class="transfer-strip">
+    <!-- Transfer Queue Strip: driven by real native progress events -->
+    {#if liveTransfers.length > 0}
+      <div class="transfer-strip" data-testid="transfer-queue">
         <div class="transfer-header">
-          <span>传输队列 (模拟演示 · {transfers.length})</span>
+          <span>传输队列 ({liveTransfers.length})</span>
+          {#if liveTransfers.some((t) => t.status !== 'in_progress')}
+            <button
+              class="transfer-clear"
+              onclick={clearFinishedTransfers}
+              data-testid="btn-clear-transfers"
+            >
+              清除已完成
+            </button>
+          {/if}
         </div>
-        <div class="transfer-item">
-          <svg class="file-icon file" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
-            <polyline points="13 2 13 9 20 9" />
-          </svg>
-          <span class="transfer-filename">{firstTransfer.filename}</span>
-          <div class="progress-bar-bg">
-            <div class="progress-bar-fill" style={`width: ${firstTransfer.progressPercent}%`}></div>
+        {#each liveTransfers as transfer (transfer.transferId)}
+          <div class="transfer-item" data-testid={`transfer-${transfer.transferId}`}>
+            <svg class="file-icon file" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+              <polyline points="13 2 13 9 20 9" />
+            </svg>
+            <span class="transfer-filename">
+              {transfer.direction === 'upload' ? '↑' : '↓'} {transfer.filename}
+            </span>
+            <div class="progress-bar-bg">
+              <div
+                class="progress-bar-fill"
+                class:transfer-failed={transfer.status === 'failed'}
+                class:transfer-done={transfer.status === 'completed'}
+                style={`width: ${transfer.status === 'failed' ? 100 : transfer.progressPercent}%`}
+              ></div>
+            </div>
+            {#if transfer.status === 'failed'}
+              <span class="transfer-percent transfer-error" title={transfer.errorMessage ?? ''}>失败</span>
+            {:else if transfer.status === 'cancelled'}
+              <span class="transfer-percent">已取消</span>
+            {:else if transfer.status === 'completed'}
+              <span class="transfer-percent">完成</span>
+            {:else}
+              <span class="transfer-percent">{transfer.progressPercent}%</span>
+              <span class="transfer-speed">{transfer.speedFormatted}</span>
+              <button
+                class="transfer-action"
+                title="取消传输"
+                aria-label="取消传输"
+                onclick={() => handleCancelTransfer(transfer.transferId)}
+              >
+                <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+                  <line x1="18" y1="6" x2="6" y2="18" />
+                  <line x1="6" y1="6" x2="18" y2="18" />
+                </svg>
+              </button>
+            {/if}
           </div>
-          <span class="transfer-percent">{firstTransfer.progressPercent}%</span>
-          <span class="transfer-speed">{firstTransfer.speed}</span>
-          <button class="transfer-action" title="暂停" aria-label="暂停传输">
-            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
-              <rect x="6" y="4" width="4" height="16" />
-              <rect x="14" y="4" width="4" height="16" />
-            </svg>
-          </button>
-          <button class="transfer-action" title="取消" aria-label="取消传输">
-            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
-              <line x1="18" y1="6" x2="6" y2="18" />
-              <line x1="6" y1="6" x2="18" y2="18" />
-            </svg>
-          </button>
-        </div>
+        {/each}
       </div>
     {/if}
 
@@ -805,7 +1085,8 @@
     <!-- Port Forwarding Tab -->
     <div class="tab-inner-container">
       <div class="tool-status-box warning">
-        当前实现只能创建本机 TCP 监听，尚未建立经 SSH 会话的数据转发链路。该能力仅供开发验证，不得用于生产连接。
+        仅支持本地 (Local) 转发且只监听 127.0.0.1。远程 (Remote) 与动态 (SOCKS) 转发尚未实现。
+        连接真实主机后创建的规则会经 SSH 建立数据通道；未连接时规则仅占用本地端口，不会转发任何流量。
       </div>
       {#if portError}<div class="tool-status-box error" role="alert">端口规则操作失败：{portError}</div>{/if}
       <div class="tool-subhead">
@@ -844,6 +1125,7 @@
               <th>目标地址</th>
               <th>描述</th>
               <th>状态</th>
+              <th>连接 / 流量</th>
               <th>操作</th>
             </tr>
           </thead>
@@ -855,9 +1137,26 @@
                 <td class="mono">{pf.remoteTarget}</td>
                 <td>{pf.desc}</td>
                 <td>
-                  <span class="status-indicator-tag" class:active={pf.status === 'active'}>
-                    {pf.status === 'active' ? '转发中' : '已暂停'}
-                  </span>
+                  {#if pf.status === 'active' && pf.isTunnel}
+                    <span class="status-indicator-tag active" data-testid={`pf-state-${pf.id}`}>
+                      隧道转发中
+                    </span>
+                  {:else if pf.status === 'active'}
+                    <!-- Bound but carrying nothing: must not read as a tunnel. -->
+                    <span class="status-indicator-tag" data-testid={`pf-state-${pf.id}`}>
+                      端口已预留（未转发）
+                    </span>
+                  {:else}
+                    <span class="status-indicator-tag" data-testid={`pf-state-${pf.id}`}>已暂停</span>
+                  {/if}
+                </td>
+                <td class="mono">
+                  {#if pf.isTunnel}
+                    {pf.activeConnections ?? 0} 活动 · {pf.totalConnections ?? 0} 累计
+                    · ↑{pf.bytesSent ?? 0}B ↓{pf.bytesReceived ?? 0}B
+                  {:else}
+                    —
+                  {/if}
                 </td>
                 <td>
                   <div class="row-actions">
@@ -992,9 +1291,12 @@
     <div class="tab-inner-container">
       <div class="tool-subhead">
         <span class="title">常用运维与诊断命令片段</span>
-        <span class="subhead-meta">点击可快速填充终端或触发原生安全审查</span>
+        <span class="subhead-meta">只读片段填入终端由你自行确认；受控片段经原生安全审查后执行</span>
       </div>
 
+      {#if snippetError}
+        <div class="tool-status-box error" role="alert" data-testid="snippet-error">{snippetError}</div>
+      {/if}
       <div class="snippets-grid">
         {#each snippets as snip (snip.id)}
           <div class="snippet-card">
@@ -1004,11 +1306,13 @@
             </div>
             <code class="snippet-code">{snip.command}</code>
             <div class="snippet-card-actions">
-              {#if snip.risk === 'high'}
+              {#if snip.capability}
                 <button
                   class="btn-snip-action review"
-                  disabled={!activeHostId}
+                  disabled={!activeHostId || !activeSessionId}
+                  title={!activeSessionId ? '需要已连接的会话才能发起受控操作' : '经原生安全审查后执行'}
                   onclick={() => reviewSnippet(snip)}
+                  data-testid={`snippet-review-${snip.id}`}
                 >
                   🛡️ 安全审查执行
                 </button>
@@ -1081,7 +1385,16 @@
           <div class="preview-state">正在安全读取远端文件…</div>
         {:else if previewError}
           <div class="preview-state error">读取失败：{previewError}</div>
+        {:else if previewBinaryReason}
+          <div class="preview-state error" data-testid="preview-binary">
+            {previewBinaryReason}
+          </div>
         {:else}
+          {#if previewTruncated}
+            <div class="preview-state notice" data-testid="preview-truncated">
+              文件较大，仅显示前 8 KB 内容
+            </div>
+          {/if}
           <pre><code>{previewContent}</code></pre>
         {/if}
       </div>
@@ -1235,12 +1548,6 @@
     text-align: left;
   }
 
-  .experimental-tag {
-    margin-left: 12px;
-    font-size: 9px;
-    color: var(--status-amber);
-  }
-
   .sftp-toolbar {
     height: 34px;
     display: flex;
@@ -1384,6 +1691,12 @@
     color: var(--status-red);
   }
 
+  .preview-state.notice {
+    color: var(--text-secondary);
+    font-style: italic;
+    margin-bottom: 0;
+  }
+
   .sftp-table {
     width: 100%;
     border-collapse: collapse;
@@ -1477,6 +1790,35 @@
   .transfer-header {
     color: var(--text-secondary);
     font-weight: 500;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .transfer-clear {
+    font-size: 10px;
+    color: var(--text-muted);
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    padding: 0 4px;
+  }
+
+  .transfer-clear:hover {
+    color: var(--text-primary);
+  }
+
+  .progress-bar-fill.transfer-failed {
+    background: var(--danger-text, #f09595);
+  }
+
+  .progress-bar-fill.transfer-done {
+    background: var(--accent-teal);
+  }
+
+  .transfer-error {
+    color: var(--danger-text, #f09595);
   }
 
   .transfer-item {
