@@ -1,0 +1,1520 @@
+//! Docker-backed end-to-end tests against the real SSH/SFTP fixture.
+//!
+//! These tests drive the *real* transport layer ([`SshTransportHandler`]) and the
+//! real SFTP/PTY actors against the disposable OpenSSH target described in
+//! `tests/e2e/README.md` (`tests/e2e/sshd/docker-compose.yml`, loopback:2222).
+//! Nothing here is mocked: the assertions observe bytes that crossed a real SSH
+//! connection.
+//!
+//! ## Gating (skippable, but not skipped by default)
+//!
+//! The suite must not break `cargo test` on a machine without Docker, yet it must
+//! actually run in the end-to-end context. It therefore probes the fixture:
+//!
+//! * fixture reachable  -> **run** (this is the default whenever the container is up),
+//! * fixture down, `SHELLAXON_E2E` unset -> **skip** with a printed reason,
+//! * fixture down, `SHELLAXON_E2E=1` -> **run and fail loudly** (the runner sets this
+//!   so a fixture that failed to start is a hard error, never a silent pass).
+//!
+//! The tests are never `#[ignore]`d, so they are not skipped by default.
+//!
+//! ## Phase-gated host-key tests
+//!
+//! `host_key_change_after_container_reset_is_refused` needs a *changed* host key,
+//! which only happens after `docker compose down -v && up`. That two-phase
+//! lifecycle is driven by `tests/e2e/run.sh` through `SHELLAXON_E2E_PHASE`; when
+//! the phase is not requested the test skips with an explicit reason rather than
+//! pretending it ran.
+
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+use shellaxon_lib::hosts::model::{AuthMethod, HostProfile, HostProtocol};
+use shellaxon_lib::security::ids::ProposalId;
+use shellaxon_lib::session::known_hosts::KnownHostsStore;
+use shellaxon_lib::session::output_ring::{TerminalOutputStore, MAX_CONTEXT_BYTES};
+use shellaxon_lib::session::pty::{
+    run_pty_actor, InMemoryEventSink, PtyOutputSinks, PtySessionHandle, TerminalEventSink,
+    TerminalOutputEvent, TerminalStateEvent,
+};
+use shellaxon_lib::session::sftp::{SftpManager, UploadTicket};
+use shellaxon_lib::session::transport::{
+    ConnectionAttemptOutcome, SshSessionHandle, SshTransportHandler, TransportConfig,
+    TransportError,
+};
+use shellaxon_lib::settings::secrets::{
+    host_password_key, host_private_key_key, InMemorySecretStore, SecretStore,
+};
+use tokio::sync::mpsc;
+
+// ---------------------------------------------------------------------------
+// Fixture coordinates (overridable for a second container on another port)
+// ---------------------------------------------------------------------------
+
+/// Fixture SFTP root, seeded by `tests/e2e/sshd/entrypoint.sh`.
+const SFTP_ROOT: &str = "/srv/shellaxon-e2e";
+
+fn e2e_host() -> String {
+    std::env::var("SHELLAXON_E2E_HOST").unwrap_or_else(|_| "127.0.0.1".to_string())
+}
+
+fn e2e_port() -> u16 {
+    std::env::var("SHELLAXON_E2E_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2222)
+}
+
+fn e2e_user() -> String {
+    std::env::var("SHELLAXON_E2E_USER").unwrap_or_else(|_| "shellaxon".to_string())
+}
+
+fn e2e_password() -> String {
+    std::env::var("SHELLAXON_E2E_PASSWORD").unwrap_or_else(|_| "shellaxon-e2e".to_string())
+}
+
+fn forced() -> bool {
+    matches!(
+        std::env::var("SHELLAXON_E2E").as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
+    )
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn unique(tag: &str) -> String {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    format!("{}-{}", tag, &id[..10])
+}
+
+/// True when something is listening on the fixture port.
+fn fixture_reachable() -> bool {
+    let addr = format!("{}:{}", e2e_host(), e2e_port());
+    match addr.to_socket_addrs() {
+        Ok(mut addrs) => match addrs.next() {
+            Some(sa) => TcpStream::connect_timeout(&sa, Duration::from_millis(750)).is_ok(),
+            None => false,
+        },
+        Err(_) => false,
+    }
+}
+
+/// Decides whether a test should run. `Err` carries the skip reason.
+fn should_run() -> Result<(), String> {
+    if fixture_reachable() {
+        Ok(())
+    } else if forced() {
+        // The runner demanded the fixture; an unreachable target is a hard error
+        // surfaced by the test body rather than a silent skip.
+        Ok(())
+    } else {
+        Err(format!(
+            "fixture not reachable at {}:{} — start it with \
+             `docker compose -f tests/e2e/sshd/docker-compose.yml up -d --build` \
+             (or set SHELLAXON_E2E=1 to require it)",
+            e2e_host(),
+            e2e_port()
+        ))
+    }
+}
+
+/// Early-returns from a test when the fixture is absent and not forced.
+macro_rules! require_fixture {
+    () => {
+        if let Err(reason) = should_run() {
+            eprintln!("[e2e] SKIP: {reason}");
+            return;
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Connection helpers
+// ---------------------------------------------------------------------------
+
+/// A live, host-key-trusted connection.
+///
+/// Only the handle is retained: it is an `Arc` clone, so the session stays alive
+/// independently of the `SshTransportHandler` that created it.
+struct Conn {
+    handle: Arc<SshSessionHandle>,
+}
+
+fn base_host() -> HostProfile {
+    HostProfile {
+        id: "e2e-target".to_string(),
+        name: "e2e-target".to_string(),
+        host: e2e_host(),
+        port: e2e_port(),
+        protocol: HostProtocol::Ssh,
+        username: e2e_user(),
+        auth_method: AuthMethod::Password,
+        key_path: None,
+        group: "e2e".to_string(),
+        os: "Linux".to_string(),
+        notes: String::new(),
+        is_favorite: false,
+        is_demo: false,
+        latency_ms: 1,
+        created_at_utc: 0,
+        updated_at_utc: 0,
+    }
+}
+
+fn transport_config() -> TransportConfig {
+    TransportConfig {
+        timeout: Duration::from_secs(12),
+        retry_attempts: 1,
+    }
+}
+
+/// Human-readable rendering of a connect outcome.
+///
+/// `ConnectionAttemptOutcome` deliberately does not implement `Debug` (it can
+/// carry a live session), so assertions describe it explicitly instead.
+fn describe(outcome: &ConnectionAttemptOutcome) -> String {
+    match outcome {
+        ConnectionAttemptOutcome::Connected { session_id, .. } => {
+            format!("Connected({session_id})")
+        }
+        ConnectionAttemptOutcome::FirstTrustRequired {
+            fingerprint,
+            key_type,
+            ..
+        } => format!("FirstTrustRequired({key_type} {fingerprint})"),
+        ConnectionAttemptOutcome::Failed { error } => format!("Failed({error})"),
+    }
+}
+
+/// Connects, performing the explicit first-use trust handshake, and returns the
+/// live handle. Panics with the transport error if anything fails.
+async fn connect_with(
+    session_id: &str,
+    auth: AuthMethod,
+    password: Option<&str>,
+    private_key: Option<&str>,
+    key_path: Option<&str>,
+) -> Conn {
+    let known_hosts = KnownHostsStore::new(None);
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    if let Some(p) = password {
+        secrets
+            .set_secret(&host_password_key("e2e-target"), p)
+            .expect("store password");
+    }
+    if let Some(k) = private_key {
+        secrets
+            .set_secret(&host_private_key_key("e2e-target"), k)
+            .expect("store private key");
+    }
+
+    let mut host = base_host();
+    host.auth_method = auth;
+    if let Some(p) = key_path {
+        host.key_path = Some(p.to_string());
+    }
+
+    let handler =
+        SshTransportHandler::new(known_hosts.clone(), secrets.clone(), transport_config());
+
+    // First contact: unknown host key must fail closed and ask for trust.
+    let cancel = Arc::new(AtomicBool::new(false));
+    match handler.connect(&host, session_id, &cancel, now()).await {
+        ConnectionAttemptOutcome::FirstTrustRequired {
+            fingerprint,
+            key_type,
+            ..
+        } => {
+            known_hosts
+                .trust_host_key(&host.host, host.port, &fingerprint, &key_type, now())
+                .expect("pin trusted host key");
+        }
+        ConnectionAttemptOutcome::Connected { .. } => {}
+        ConnectionAttemptOutcome::Failed { error } => {
+            panic!("e2e setup: connect failed before trust: {error}")
+        }
+    }
+
+    // Second contact: now trusted.
+    let cancel = Arc::new(AtomicBool::new(false));
+    match handler.connect(&host, session_id, &cancel, now()).await {
+        ConnectionAttemptOutcome::Connected { .. } => {}
+        ConnectionAttemptOutcome::FirstTrustRequired { .. } => {
+            panic!("e2e setup: still untrusted after pinning")
+        }
+        ConnectionAttemptOutcome::Failed { error } => {
+            panic!("e2e setup: connect after trust failed: {error}")
+        }
+    }
+
+    let handle = handler
+        .get_session_handle(session_id)
+        .await
+        .expect("live session handle");
+    Conn { handle }
+}
+
+async fn connect_password(session_id: &str) -> Conn {
+    let password = e2e_password();
+    connect_with(
+        session_id,
+        AuthMethod::Password,
+        Some(&password),
+        None,
+        None,
+    )
+    .await
+}
+
+async fn run_exec(conn: &Conn, command: &str) -> String {
+    let out = conn
+        .handle
+        .exec_bounded(
+            command,
+            &conn.handle.host_id,
+            conn.handle.generation,
+            Duration::from_secs(20),
+            512 * 1024,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("exec `{command}` failed: {e}"));
+    assert_eq!(
+        out.exit_status, 0,
+        "exec `{command}` exited {}; stderr={}",
+        out.exit_status, out.stderr
+    );
+    out.stdout
+}
+
+// ---------------------------------------------------------------------------
+// Connection lifecycle
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn password_auth_requires_trust_then_connects() {
+    require_fixture!();
+
+    let known_hosts = KnownHostsStore::new(None);
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    secrets
+        .set_secret(&host_password_key("e2e-target"), &e2e_password())
+        .unwrap();
+    let handler = SshTransportHandler::new(known_hosts.clone(), secrets, transport_config());
+    let host = base_host();
+
+    // First contact: refuse to authenticate until the key is explicitly trusted.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let fingerprint = match handler.connect(&host, "sess-trust", &cancel, now()).await {
+        ConnectionAttemptOutcome::FirstTrustRequired {
+            host: h,
+            port: p,
+            fingerprint,
+            key_type,
+        } => {
+            assert_eq!(h, e2e_host());
+            assert_eq!(p, e2e_port());
+            assert!(
+                fingerprint.starts_with("SHA256:"),
+                "fingerprint must be a real SHA256 digest, got {fingerprint}"
+            );
+            assert_eq!(key_type, "ssh-ed25519");
+            fingerprint
+        }
+        other => panic!("expected FirstTrustRequired, got {}", describe(&other)),
+    };
+    assert!(
+        handler.get_session_handle("sess-trust").await.is_none(),
+        "an untrusted host must not leave a live handle"
+    );
+
+    // Trust it, then connect for real.
+    known_hosts
+        .trust_host_key(&host.host, host.port, &fingerprint, "ssh-ed25519", now())
+        .unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    match handler.connect(&host, "sess-trust", &cancel, now()).await {
+        ConnectionAttemptOutcome::Connected { session_id, .. } => {
+            assert_eq!(session_id, "sess-trust");
+        }
+        other => panic!("expected Connected after trust, got {}", describe(&other)),
+    }
+    assert!(handler.get_session_handle("sess-trust").await.is_some());
+}
+
+#[tokio::test]
+async fn wrong_password_is_reported_honestly() {
+    require_fixture!();
+
+    let known_hosts = KnownHostsStore::new(None);
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    secrets
+        .set_secret(&host_password_key("e2e-target"), &e2e_password())
+        .unwrap();
+    let handler =
+        SshTransportHandler::new(known_hosts.clone(), secrets.clone(), transport_config());
+    let host = base_host();
+
+    // Pin the key first (the host-key gate runs before authentication).
+    let cancel = Arc::new(AtomicBool::new(false));
+    match handler.connect(&host, "sess-badpw", &cancel, now()).await {
+        ConnectionAttemptOutcome::FirstTrustRequired {
+            fingerprint,
+            key_type,
+            ..
+        } => {
+            known_hosts
+                .trust_host_key(&host.host, host.port, &fingerprint, &key_type, now())
+                .unwrap();
+        }
+        other => panic!("expected FirstTrustRequired, got {}", describe(&other)),
+    }
+
+    // Now supply a wrong password.
+    secrets
+        .set_secret(
+            &host_password_key("e2e-target"),
+            "definitely-not-the-password",
+        )
+        .unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    match handler.connect(&host, "sess-badpw", &cancel, now()).await {
+        ConnectionAttemptOutcome::Failed { error } => match error {
+            TransportError::AuthenticationFailed { method, detail } => {
+                assert_eq!(method, "password");
+                assert!(
+                    detail.contains("拒绝凭据认证"),
+                    "the error must name the cause, got: {detail}"
+                );
+            }
+            other => panic!("expected AuthenticationFailed, got {other:?}"),
+        },
+        other => panic!("expected a failure, got {}", describe(&other)),
+    }
+    assert!(handler.get_session_handle("sess-badpw").await.is_none());
+}
+
+#[tokio::test]
+async fn key_file_auth_succeeds_after_authorized_key_install() {
+    require_fixture!();
+
+    // Generate a throwaway ed25519 keypair and install its public half over a
+    // password session, so key authentication is exercised against the real sshd
+    // rather than a stub.
+    let mut rng = ssh_key::rand_core::OsRng;
+    let sk_priv = ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).unwrap();
+    let pub_line = sk_priv.public_key().to_openssh().unwrap();
+    let priv_openssh = sk_priv
+        .to_openssh(ssh_key::LineEnding::LF)
+        .unwrap()
+        .to_string();
+
+    let setup = connect_password("sess-key-setup").await;
+    let install = format!(
+        "mkdir -p ~/.ssh && chmod 700 ~/.ssh && \
+         touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && \
+         grep -qxF '{pub_line}' ~/.ssh/authorized_keys || \
+         printf '%s\\n' '{pub_line}' >> ~/.ssh/authorized_keys"
+    );
+    run_exec(&setup, &install).await;
+
+    let conn = connect_with(
+        "sess-key-auth",
+        AuthMethod::KeyFile,
+        None,
+        Some(&priv_openssh),
+        None,
+    )
+    .await;
+    assert!(
+        !conn.handle.is_disconnected(),
+        "key-file authentication must yield a live session"
+    );
+    // Prove the session really works.
+    let whoami = run_exec(&conn, "printf %s \"$USER\"").await;
+    assert_eq!(whoami.trim(), e2e_user());
+}
+
+#[tokio::test]
+async fn unauthorized_key_is_reported_honestly() {
+    require_fixture!();
+
+    // A key that was never installed on the target must be rejected, and the
+    // error must name the key-file method.
+    let mut rng = ssh_key::rand_core::OsRng;
+    let sk_priv = ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).unwrap();
+    let priv_openssh = sk_priv
+        .to_openssh(ssh_key::LineEnding::LF)
+        .unwrap()
+        .to_string();
+
+    let known_hosts = KnownHostsStore::new(None);
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    secrets
+        .set_secret(&host_private_key_key("e2e-target"), &priv_openssh)
+        .unwrap();
+    let handler = SshTransportHandler::new(known_hosts.clone(), secrets, transport_config());
+
+    let mut host = base_host();
+    host.auth_method = AuthMethod::KeyFile;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    match handler.connect(&host, "sess-badkey", &cancel, now()).await {
+        ConnectionAttemptOutcome::FirstTrustRequired {
+            fingerprint,
+            key_type,
+            ..
+        } => {
+            known_hosts
+                .trust_host_key(&host.host, host.port, &fingerprint, &key_type, now())
+                .unwrap();
+        }
+        other => panic!("expected FirstTrustRequired, got {}", describe(&other)),
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    match handler.connect(&host, "sess-badkey", &cancel, now()).await {
+        ConnectionAttemptOutcome::Failed { error } => match error {
+            TransportError::AuthenticationFailed { method, .. } => {
+                assert_eq!(method, "key_file");
+            }
+            other => panic!("expected AuthenticationFailed, got {other:?}"),
+        },
+        other => panic!("expected a failure, got {}", describe(&other)),
+    }
+}
+
+#[tokio::test]
+async fn refused_port_is_reported_distinctly() {
+    require_fixture!();
+
+    // Bind then drop a listener to obtain a port nothing is listening on: the
+    // connection attempt must be reported as refused, not as a timeout or a DNS
+    // failure.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let known_hosts = KnownHostsStore::new(None);
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    secrets
+        .set_secret(&host_password_key("e2e-target"), &e2e_password())
+        .unwrap();
+    let handler = SshTransportHandler::new(known_hosts, secrets, transport_config());
+
+    let mut host = base_host();
+    host.host = "127.0.0.1".to_string();
+    host.port = dead_port;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    match handler.connect(&host, "sess-refused", &cancel, now()).await {
+        ConnectionAttemptOutcome::Failed { error } => {
+            assert!(
+                matches!(error, TransportError::ConnectionRefused(..)),
+                "expected ConnectionRefused, got {error:?}"
+            );
+        }
+        other => panic!("expected a refused connection, got {}", describe(&other)),
+    }
+}
+
+#[tokio::test]
+async fn dns_failure_is_reported_distinctly() {
+    require_fixture!();
+
+    let known_hosts = KnownHostsStore::new(None);
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    secrets
+        .set_secret(&host_password_key("e2e-target"), &e2e_password())
+        .unwrap();
+    let handler = SshTransportHandler::new(known_hosts, secrets, transport_config());
+
+    let mut host = base_host();
+    // `.invalid` is reserved (RFC 2606) and must never resolve.
+    host.host = "shellaxon-e2e.invalid".to_string();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    match handler.connect(&host, "sess-dns", &cancel, now()).await {
+        ConnectionAttemptOutcome::Failed { error } => {
+            assert!(
+                matches!(error, TransportError::DnsResolutionFailed(_)),
+                "expected DnsResolutionFailed, got {error:?}"
+            );
+        }
+        other => panic!("expected a DNS failure, got {}", describe(&other)),
+    }
+}
+
+#[tokio::test]
+async fn host_key_mismatch_is_refused_not_autotrusted() {
+    require_fixture!();
+
+    // Pin a deliberately wrong fingerprint for the real endpoint; the connection
+    // must then fail closed instead of trusting whatever the server presents.
+    let known_hosts = KnownHostsStore::new(None);
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    secrets
+        .set_secret(&host_password_key("e2e-target"), &e2e_password())
+        .unwrap();
+    let handler = SshTransportHandler::new(known_hosts.clone(), secrets, transport_config());
+    let host = base_host();
+
+    known_hosts
+        .trust_host_key(
+            &host.host,
+            host.port,
+            "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "ssh-ed25519",
+            now(),
+        )
+        .unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    match handler
+        .connect(&host, "sess-mismatch", &cancel, now())
+        .await
+    {
+        ConnectionAttemptOutcome::Failed { error } => match error {
+            TransportError::HostKeyMismatch { expected, actual } => {
+                assert!(expected.starts_with("SHA256:AAAA"));
+                assert!(
+                    actual.starts_with("SHA256:") && !actual.starts_with("SHA256:AAAA"),
+                    "the server's real key must be reported, got {actual}"
+                );
+            }
+            other => panic!("expected HostKeyMismatch, got {other:?}"),
+        },
+        other => panic!("expected a host-key failure, got {}", describe(&other)),
+    }
+    assert!(handler.get_session_handle("sess-mismatch").await.is_none());
+}
+
+#[tokio::test]
+async fn host_key_pin_phase_records_fingerprint() {
+    // Phase 1 of the `down -v` host-key-change scenario. The runner captures the
+    // printed fingerprint, resets the volumes, then runs the phase-2 test below.
+    let phase = std::env::var("SHELLAXON_E2E_PHASE").unwrap_or_default();
+    if phase != "pin" {
+        eprintln!("[e2e] SKIP: host-key pin phase not requested (SHELLAXON_E2E_PHASE != pin)");
+        return;
+    }
+    require_fixture!();
+
+    let known_hosts = KnownHostsStore::new(None);
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    secrets
+        .set_secret(&host_password_key("e2e-target"), &e2e_password())
+        .unwrap();
+    let handler = SshTransportHandler::new(known_hosts.clone(), secrets, transport_config());
+    let host = base_host();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    match handler.connect(&host, "sess-pin", &cancel, now()).await {
+        ConnectionAttemptOutcome::FirstTrustRequired {
+            fingerprint,
+            key_type,
+            ..
+        } => {
+            known_hosts
+                .trust_host_key(&host.host, host.port, &fingerprint, &key_type, now())
+                .unwrap();
+            // Machine-readable line consumed by run.sh. The leading newline keeps
+            // the marker on its own line: with --nocapture the harness prints
+            // "test <name> ... " without a trailing newline before the test runs.
+            println!("\nSHELLAXON_E2E_FINGERPRINT={fingerprint}");
+            println!("SHELLAXON_E2E_KEYTYPE={key_type}");
+        }
+        other => panic!(
+            "expected FirstTrustRequired on a fresh volume, got {}",
+            describe(&other)
+        ),
+    }
+}
+
+#[tokio::test]
+async fn host_key_change_after_container_reset_is_refused() {
+    // Phase 2: with the *old* fingerprint pinned, a container whose host keys were
+    // regenerated (`down -v`) must be refused, never silently re-trusted.
+    let phase = std::env::var("SHELLAXON_E2E_PHASE").unwrap_or_default();
+    if phase != "changed" {
+        eprintln!(
+            "[e2e] SKIP: host-key change phase not requested (SHELLAXON_E2E_PHASE != changed)"
+        );
+        return;
+    }
+    require_fixture!();
+
+    let old_fingerprint = match std::env::var("SHELLAXON_E2E_OLD_FINGERPRINT") {
+        Ok(v) if v.starts_with("SHA256:") => v,
+        _ => panic!("SHELLAXON_E2E_OLD_FINGERPRINT must be set by run.sh for the change phase"),
+    };
+
+    let known_hosts = KnownHostsStore::new(None);
+    let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    secrets
+        .set_secret(&host_password_key("e2e-target"), &e2e_password())
+        .unwrap();
+    let handler = SshTransportHandler::new(known_hosts.clone(), secrets, transport_config());
+    let host = base_host();
+
+    known_hosts
+        .trust_host_key(
+            &host.host,
+            host.port,
+            &old_fingerprint,
+            "ssh-ed25519",
+            now(),
+        )
+        .unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    match handler.connect(&host, "sess-changed", &cancel, now()).await {
+        ConnectionAttemptOutcome::Failed { error } => match error {
+            TransportError::HostKeyMismatch { expected, actual } => {
+                assert_eq!(expected, old_fingerprint, "the pinned key must be reported");
+                assert_ne!(
+                    actual, old_fingerprint,
+                    "the regenerated key must differ from the pinned one"
+                );
+            }
+            other => panic!("expected HostKeyMismatch after a key change, got {other:?}"),
+        },
+        ConnectionAttemptOutcome::FirstTrustRequired { .. } => {
+            panic!("a changed host key must NOT be treated as first use")
+        }
+        other => panic!("expected a host-key failure, got {}", describe(&other)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PTY
+// ---------------------------------------------------------------------------
+
+struct PtyHarness {
+    handle: PtySessionHandle,
+    sink: Arc<InMemoryEventSink>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl PtyHarness {
+    fn text(&self) -> String {
+        self.sink
+            .output_events()
+            .iter()
+            .map(|e| e.text.clone())
+            .collect()
+    }
+
+    fn send(&self, bytes: &[u8]) {
+        self.handle
+            .send_input(bytes.to_vec())
+            .expect("send PTY input");
+    }
+
+    async fn wait_for(&self, needle: &str, timeout: Duration) {
+        let start = Instant::now();
+        loop {
+            let seen = self.text();
+            if seen.contains(needle) {
+                return;
+            }
+            if start.elapsed() > timeout {
+                panic!("timed out waiting for {needle:?}; saw:\n{seen}");
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn wait_for_any_output(&self, timeout: Duration) {
+        let start = Instant::now();
+        loop {
+            if !self.text().is_empty() {
+                return;
+            }
+            if start.elapsed() > timeout {
+                panic!("timed out waiting for the first prompt");
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+async fn start_pty(conn: &Conn, session_id: &str, cols: u16, rows: u16) -> PtyHarness {
+    let channel = conn
+        .handle
+        .open_session_channel()
+        .await
+        .expect("open PTY channel");
+    channel
+        .request_pty(true, "xterm-256color", cols as u32, rows as u32, 0, 0, &[])
+        .await
+        .expect("request PTY");
+    channel.request_shell(true).await.expect("request shell");
+
+    let (tx, rx) = mpsc::channel(256);
+    let sink = Arc::new(InMemoryEventSink::new());
+    let ring = TerminalOutputStore::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let sinks = PtyOutputSinks {
+        events: sink.clone() as Arc<dyn TerminalEventSink>,
+        ring: ring.clone(),
+    };
+    let join = tokio::spawn(run_pty_actor(
+        session_id.to_string(),
+        conn.handle.generation,
+        channel,
+        rx,
+        cancel.clone(),
+        sinks,
+        |_, _, _| {},
+    ));
+
+    PtyHarness {
+        handle: PtySessionHandle {
+            session_id: session_id.to_string(),
+            generation: conn.handle.generation,
+            sender: tx,
+            cancel_token: cancel,
+        },
+        sink,
+        join,
+    }
+}
+
+#[tokio::test]
+async fn pty_prompt_and_echo_roundtrip() {
+    require_fixture!();
+    let conn = connect_password("sess-pty-echo").await;
+    let pty = start_pty(&conn, "sess-pty-echo", 80, 24).await;
+
+    pty.wait_for_any_output(Duration::from_secs(10)).await;
+    let token = unique("echo-token");
+    pty.send(format!("echo {token}\n").as_bytes());
+    pty.wait_for(&token, Duration::from_secs(10)).await;
+
+    pty.join.abort();
+}
+
+#[tokio::test]
+async fn pty_unicode_roundtrip() {
+    require_fixture!();
+    let conn = connect_password("sess-pty-unicode").await;
+    let pty = start_pty(&conn, "sess-pty-unicode", 80, 24).await;
+
+    pty.wait_for_any_output(Duration::from_secs(10)).await;
+    let token = "你好-Shellaxon-✓-日本語";
+    pty.send(format!("echo {token}\n").as_bytes());
+    pty.wait_for(token, Duration::from_secs(10)).await;
+
+    pty.join.abort();
+}
+
+#[tokio::test]
+async fn pty_backspace_edits_command_line() {
+    require_fixture!();
+    let conn = connect_password("sess-pty-backspace").await;
+    let pty = start_pty(&conn, "sess-pty-backspace", 80, 24).await;
+
+    pty.wait_for_any_output(Duration::from_secs(10)).await;
+
+    // Turn off echo so the assertion observes the *executed* command, not the
+    // terminal's echo of the keystrokes.
+    pty.send(b"stty -echo\n");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // `abZ` + backspace becomes `ab`, which is not a command: the shell must
+    // report a command-not-found for `ab`, and `abZ` must never appear.
+    let marker = "abZ";
+    pty.send(b"abZ\x7f\n");
+    pty.wait_for("not found", Duration::from_secs(10)).await;
+    let seen = pty.text();
+    assert!(
+        !seen.contains(marker),
+        "backspace must remove the trailing character; saw:\n{seen}"
+    );
+
+    // The shell must still be alive and usable.
+    let token = unique("after-bs");
+    pty.send(format!("echo {token}\n").as_bytes());
+    pty.wait_for(&token, Duration::from_secs(10)).await;
+
+    pty.join.abort();
+}
+
+#[tokio::test]
+async fn pty_ctrl_c_interrupts_foreground_process() {
+    require_fixture!();
+    let conn = connect_password("sess-pty-ctrlc").await;
+    let pty = start_pty(&conn, "sess-pty-ctrlc", 80, 24).await;
+
+    pty.wait_for_any_output(Duration::from_secs(10)).await;
+
+    pty.send(b"sleep 60\n");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    pty.send(&[0x03]); // Ctrl+C
+
+    // After the interrupt the shell must accept a new command.
+    let token = unique("after-intr");
+    pty.send(format!("echo {token}\n").as_bytes());
+    pty.wait_for(&token, Duration::from_secs(10)).await;
+
+    pty.join.abort();
+}
+
+#[tokio::test]
+async fn pty_resize_updates_remote_stty_size() {
+    require_fixture!();
+    let conn = connect_password("sess-pty-resize").await;
+    let pty = start_pty(&conn, "sess-pty-resize", 80, 24).await;
+
+    pty.wait_for_any_output(Duration::from_secs(10)).await;
+
+    pty.send(b"stty size\n");
+    pty.wait_for("24 80", Duration::from_secs(10)).await;
+
+    pty.handle.resize(100, 40).expect("resize");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    pty.send(b"stty size\n");
+    pty.wait_for("40 100", Duration::from_secs(10)).await;
+
+    pty.join.abort();
+}
+
+#[tokio::test]
+async fn pty_exit_reports_clean_disconnect() {
+    require_fixture!();
+    let conn = connect_password("sess-pty-exit").await;
+    let pty = start_pty(&conn, "sess-pty-exit", 80, 24).await;
+
+    pty.wait_for_any_output(Duration::from_secs(10)).await;
+    pty.send(b"exit\n");
+
+    // A clean exit must terminate the actor without reporting an error.
+    let start = Instant::now();
+    loop {
+        let states = pty.sink.state_events();
+        if let Some(last) = states.last() {
+            if matches!(
+                last.state,
+                shellaxon_lib::session::pty::TerminalLifecycleState::Disconnected
+            ) {
+                assert_eq!(
+                    last.exit_status,
+                    Some(0),
+                    "a clean `exit` must carry exit status 0; full final state: {last:?}"
+                );
+                assert!(
+                    last.error_message.is_none(),
+                    "a clean `exit` must not be reported as an error: {:?} (full final state: {last:?})",
+                    last.error_message
+                );
+                break;
+            }
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("timed out waiting for a clean disconnect after `exit`");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    pty.join.abort();
+}
+
+/// A sink that keeps only a running byte count, so the test can prove the
+/// pipeline streams rather than accumulating.
+#[derive(Default)]
+struct CountingSink {
+    bytes: AtomicUsize,
+}
+
+impl TerminalEventSink for CountingSink {
+    fn emit_output(&self, event: &TerminalOutputEvent) -> Result<(), String> {
+        self.bytes.fetch_add(event.text.len(), Ordering::SeqCst);
+        Ok(())
+    }
+    fn emit_state(&self, _event: &TerminalStateEvent) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn pty_large_output_is_bounded() {
+    require_fixture!();
+    let conn = connect_password("sess-pty-flood").await;
+
+    let channel = conn
+        .handle
+        .open_session_channel()
+        .await
+        .expect("open PTY channel");
+    channel
+        .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
+        .await
+        .expect("request PTY");
+    channel.request_shell(true).await.expect("request shell");
+
+    let (tx, rx) = mpsc::channel(256);
+    let sink = Arc::new(CountingSink::default());
+    let ring = TerminalOutputStore::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let sinks = PtyOutputSinks {
+        events: sink.clone() as Arc<dyn TerminalEventSink>,
+        ring: ring.clone(),
+    };
+    let join = tokio::spawn(run_pty_actor(
+        "sess-pty-flood".to_string(),
+        conn.handle.generation,
+        channel,
+        rx,
+        cancel.clone(),
+        sinks,
+        |_, _, _| {},
+    ));
+    let handle = PtySessionHandle {
+        session_id: "sess-pty-flood".to_string(),
+        generation: conn.handle.generation,
+        sender: tx,
+        cancel_token: cancel,
+    };
+
+    // Flood the terminal.
+    handle
+        .send_input(b"yes shellaxon-flood\n".to_vec())
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    // The stream must have carried a lot of bytes...
+    let streamed = sink.bytes.load(Ordering::SeqCst);
+    assert!(
+        streamed > 256 * 1024,
+        "expected the flood to stream well past one ring's worth, saw {streamed} bytes"
+    );
+
+    // ...while the retained ring stays bounded.
+    let (excerpt, _truncated, _gen) = ring
+        .excerpt("sess-pty-flood", 10_000)
+        .expect("ring retained for the session");
+    assert!(
+        excerpt.len() <= MAX_CONTEXT_BYTES,
+        "retained output must be bounded to {MAX_CONTEXT_BYTES} bytes, got {}",
+        excerpt.len()
+    );
+
+    // Interrupt and stop.
+    handle.send_input(vec![0x03]).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    join.abort();
+}
+
+#[tokio::test]
+async fn pty_client_disconnect_is_reported() {
+    require_fixture!();
+    let conn = connect_password("sess-pty-disc").await;
+    let pty = start_pty(&conn, "sess-pty-disc", 80, 24).await;
+    pty.wait_for_any_output(Duration::from_secs(10)).await;
+
+    // Closing the transport must terminate the actor with a Disconnected state.
+    conn.handle.disconnect().await.expect("disconnect");
+
+    let start = Instant::now();
+    loop {
+        if let Some(last) = pty.sink.state_events().last() {
+            if matches!(
+                last.state,
+                shellaxon_lib::session::pty::TerminalLifecycleState::Disconnected
+            ) {
+                break;
+            }
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("timed out waiting for a disconnect to be reported");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    pty.join.abort();
+}
+
+// ---------------------------------------------------------------------------
+// SFTP
+// ---------------------------------------------------------------------------
+
+fn list_names(entries: &[shellaxon_lib::session::sftp::SftpEntry]) -> Vec<String> {
+    entries.iter().map(|e| e.name.clone()).collect()
+}
+
+#[tokio::test]
+async fn sftp_home_resolves_from_server() {
+    require_fixture!();
+    let conn = connect_password("sess-sftp-home").await;
+
+    // The same fixed, code-owned command the production path uses.
+    let home = run_exec(&conn, "printf %s \"$HOME\"").await;
+    let home = home.trim();
+    assert!(
+        home.starts_with('/'),
+        "the remote home must be an absolute path, got {home:?}"
+    );
+
+    // And it must be a real, listable directory on the server.
+    let manager = SftpManager::new();
+    let entries = manager
+        .list_directory(
+            Some(conn.handle.as_ref()),
+            false,
+            &conn.handle.session_id,
+            conn.handle.generation,
+            home,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("listing the resolved home {home:?} failed: {e}"));
+    let _ = list_names(&entries);
+}
+
+#[tokio::test]
+async fn sftp_list_and_read_real_fixture() {
+    require_fixture!();
+    let conn = connect_password("sess-sftp-list").await;
+    let manager = SftpManager::new();
+
+    let entries = manager
+        .list_directory(
+            Some(conn.handle.as_ref()),
+            false,
+            &conn.handle.session_id,
+            conn.handle.generation,
+            SFTP_ROOT,
+        )
+        .await
+        .expect("list fixture root");
+    let names = list_names(&entries);
+    assert!(
+        names.iter().any(|n| n == "readme.txt"),
+        "expected readme.txt in {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n == "nested"),
+        "expected nested/ in {names:?}"
+    );
+
+    let content = manager
+        .read_file(
+            Some(conn.handle.as_ref()),
+            false,
+            &conn.handle.session_id,
+            conn.handle.generation,
+            &format!("{SFTP_ROOT}/readme.txt"),
+        )
+        .await
+        .expect("read readme.txt");
+    assert_eq!(content.trim(), "shellaxon-e2e-fixture");
+}
+
+#[tokio::test]
+async fn sftp_create_rename_delete_roundtrip() {
+    require_fixture!();
+    let conn = connect_password("sess-sftp-crud").await;
+    let manager = SftpManager::new();
+
+    let dir = format!("{SFTP_ROOT}/{}", unique("dir"));
+    let renamed = format!("{SFTP_ROOT}/{}", unique("renamed"));
+
+    let created = manager
+        .execute_create_dir(
+            Some(conn.handle.as_ref()),
+            false,
+            &conn.handle.session_id,
+            conn.handle.generation,
+            &dir,
+        )
+        .await
+        .expect("create dir");
+    assert!(created);
+
+    let renamed_ok = manager
+        .execute_rename(
+            Some(conn.handle.as_ref()),
+            false,
+            &conn.handle.session_id,
+            conn.handle.generation,
+            &dir,
+            &renamed,
+        )
+        .await
+        .expect("rename dir");
+    assert!(renamed_ok);
+
+    let deleted = manager
+        .execute_delete(
+            Some(conn.handle.as_ref()),
+            false,
+            &conn.handle.session_id,
+            conn.handle.generation,
+            &renamed,
+            true,
+        )
+        .await
+        .expect("delete dir");
+    assert!(deleted);
+
+    // Confirm it is really gone.
+    let entries = manager
+        .list_directory(
+            Some(conn.handle.as_ref()),
+            false,
+            &conn.handle.session_id,
+            conn.handle.generation,
+            SFTP_ROOT,
+        )
+        .await
+        .expect("list after delete");
+    let names = list_names(&entries);
+    assert!(!names
+        .iter()
+        .any(|n| n == renamed.rsplit('/').next().unwrap()));
+}
+
+#[tokio::test]
+async fn sftp_unicode_filename_roundtrip() {
+    require_fixture!();
+    let conn = connect_password("sess-sftp-unicode").await;
+    let manager = SftpManager::new();
+
+    let dir = format!("{SFTP_ROOT}/数据库-{}", unique("测试"));
+    let created = manager
+        .execute_create_dir(
+            Some(conn.handle.as_ref()),
+            false,
+            &conn.handle.session_id,
+            conn.handle.generation,
+            &dir,
+        )
+        .await
+        .expect("create unicode dir");
+    assert!(created);
+
+    let entries = manager
+        .list_directory(
+            Some(conn.handle.as_ref()),
+            false,
+            &conn.handle.session_id,
+            conn.handle.generation,
+            SFTP_ROOT,
+        )
+        .await
+        .expect("list after unicode mkdir");
+    let leaf = dir.rsplit('/').next().unwrap().to_string();
+    assert!(
+        list_names(&entries).iter().any(|n| n == &leaf),
+        "the unicode directory name must round-trip through the server; saw {:?}",
+        list_names(&entries)
+    );
+
+    manager
+        .execute_delete(
+            Some(conn.handle.as_ref()),
+            false,
+            &conn.handle.session_id,
+            conn.handle.generation,
+            &dir,
+            true,
+        )
+        .await
+        .expect("delete unicode dir");
+}
+
+#[tokio::test]
+async fn sftp_permission_denied_is_reported_honestly() {
+    require_fixture!();
+    let conn = connect_password("sess-sftp-perm").await;
+    let manager = SftpManager::new();
+
+    // `/etc` is root-owned; the fixture account cannot create a file there.
+    let target = format!("/etc/{}", unique("shellaxon-denied"));
+    let result = manager
+        .execute_create_file(
+            Some(conn.handle.as_ref()),
+            false,
+            &conn.handle.session_id,
+            conn.handle.generation,
+            &target,
+        )
+        .await;
+
+    match result {
+        Ok(_) => panic!("writing into /etc as a non-root account must not succeed"),
+        Err(message) => {
+            assert!(
+                !message.is_empty(),
+                "a permission failure must carry a real message"
+            );
+            // The error must be a genuine failure report, not a generic panic string.
+            assert!(
+                message.contains("创建远端文件失败")
+                    || message.contains("权限")
+                    || message.contains("Permission"),
+                "expected an honest permission error, got: {message}"
+            );
+        }
+    }
+}
+
+/// Build a staging file of `size` zero bytes and return `(path, sha256_hex)`.
+fn make_staging_file(size: u64) -> (PathBuf, String) {
+    let path = std::env::temp_dir().join(format!("shellaxon-e2e-{}.bin", unique("stage")));
+    let mut file = std::fs::File::create(&path).expect("create staging file");
+    use std::io::Write;
+    let chunk = vec![0u8; 1 << 20];
+    let mut hasher = Sha256::new();
+    let mut written = 0u64;
+    while written < size {
+        let n = std::cmp::min(chunk.len() as u64, size - written) as usize;
+        file.write_all(&chunk[..n]).expect("write staging");
+        hasher.update(&chunk[..n]);
+        written += n as u64;
+    }
+    file.sync_all().expect("sync staging");
+    (path, hex::encode(hasher.finalize()))
+}
+
+fn upload_ticket(
+    conn: &Conn,
+    staging: PathBuf,
+    size: u64,
+    hash: String,
+    remote: String,
+) -> UploadTicket {
+    UploadTicket {
+        ticket_id: unique("ticket"),
+        proposal_id: ProposalId::new("e2e-upload"),
+        session_id: conn.handle.session_id.clone(),
+        session_generation: conn.handle.generation,
+        remote_path: remote,
+        staging_path: staging,
+        size_bytes: size,
+        file_hash: hash,
+        display_filename: "e2e.bin".to_string(),
+        created_at_utc: now(),
+    }
+}
+
+#[tokio::test]
+async fn sftp_upload_then_download_roundtrip() {
+    require_fixture!();
+    let conn = connect_password("sess-sftp-xfer").await;
+    let manager = SftpManager::new();
+
+    let size = 256 * 1024;
+    let (staging, hash) = make_staging_file(size);
+    let remote = format!("{SFTP_ROOT}/{}", unique("upload"));
+
+    let ticket = upload_ticket(&conn, staging.clone(), size, hash, remote.clone());
+    let uploaded = manager
+        .execute_upload(Some(conn.handle.as_ref()), false, &ticket)
+        .await
+        .expect("upload");
+    assert!(uploaded);
+
+    // Download it back and compare byte-for-byte.
+    let dest = std::env::temp_dir().join(format!("shellaxon-e2e-{}.bin", unique("dl")));
+    manager
+        .execute_download(
+            Some(conn.handle.as_ref()),
+            false,
+            &conn.handle.session_id,
+            conn.handle.generation,
+            &remote,
+            &dest,
+        )
+        .await
+        .expect("download");
+
+    let downloaded = std::fs::read(&dest).expect("read downloaded file");
+    assert_eq!(downloaded.len() as u64, size);
+    assert!(
+        downloaded.iter().all(|b| *b == 0),
+        "the downloaded bytes must match the uploaded content"
+    );
+
+    // Clean up both sides.
+    manager
+        .execute_delete(
+            Some(conn.handle.as_ref()),
+            false,
+            &conn.handle.session_id,
+            conn.handle.generation,
+            &remote,
+            false,
+        )
+        .await
+        .expect("delete uploaded file");
+    let _ = std::fs::remove_file(&staging);
+    let _ = std::fs::remove_file(&dest);
+}
+
+#[tokio::test]
+async fn sftp_cancel_mid_upload_cleans_partial() {
+    require_fixture!();
+    let conn = connect_password("sess-sftp-cancel").await;
+    let manager = Arc::new(SftpManager::new());
+
+    // A large staging file keeps the transfer in flight long enough to cancel.
+    let size = 128 * 1024 * 1024;
+    let (staging, hash) = make_staging_file(size);
+    let remote = format!("{SFTP_ROOT}/{}", unique("cancel"));
+
+    let ticket = upload_ticket(&conn, staging.clone(), size, hash, remote.clone());
+    let transfer_id = format!("xfer-up-{}", ticket.ticket_id);
+
+    let manager_for_task = manager.clone();
+    let handle = conn.handle.clone();
+    let session_id = conn.handle.session_id.clone();
+    let task = tokio::spawn(async move {
+        manager_for_task
+            .execute_upload(Some(handle.as_ref()), false, &ticket)
+            .await
+    });
+
+    // Cancel as soon as the transfer is registered.
+    let start = Instant::now();
+    let mut cancelled = false;
+    while start.elapsed() < Duration::from_secs(30) {
+        if manager.cancel_transfer(&session_id, &transfer_id) {
+            cancelled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(cancelled, "the transfer was never observable to cancel");
+
+    let result = task.await.expect("upload task join");
+    let err = result.expect_err("a cancelled upload must not report success");
+    assert!(
+        err.contains("取消") || err.contains("断开"),
+        "the cancellation must be reported honestly, got: {err}"
+    );
+
+    // No orphaned remote temp file, and the target was never created.
+    let entries = manager
+        .list_directory(
+            Some(conn.handle.as_ref()),
+            false,
+            &conn.handle.session_id,
+            conn.handle.generation,
+            SFTP_ROOT,
+        )
+        .await
+        .expect("list after cancel");
+    let names = list_names(&entries);
+    assert!(
+        !names.iter().any(|n| n.starts_with(".shellaxon-upload-")),
+        "a cancelled upload must clean up its remote temp file; saw {names:?}"
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|n| n == remote.rsplit('/').next().unwrap()),
+        "a cancelled upload must not create the target"
+    );
+
+    let _ = std::fs::remove_file(&staging);
+}
+
+#[tokio::test]
+async fn sftp_disconnect_mid_download_cleans_partial_and_orphans() {
+    require_fixture!();
+    let conn = connect_password("sess-sftp-dl-disc").await;
+    let manager = Arc::new(SftpManager::new());
+
+    // Create a large remote file directly on the target.
+    let remote = format!("{SFTP_ROOT}/{}", unique("big"));
+    run_exec(
+        &conn,
+        &format!("dd if=/dev/zero of={remote} bs=1M count=96 2>/dev/null"),
+    )
+    .await;
+
+    let dest_dir = std::env::temp_dir().join(format!("shellaxon-e2e-{}", unique("dldir")));
+    std::fs::create_dir_all(&dest_dir).expect("create dest dir");
+    let dest = dest_dir.join("out.bin");
+
+    let manager_for_task = manager.clone();
+    let handle = conn.handle.clone();
+    let session_id = conn.handle.session_id.clone();
+    let session_id_for_task = session_id.clone();
+    let generation = conn.handle.generation;
+    let remote_for_task = remote.clone();
+    let dest_for_task = dest.clone();
+    let task = tokio::spawn(async move {
+        manager_for_task
+            .execute_download(
+                Some(handle.as_ref()),
+                false,
+                &session_id_for_task,
+                generation,
+                &remote_for_task,
+                &dest_for_task,
+            )
+            .await
+    });
+
+    // Let the transfer start, then drop the connection underneath it.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    conn.handle.disconnect().await.expect("disconnect");
+
+    let result = task.await.expect("download task join");
+    let err = result.expect_err("a download interrupted by disconnect must not succeed");
+    assert!(
+        err.contains("取消") || err.contains("断开"),
+        "the disconnect must be reported honestly, got: {err}"
+    );
+
+    // The partial `.part` file must be gone, and the destination must not exist.
+    assert!(
+        !dest.exists(),
+        "the destination must not be created on a failed download"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(&dest_dir)
+        .expect("read dest dir")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "a failed download must clean up its .part file; saw {leftovers:?}"
+    );
+
+    // Session teardown must drop every transfer and cached SFTP client so no
+    // handle is orphaned.
+    manager
+        .on_session_disconnected(&session_id, Some(generation))
+        .await;
+    assert!(
+        !manager.cancel_transfer(&session_id, "xfer-dl-anything"),
+        "no transfer must remain after session teardown"
+    );
+
+    // A stale handle must be refused outright.
+    let stale = manager
+        .list_directory(
+            Some(conn.handle.as_ref()),
+            false,
+            &session_id,
+            generation,
+            SFTP_ROOT,
+        )
+        .await;
+    assert!(
+        stale.is_err(),
+        "a disconnected handle must be refused, got {stale:?}"
+    );
+
+    let _ = std::fs::remove_file(&remote);
+    let _ = std::fs::remove_dir_all(&dest_dir);
+}

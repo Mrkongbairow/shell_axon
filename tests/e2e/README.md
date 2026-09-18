@@ -38,6 +38,37 @@ Restarting **without** `-v` keeps the host keys, which is what the known-host
 pinning test needs. Restarting **with** `-v` produces new fingerprints, which is
 how the changed-key rejection path is exercised.
 
+## Automated run
+
+Most of the manual checklist below is automated by a runner that drives the real
+transport layer against this fixture:
+
+```bash
+tests/e2e/run.sh
+```
+
+The runner starts the container, waits for `sshd`, runs the integration suite in
+`src-tauri/tests/e2e_docker.rs`, stops the container, and writes a timestamped
+report to `tests/e2e/reports/YYYY-MM-DD-HHMM.md` containing the date, the tested
+commit, the image, per-case results, raw output on failure, and the list of items
+that are deliberately **not** automated.
+
+The suite is gated so it never breaks a Docker-less `cargo test`, yet is never
+skipped by default:
+
+* fixture reachable -> the tests run (the default whenever the container is up);
+* fixture down, `SHELLAXON_E2E` unset -> the tests skip with a printed reason;
+* fixture down, `SHELLAXON_E2E=1` -> the tests run and fail loudly (the runner
+  sets this, so a fixture that failed to start is an error, not a silent pass).
+
+The host-key-change scenario is a three-phase dance driven by the runner: pin the
+fingerprint, `down -v` to regenerate keys, then require the pinned fingerprint to
+be refused.
+
+Items that need a real desktop/webview (blank-screen, responsiveness, native
+dialogs, keyring, installer) are out of scope here and belong to the real Tauri
+window verification.
+
 ## Why Docker
 
 The fixture must be rebuildable from scratch on demand and must not touch the

@@ -1,0 +1,4 @@
+# Generated E2E run reports are runtime artifacts, not source.
+# The directory is kept so `tests/e2e/run.sh` has somewhere to write.
+*
+!.gitignore
