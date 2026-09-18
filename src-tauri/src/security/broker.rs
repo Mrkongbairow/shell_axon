@@ -4,7 +4,9 @@
 //! expiry, and single-use nonces before delegating to the executor.
 
 use crate::security::approval::ApprovalGrant;
-use crate::security::audit::{AuditDecision, AuditDetailCode, AuditEventType, AuditLog};
+use crate::security::audit::{
+    AuditDecision, AuditDetailCode, AuditEventType, AuditIntegrity, AuditLog, AuditLogStore,
+};
 use crate::security::capability::Capability;
 use crate::security::digest::OperationDigest;
 use crate::security::executor::{DemoNoopExecutor, ExecutionOutcome, OperationExecutor};
@@ -207,7 +209,8 @@ pub struct SecurityBroker {
     pending_proposals: HashMap<ProposalId, OperationProposal>,
     pub(crate) active_grants: HashMap<ApprovalGrantId, ApprovalGrant>,
     replay_tombstones: Vec<ReplayTombstone>,
-    audit_log: AuditLog,
+    /// The audit chain and its durable representation.
+    audit_log: AuditLogStore,
     clock: Arc<dyn Clock>,
     executor: Box<dyn OperationExecutor>,
     rng: Arc<dyn SecureRng>,
@@ -228,7 +231,7 @@ impl SecurityBroker {
             pending_proposals: HashMap::new(),
             active_grants: HashMap::new(),
             replay_tombstones: Vec::new(),
-            audit_log: AuditLog::new(),
+            audit_log: AuditLogStore::new(None),
             clock,
             executor: Box::new(DemoNoopExecutor),
             rng,
@@ -254,7 +257,94 @@ impl SecurityBroker {
     }
 
     pub fn audit_log(&self) -> &AuditLog {
-        &self.audit_log
+        self.audit_log.log()
+    }
+
+    /// Attaches durable storage to the audit chain and loads any existing log.
+    ///
+    /// Called during application startup. Without it the chain lives only in memory
+    /// and is lost on restart — which is precisely when an audit trail is needed.
+    pub fn attach_audit_storage(&mut self, storage: crate::storage::StorageManager) {
+        self.audit_log = AuditLogStore::new(Some(storage));
+    }
+
+    /// The integrity finding from the last load, if the chain has been loaded.
+    pub fn audit_integrity(&self) -> Option<&AuditIntegrity> {
+        self.audit_log.last_integrity()
+    }
+
+    /// Records an audit event and persists the chain.
+    ///
+    /// Every mutation goes through here so the log on disk can never lag behind the
+    /// in-memory chain: an audit trail that only exists in memory is lost on restart,
+    /// which is exactly when it is needed.
+    // The parameter set mirrors the audit event's own shape, exactly as
+    // `AuditLog::record` does; splitting it would only move the same list elsewhere.
+    #[allow(clippy::too_many_arguments)]
+    fn record_audit(
+        &mut self,
+        timestamp_utc: i64,
+        event_type: AuditEventType,
+        host_id: HostId,
+        session_id: SessionId,
+        proposal_digest: Option<OperationDigest>,
+        decision: AuditDecision,
+        detail_code: AuditDetailCode,
+    ) {
+        // Seal the current log first if it has grown to the rotation threshold, so the
+        // file never outgrows what can be read back.
+        self.audit_log.rotate_if_needed(timestamp_utc);
+
+        self.audit_log.log_mut().record(
+            timestamp_utc,
+            event_type,
+            host_id,
+            session_id,
+            proposal_digest,
+            decision,
+            detail_code,
+        );
+        self.audit_log.persist(timestamp_utc);
+    }
+
+    /// Records that a host configuration was deleted.
+    ///
+    /// The detail code distinguishes a complete cleanup from a partial one, so the
+    /// chain records whether a credential may still be present in the OS store. A
+    /// deletion that looked successful but left a secret behind is exactly the event
+    /// an auditor needs to see, and it is indistinguishable from a clean deletion
+    /// unless it is recorded here.
+    ///
+    /// The event carries identifiers and a summary code only — never a hostname,
+    /// address, or credential.
+    pub fn record_host_deletion(
+        &mut self,
+        now_utc: i64,
+        host_id: &str,
+        session_id: &str,
+        cleanup_complete: bool,
+    ) -> bool {
+        if host_id.trim().is_empty() {
+            return false;
+        }
+
+        let detail_code = if cleanup_complete {
+            AuditDetailCode::HostDeletedCleanupComplete
+        } else {
+            AuditDetailCode::HostDeletedCleanupPartial
+        };
+
+        self.record_audit(
+            now_utc,
+            AuditEventType::HostDeleted,
+            HostId::new(host_id),
+            SessionId::new(session_id),
+            None,
+            AuditDecision::Allowed,
+            detail_code,
+        );
+
+        true
     }
 
     /// Fallible policy update: validates policy, requires strictly increasing revision,
@@ -363,7 +453,7 @@ impl SecurityBroker {
             AuditDetailCode::ProposalEvaluatedDenied
         };
 
-        self.audit_log.record(
+        self.record_audit(
             now,
             AuditEventType::ProposalEvaluated,
             proposal.host_id.clone(),
@@ -396,7 +486,7 @@ impl SecurityBroker {
             .clone();
 
         if !user_confirmed {
-            self.audit_log.record(
+            self.record_audit(
                 now,
                 AuditEventType::ApprovalRejected,
                 proposal.host_id.clone(),
@@ -413,7 +503,7 @@ impl SecurityBroker {
         // Check if proposal has expired
         if proposal.is_expired(now) {
             self.pending_proposals.remove(proposal_id);
-            self.audit_log.record(
+            self.record_audit(
                 now,
                 AuditEventType::ApprovalRejected,
                 proposal.host_id.clone(),
@@ -427,7 +517,7 @@ impl SecurityBroker {
 
         // Verify proposal integrity and caller digest match using exact equality
         if caller_digest != &proposal.digest || !proposal.verify_digest() {
-            self.audit_log.record(
+            self.record_audit(
                 now,
                 AuditEventType::ApprovalRejected,
                 proposal.host_id.clone(),
@@ -441,7 +531,7 @@ impl SecurityBroker {
 
         // Defensive check: SuggestOnly mode must never issue an approval grant
         if self.policy.mode == ExecutionMode::SuggestOnly {
-            self.audit_log.record(
+            self.record_audit(
                 now,
                 AuditEventType::ApprovalRejected,
                 proposal.host_id.clone(),
@@ -456,7 +546,7 @@ impl SecurityBroker {
         // Policy evaluation
         let eval = self.policy.evaluate(&proposal, now);
         if !eval.permitted {
-            self.audit_log.record(
+            self.record_audit(
                 now,
                 AuditEventType::ApprovalRejected,
                 proposal.host_id.clone(),
@@ -496,7 +586,7 @@ impl SecurityBroker {
 
         self.active_grants.insert(grant_id, grant.clone());
 
-        self.audit_log.record(
+        self.record_audit(
             now,
             AuditEventType::ApprovalGranted,
             proposal.host_id.clone(),
@@ -533,7 +623,7 @@ impl SecurityBroker {
             .iter()
             .any(|t| &t.grant_id == grant_id)
         {
-            self.audit_log.record(
+            self.record_audit(
                 now,
                 AuditEventType::ApprovalRejected,
                 requested_host.clone(),
@@ -549,7 +639,7 @@ impl SecurityBroker {
         let grant = match self.active_grants.get(grant_id) {
             Some(g) => g.clone(),
             None => {
-                self.audit_log.record(
+                self.record_audit(
                     now,
                     AuditEventType::ApprovalRejected,
                     requested_host.clone(),
@@ -571,7 +661,7 @@ impl SecurityBroker {
                 .any(|t| t.nonce_hash == nonce_hash)
         {
             self.active_grants.remove(grant_id);
-            self.audit_log.record(
+            self.record_audit(
                 now,
                 AuditEventType::ApprovalRejected,
                 requested_host.clone(),
@@ -586,7 +676,7 @@ impl SecurityBroker {
         // 4. Check expiration (fails closed)
         if now >= grant.expires_at_utc {
             self.active_grants.remove(grant_id);
-            self.audit_log.record(
+            self.record_audit(
                 now,
                 AuditEventType::ApprovalRejected,
                 requested_host.clone(),
@@ -600,7 +690,7 @@ impl SecurityBroker {
 
         // 5. Check operation digest binding
         if grant.proposal_digest != proposal.digest || !proposal.verify_digest() {
-            self.audit_log.record(
+            self.record_audit(
                 now,
                 AuditEventType::ApprovalRejected,
                 requested_host.clone(),
@@ -614,7 +704,7 @@ impl SecurityBroker {
 
         // 6. Check host binding
         if &grant.bound_host_id != requested_host || &proposal.host_id != requested_host {
-            self.audit_log.record(
+            self.record_audit(
                 now,
                 AuditEventType::ApprovalRejected,
                 requested_host.clone(),
@@ -631,7 +721,7 @@ impl SecurityBroker {
             || &proposal.session_id != requested_session
             || grant.bound_session_generation != proposal.session_generation
         {
-            self.audit_log.record(
+            self.record_audit(
                 now,
                 AuditEventType::ApprovalRejected,
                 requested_host.clone(),
@@ -647,7 +737,7 @@ impl SecurityBroker {
         if grant.bound_policy_revision != self.policy.revision
             || proposal.policy_revision != self.policy.revision
         {
-            self.audit_log.record(
+            self.record_audit(
                 now,
                 AuditEventType::ApprovalRejected,
                 requested_host.clone(),
@@ -678,7 +768,7 @@ impl SecurityBroker {
             AuditDecision::Allowed
         };
 
-        self.audit_log.record(
+        self.record_audit(
             now,
             AuditEventType::ApprovalConsumed,
             requested_host.clone(),
@@ -750,7 +840,7 @@ impl SecurityBroker {
         } else {
             (AuditDecision::Denied, AuditDetailCode::ExecutionFailed)
         };
-        self.audit_log.record(
+        self.record_audit(
             now,
             AuditEventType::ApprovalConsumed,
             host_id.clone(),
@@ -796,7 +886,7 @@ impl SecurityBroker {
     ) {
         let now = self.clock.now_utc();
         if let Some(prop) = self.pending_proposals.remove(proposal_id) {
-            self.audit_log.record(
+            self.record_audit(
                 now,
                 AuditEventType::ApprovalRejected,
                 prop.host_id.clone(),
@@ -806,6 +896,40 @@ impl SecurityBroker {
                 detail_code,
             );
         }
+    }
+
+    /// Invalidates and removes every pending proposal bound to a session, recording
+    /// each rejection in the audit log.
+    ///
+    /// Called during session teardown: an approval must never survive the session
+    /// (or session generation) that it was minted against.
+    pub fn invalidate_pending_proposals_for_session(
+        &mut self,
+        session_id: &SessionId,
+        detail_code: AuditDetailCode,
+    ) -> usize {
+        let doomed: Vec<ProposalId> = self
+            .pending_proposals
+            .iter()
+            .filter(|(_, prop)| &prop.session_id == session_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+
+        let now = self.clock.now_utc();
+        for id in &doomed {
+            if let Some(prop) = self.pending_proposals.remove(id) {
+                self.record_audit(
+                    now,
+                    AuditEventType::ApprovalRejected,
+                    prop.host_id.clone(),
+                    prop.session_id.clone(),
+                    Some(prop.digest.clone()),
+                    AuditDecision::Denied,
+                    detail_code,
+                );
+            }
+        }
+        doomed.len()
     }
 
     /// Convenience workflow: look up stored proposal, grant approval, validate and consume.
@@ -881,5 +1005,188 @@ impl SecurityBroker {
         self.validate_and_consume(grant_id, &proposal, &proposal.host_id, session_id)?;
 
         Ok(grant)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::security::capability::ServiceAction;
+    use crate::security::proposal::ProposalOrigin;
+
+    /// A broker in the mode the application actually runs in.
+    fn broker_at(now: i64) -> SecurityBroker {
+        let policy = SecurityPolicy::confirm_per_operation().expect("policy");
+        SecurityBroker::new(policy, Arc::new(MockClock::new(now)))
+    }
+
+    fn proposal_at(broker: &SecurityBroker, now: i64, expires_at: i64) -> OperationProposal {
+        OperationProposal::new(
+            ProposalId::new("prop-grant-01"),
+            ProposalOrigin::AiSuggestion {
+                model_id: "test-model".to_string(),
+                diagnostic_reason: "test".to_string(),
+            },
+            HostId::new("host-grant-01"),
+            SessionId::new("sess-grant-01"),
+            1,
+            broker.policy().revision,
+            Capability::ServiceControl {
+                service_name: "app".to_string(),
+                action: ServiceAction::Start,
+            },
+            "restart app".to_string(),
+            now,
+            expires_at,
+        )
+        .expect("build proposal")
+    }
+
+    /// A grant is single-use: consuming it must remove it, not leave it reusable.
+    ///
+    /// This is the invariant that makes approval meaningful. It is asserted directly
+    /// here because the broker previously had no tests of its own — its behaviour was
+    /// only exercised indirectly through the API layer.
+    #[test]
+    fn a_grant_is_removed_when_consumed() {
+        let now = 1_700_000_000;
+        let mut broker = broker_at(now);
+        let proposal = proposal_at(&broker, now, now + 300);
+
+        broker
+            .store_pending_proposal(proposal.clone())
+            .expect("store");
+
+        let grant = broker
+            .grant_approval(&proposal.id, &proposal.digest, true)
+            .expect("grant");
+        assert_eq!(broker.active_grants_count(), 1);
+
+        let consumed = broker.validate_and_consume_grant(
+            &grant.id,
+            &proposal,
+            &proposal.host_id,
+            &proposal.session_id,
+        );
+        assert!(consumed.is_ok(), "the first consumption succeeds");
+        assert_eq!(
+            broker.active_grants_count(),
+            0,
+            "the grant is gone after consumption"
+        );
+
+        // A second attempt with the same grant must fail closed.
+        let replay = broker.validate_and_consume_grant(
+            &grant.id,
+            &proposal,
+            &proposal.host_id,
+            &proposal.session_id,
+        );
+        assert!(replay.is_err(), "a consumed grant must not work twice");
+    }
+
+    /// Consuming a grant records a tombstone so the replay is recognisable, and the
+    /// tombstone store is bounded rather than growing with every approval.
+    #[test]
+    fn replay_tombstones_are_recorded_and_bounded() {
+        let now = 1_700_000_000;
+        let mut broker = broker_at(now);
+
+        for i in 0..(MAX_REPLAY_TOMBSTONES + 10) {
+            let proposal = OperationProposal::new(
+                ProposalId::new(format!("prop-{i}")),
+                ProposalOrigin::AiSuggestion {
+                    model_id: "test-model".to_string(),
+                    diagnostic_reason: "test".to_string(),
+                },
+                HostId::new("host-grant-01"),
+                SessionId::new("sess-grant-01"),
+                1,
+                broker.policy().revision,
+                Capability::ServiceControl {
+                    service_name: "app".to_string(),
+                    action: ServiceAction::Start,
+                },
+                "restart app".to_string(),
+                now,
+                now + 300,
+            )
+            .expect("build proposal");
+
+            broker
+                .store_pending_proposal(proposal.clone())
+                .expect("store");
+            let grant = broker
+                .grant_approval(&proposal.id, &proposal.digest, true)
+                .expect("grant");
+            broker
+                .validate_and_consume_grant(
+                    &grant.id,
+                    &proposal,
+                    &proposal.host_id,
+                    &proposal.session_id,
+                )
+                .expect("consume");
+        }
+
+        assert!(
+            broker.replay_tombstones_count() <= MAX_REPLAY_TOMBSTONES,
+            "the tombstone store must stay bounded"
+        );
+    }
+
+    /// Expired tombstones must be pruned, or the store would fill with entries for
+    /// grants that can no longer be replayed anyway.
+    #[test]
+    fn expired_replay_tombstones_are_pruned() {
+        let now = 1_700_000_000;
+        let clock = Arc::new(MockClock::new(now));
+        let policy = SecurityPolicy::confirm_per_operation().expect("policy");
+        let mut broker = SecurityBroker::new(policy, clock.clone());
+
+        let proposal = proposal_at(&broker, now, now + 300);
+        broker
+            .store_pending_proposal(proposal.clone())
+            .expect("store");
+        let grant = broker
+            .grant_approval(&proposal.id, &proposal.digest, true)
+            .expect("grant");
+        broker
+            .validate_and_consume_grant(
+                &grant.id,
+                &proposal,
+                &proposal.host_id,
+                &proposal.session_id,
+            )
+            .expect("consume");
+        assert_eq!(broker.replay_tombstones_count(), 1);
+
+        // Move past the grant's expiry and prune.
+        clock.set(now + 400);
+        broker.prune_expired_tombstones(now + 400);
+        assert_eq!(
+            broker.replay_tombstones_count(),
+            0,
+            "an expired tombstone is no longer needed"
+        );
+    }
+
+    /// An expired proposal must not be approvable.
+    #[test]
+    fn an_expired_proposal_cannot_be_approved() {
+        let now = 1_700_000_000;
+        let clock = Arc::new(MockClock::new(now));
+        let policy = SecurityPolicy::confirm_per_operation().expect("policy");
+        let mut broker = SecurityBroker::new(policy, clock.clone());
+
+        let proposal = proposal_at(&broker, now, now + 60);
+        broker
+            .store_pending_proposal(proposal.clone())
+            .expect("store");
+
+        // Past its expiry.
+        clock.set(now + 120);
+        let result = broker.grant_approval(&proposal.id, &proposal.digest, true);
+        assert!(result.is_err(), "an expired proposal must not be granted");
     }
 }

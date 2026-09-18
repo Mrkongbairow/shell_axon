@@ -13,6 +13,13 @@ pub struct HostStore {
     storage: Option<StorageManager>,
 }
 
+/// Maximum number of saved hosts.
+///
+/// The store is held in memory and written whole on every change, so an unbounded
+/// count would make every save progressively slower and the file progressively
+/// larger. The limit is far above any realistic personal or team inventory.
+pub const MAX_HOSTS: usize = 2000;
+
 impl Default for HostStore {
     fn default() -> Self {
         Self::new(None)
@@ -20,13 +27,28 @@ impl Default for HostStore {
 }
 
 impl HostStore {
+    /// Creates an empty store, loading only what the user has actually saved.
+    ///
+    /// Demo fixtures are deliberately **not** loaded here. A real installation
+    /// must never present fictional hosts as the user's own fleet: an empty store
+    /// is an honest empty state, and the UI is responsible for saying so.
     pub fn new(storage: Option<StorageManager>) -> Self {
         let mut store = Self {
             hosts: HashMap::new(),
             order: Vec::new(),
             storage,
         };
-        if !store.load_from_storage() {
+        store.load_from_storage();
+        store
+    }
+
+    /// Creates a store pre-populated with demo fixtures.
+    ///
+    /// Only for tests and for an explicitly requested demo session. Never call
+    /// this on the normal application startup path.
+    pub fn new_with_demo_fixtures(storage: Option<StorageManager>) -> Self {
+        let mut store = Self::new(storage);
+        if store.hosts.is_empty() {
             store.load_default_fixtures();
         }
         store
@@ -55,152 +77,29 @@ impl HostStore {
     }
 
     fn load_default_fixtures(&mut self) {
-        let fixtures = vec![
-            HostProfile {
-                id: "web-prod-01".to_string(),
-                name: "web-prod-01".to_string(),
-                host: "10.0.1.12".to_string(),
-                port: 22,
-                protocol: HostProtocol::Ssh,
-                username: "ops".to_string(),
-                auth_method: AuthMethod::KeyFile,
-                key_path: None,
-                group: "生产环境".to_string(),
-                os: "Ubuntu 22.04".to_string(),
-                notes: "主 Web 节点 (演示模拟)".to_string(),
-                is_favorite: true,
-                is_demo: true,
-                latency_ms: 24,
-                created_at_utc: 1700000000,
-                updated_at_utc: 1700000000,
-            },
-            HostProfile {
-                id: "api-prod-01".to_string(),
-                name: "api-prod-01".to_string(),
-                host: "10.0.1.13".to_string(),
-                port: 22,
-                protocol: HostProtocol::Ssh,
-                username: "ops".to_string(),
-                auth_method: AuthMethod::KeyFile,
-                key_path: None,
-                group: "生产环境".to_string(),
-                os: "Ubuntu 22.04".to_string(),
-                notes: "后端网关服务 (演示模拟)".to_string(),
-                is_favorite: true,
-                is_demo: true,
-                latency_ms: 28,
-                created_at_utc: 1700000000,
-                updated_at_utc: 1700000000,
-            },
-            HostProfile {
-                id: "db-prod-01".to_string(),
-                name: "db-prod-01".to_string(),
-                host: "10.0.1.14".to_string(),
-                port: 22,
-                protocol: HostProtocol::Ssh,
-                username: "dba".to_string(),
-                auth_method: AuthMethod::KeyFile,
-                key_path: None,
-                group: "生产环境".to_string(),
-                os: "Debian 12".to_string(),
-                notes: "主数据库 (演示模拟)".to_string(),
-                is_favorite: true,
-                is_demo: true,
-                latency_ms: 22,
-                created_at_utc: 1700000000,
-                updated_at_utc: 1700000000,
-            },
-            HostProfile {
-                id: "win-prod-01".to_string(),
-                name: "win-prod-01".to_string(),
-                host: "10.0.1.20".to_string(),
-                port: 3389,
-                protocol: HostProtocol::Rdp,
-                username: "administrator".to_string(),
-                auth_method: AuthMethod::Password,
-                key_path: None,
-                group: "生产环境".to_string(),
-                os: "Windows Server 2022".to_string(),
-                notes: "财务服务器 (演示模拟)".to_string(),
-                is_favorite: true,
-                is_demo: true,
-                latency_ms: 45,
-                created_at_utc: 1700000000,
-                updated_at_utc: 1700000000,
-            },
-            HostProfile {
-                id: "dev-server".to_string(),
-                name: "dev-server".to_string(),
-                host: "192.168.1.10".to_string(),
-                port: 22,
-                protocol: HostProtocol::Ssh,
-                username: "dev".to_string(),
-                auth_method: AuthMethod::Agent,
-                key_path: None,
-                group: "开发环境".to_string(),
-                os: "Ubuntu 24.04".to_string(),
-                notes: "共享开发测试机器 (演示模拟)".to_string(),
-                is_favorite: false,
-                is_demo: true,
-                latency_ms: 5,
-                created_at_utc: 1700000000,
-                updated_at_utc: 1700000000,
-            },
-            HostProfile {
-                id: "local-terminal".to_string(),
-                name: "本地终端".to_string(),
-                host: "localhost".to_string(),
-                port: 0,
-                protocol: HostProtocol::Til,
-                username: "local".to_string(),
-                auth_method: AuthMethod::Password,
-                key_path: None,
-                group: "开发环境".to_string(),
-                os: "Localhost".to_string(),
-                notes: "本地运行环境 (演示模拟)".to_string(),
-                is_favorite: false,
-                is_demo: true,
-                latency_ms: 1,
-                created_at_utc: 1700000000,
-                updated_at_utc: 1700000000,
-            },
-            HostProfile {
-                id: "serial-gateway".to_string(),
-                name: "串口网关".to_string(),
-                host: "192.168.1.50".to_string(),
-                port: 23,
-                protocol: HostProtocol::Serial,
-                username: "admin".to_string(),
-                auth_method: AuthMethod::Password,
-                key_path: None,
-                group: "开发环境".to_string(),
-                os: "OpenWrt".to_string(),
-                notes: "串口路由器 (演示模拟)".to_string(),
-                is_favorite: false,
-                is_demo: true,
-                latency_ms: 12,
-                created_at_utc: 1700000000,
-                updated_at_utc: 1700000000,
-            },
-            HostProfile {
-                id: "bastion-hk".to_string(),
-                name: "bastion-hk".to_string(),
-                host: "203.0.113.10".to_string(),
-                port: 22,
-                protocol: HostProtocol::Ssh,
-                username: "jump".to_string(),
-                auth_method: AuthMethod::KeyFile,
-                key_path: None,
-                group: "跳板机".to_string(),
-                os: "Alpine Linux".to_string(),
-                notes: "香港公网跳板机 (演示模拟)".to_string(),
-                is_favorite: false,
-                is_demo: true,
-                latency_ms: 52,
-                created_at_utc: 1700000000,
-                updated_at_utc: 1700000000,
-            },
-        ];
+        // A single demo host.
+        //
+        // A larger fixture fleet is actively harmful: it makes an empty workspace
+        // look populated, and the user cannot tell invented infrastructure from
+        // their own.
+        let fixtures = vec![HostProfile {
+            id: "web-prod-01".to_string(),
+            name: "web-prod-01".to_string(),
+            host: "10.0.1.12".to_string(),
+            port: 22,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::KeyFile,
+            key_path: None,
+            group: "生产环境".to_string(),
+            os: "Ubuntu 22.04".to_string(),
+            notes: "主 Web 节点 (演示模拟)".to_string(),
+            is_favorite: true,
+            is_demo: true,
+            latency_ms: 24,
+            created_at_utc: 1700000000,
+            updated_at_utc: 1700000000,
+        }];
 
         for h in fixtures {
             self.order.push(h.id.clone());
@@ -235,6 +134,15 @@ impl HostStore {
     }
 
     pub fn save(&mut self, mut profile: HostProfile, now_utc: i64) -> Result<HostProfile, String> {
+        // The cap applies to new entries only: updating an existing host must keep
+        // working once the store is full.
+        if !profile.id.is_empty()
+            && !self.hosts.contains_key(&profile.id)
+            && self.hosts.len() >= MAX_HOSTS
+        {
+            return Err(format!("主机数量已达上限 ({})", MAX_HOSTS));
+        }
+
         profile.validate()?;
 
         if profile.id.trim().is_empty() {
@@ -283,11 +191,76 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// A real installation with nothing saved must present an empty fleet.
+    ///
+    /// Regression guard: the store used to seed eight fictional hosts whenever its
+    /// storage was empty or unreadable, so a brand-new install showed the user
+    /// infrastructure that did not exist.
+    #[test]
+    fn test_empty_store_does_not_inject_demo_hosts() {
+        let store = HostStore::new(None);
+        assert_eq!(store.list().len(), 0);
+
+        let store_with_storage = HostStore::new(Some(StorageManager::new(
+            std::env::temp_dir().join("shellaxon-empty-hoststore-test"),
+        )));
+        assert_eq!(store_with_storage.list().len(), 0);
+    }
+
+    /// Demo fixtures remain reachable, but only through the explicit opt-in.
+    #[test]
+    fn test_demo_fixtures_require_explicit_opt_in() {
+        let store = HostStore::new_with_demo_fixtures(None);
+        let hosts = store.list();
+        assert_eq!(hosts.len(), 1);
+        assert!(hosts.iter().all(|h| h.is_demo));
+    }
+
+    /// The store is held in memory and rewritten whole on every change, so the number
+    /// of hosts must be bounded. The cap applies to new entries only.
+    #[test]
+    fn test_host_count_is_capped_but_updates_still_work() {
+        let mut store = HostStore::new(None);
+
+        let make = |id: usize| HostProfile {
+            id: format!("cap-host-{id}"),
+            name: format!("cap-host-{id}"),
+            host: format!("10.0.0.{id}"),
+            port: 22,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::KeyFile,
+            key_path: None,
+            group: "".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        // Fill to just below the cap, then confirm the next insert is refused.
+        for i in 0..MAX_HOSTS {
+            store.save(make(i), 0).expect("save below the cap");
+        }
+        assert_eq!(store.list().len(), MAX_HOSTS);
+        assert!(store.save(make(MAX_HOSTS), 0).is_err());
+
+        // Updating an existing host must still work once the store is full, otherwise
+        // a full store would become read-only.
+        let mut existing = make(0);
+        existing.notes = "updated".to_string();
+        assert!(store.save(existing, 1).is_ok());
+        assert_eq!(store.list().len(), MAX_HOSTS);
+    }
+
     #[test]
     fn test_host_store_fixtures_and_crud() {
-        let mut store = HostStore::new(None);
+        let mut store = HostStore::new_with_demo_fixtures(None);
         let initial_count = store.list().len();
-        assert!(initial_count >= 8);
+        assert_eq!(initial_count, 1);
 
         // Validation failure: empty name
         let bad_host = HostProfile {

@@ -122,7 +122,10 @@ impl Capability {
     pub fn is_production_executable(&self) -> bool {
         matches!(
             self,
-            Capability::ProcessTerminate { .. }
+            Capability::ServiceInspect { .. }
+                | Capability::ServiceControl { .. }
+                | Capability::FileRead { .. }
+                | Capability::ProcessTerminate { .. }
                 | Capability::DockerRestart { .. }
                 | Capability::SftpCreateFile { .. }
                 | Capability::SftpCreateDir { .. }
@@ -475,6 +478,25 @@ impl Capability {
                 "Service name contains invalid characters".into(),
             ));
         }
+        // Reject option prefixes.
+        //
+        // `-` and `.` are legal *inside* a unit name, but a name that starts with
+        // either would be parsed by `systemctl` as an option (or as a path) rather
+        // than as a unit. `systemctl is-active -H evil` style confusion is exactly
+        // the injection this grammar exists to prevent.
+        let first = name.chars().next().expect("non-empty checked above");
+        if !first.is_ascii_alphanumeric() {
+            return Err(SecurityError::Validation(
+                "Service name must start with an alphanumeric character".into(),
+            ));
+        }
+        // A name ending in '-' or '.' is not a valid unit name either.
+        let last = name.chars().next_back().expect("non-empty checked above");
+        if !last.is_ascii_alphanumeric() {
+            return Err(SecurityError::Validation(
+                "Service name must end with an alphanumeric character".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -637,6 +659,95 @@ impl Capability {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The service-name grammar is the only thing standing between a model-supplied
+    /// string and `systemctl`'s argument parser, so it is tested directly.
+    #[test]
+    fn test_service_name_grammar_rejects_injection_shapes() {
+        let accepted = ["nginx", "app.service", "my_service-1", "a"];
+        for name in accepted {
+            assert!(
+                Capability::ServiceInspect {
+                    service_name: name.to_string()
+                }
+                .validate()
+                .is_ok(),
+                "expected {name} to be accepted"
+            );
+        }
+
+        let rejected = [
+            "",                      // empty
+            "   ",                   // whitespace only
+            "-H",                    // option prefix
+            "--user",                // long option prefix
+            "-",                     // bare option marker
+            ".hidden",               // leading dot
+            "nginx; rm -rf /",       // command separator
+            "nginx && whoami",       // shell chaining
+            "nginx|cat /etc/passwd", // pipe
+            "nginx`id`",             // command substitution
+            "nginx$(id)",            // command substitution
+            "nginx name",            // space
+            "../../etc/passwd",      // traversal
+            "nginx\nother",          // newline
+            "nginx'",                // quote
+            "nginx\"",               // quote
+            "nginx>out",             // redirection
+            "nginx*",                // glob
+            "nginx.service-",        // trailing separator
+        ];
+        for name in rejected {
+            assert!(
+                Capability::ServiceInspect {
+                    service_name: name.to_string()
+                }
+                .validate()
+                .is_err(),
+                "expected {name:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_service_control_verb_comes_from_a_closed_enum() {
+        // Every accepted verb is a fixed keyword; the model cannot supply a
+        // subcommand, only choose one of these.
+        for action in [
+            ServiceAction::Start,
+            ServiceAction::Stop,
+            ServiceAction::Restart,
+            ServiceAction::Reload,
+        ] {
+            let cap = Capability::ServiceControl {
+                service_name: "nginx".to_string(),
+                action,
+            };
+            assert!(cap.validate().is_ok());
+            assert!(cap.is_mutating());
+        }
+
+        assert!(!Capability::ServiceInspect {
+            service_name: "nginx".to_string()
+        }
+        .is_mutating());
+    }
+
+    #[test]
+    fn test_service_display_preview_is_derived_from_the_typed_capability() {
+        // The preview must be a pure function of the capability, never a
+        // caller-supplied command string.
+        let inspect = Capability::ServiceInspect {
+            service_name: "nginx".to_string(),
+        };
+        assert_eq!(inspect.display_preview(), "systemctl is-active nginx");
+
+        let control = Capability::ServiceControl {
+            service_name: "nginx".to_string(),
+            action: ServiceAction::Restart,
+        };
+        assert_eq!(control.display_preview(), "sudo systemctl restart nginx");
+    }
 
     #[test]
     fn test_process_terminate_validation() {

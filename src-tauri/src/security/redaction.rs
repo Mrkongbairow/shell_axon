@@ -277,3 +277,78 @@ pub fn redact_and_limit_context(
         exclusion_reason: None,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Error / log sanitization
+// ---------------------------------------------------------------------------
+
+/// Redacts credential material from an arbitrary error or log string, and bounds its
+/// length.
+///
+/// Any string that originates outside the application — a third-party library error, a
+/// provider response body, an OS error — is untrusted and may echo a credential. Callers
+/// that put such a string in front of the user must run it through here first.
+///
+/// The length cap matters independently of secrecy: these strings can be pushed into
+/// terminal content, which must stay bounded.
+/// Upper bound applied to a sanitized error string.
+///
+/// An error string can come from a peer or a library and be arbitrarily long; these
+/// strings are pushed into terminal content, which must stay bounded.
+pub const MAX_ERROR_MESSAGE_BYTES: usize = 1024;
+
+/// Redacts credential material from an arbitrary error or log string, and bounds its
+/// length.
+///
+/// Any string originating outside the application — a third-party library error, an OS
+/// error, a provider response body — is untrusted and may echo a credential. Callers that
+/// put such a string in front of the user must run it through here first.
+///
+/// The patterns are the same ones the AI-context redactor uses. Sharing them is the point:
+/// two separate pattern sets would drift, and a credential shape recognised in context but
+/// not in an error string (or the reverse) is a leak waiting for a refactor.
+pub fn sanitize_error_message(raw_error: &str) -> String {
+    // Terminated keys first: the unterminated pattern is greedy to end-of-string, so it
+    // must only see what the precise pattern left behind.
+    let mut cleaned = RE_PRIVATE_KEY
+        .replace_all(raw_error, "[REDACTED_PRIVATE_KEY]")
+        .into_owned();
+    cleaned = RE_UNCLOSED_PRIVATE_KEY
+        .replace_all(&cleaned, "[REDACTED_PRIVATE_KEY]")
+        .into_owned();
+    // Field-shaped credentials — `password=...`, `secret: ...`, `api_key=...` — run before
+    // the shape-specific passes, not after. The field pattern matches any value that
+    // follows a credential-ish name, so if it ran last it would swallow the marker an
+    // earlier pass had just written and relabel it, e.g. `secret: sk-abc` becoming
+    // `secret=[REDACTED_SECRET]` on top of `[REDACTED_API_KEY]`.
+    cleaned = RE_CREDENTIAL_FIELD
+        .replace_all(&cleaned, "${1}=[REDACTED_SECRET]")
+        .into_owned();
+    cleaned = RE_API_KEY
+        .replace_all(&cleaned, "[REDACTED_API_KEY]")
+        .into_owned();
+    cleaned = RE_AUTH_TOKEN
+        .replace_all(&cleaned, "Bearer [REDACTED_TOKEN]")
+        .into_owned();
+    cleaned = RE_AUTH_HEADER
+        .replace_all(&cleaned, "authorization: [REDACTED_AUTH_HEADER]")
+        .into_owned();
+    // Keep the scheme so the message still says which endpoint was involved.
+    cleaned = RE_URL_CREDENTIAL
+        .replace_all(&cleaned, "${1}[REDACTED_URL_CREDENTIAL]@")
+        .into_owned();
+    cleaned = RE_COOKIE_SESSION
+        .replace_all(&cleaned, "${1}=[REDACTED_SESSION_COOKIE]")
+        .into_owned();
+
+    if cleaned.len() > MAX_ERROR_MESSAGE_BYTES {
+        // Back off to a char boundary so multi-byte text is not split mid-character.
+        let mut truncate_at = MAX_ERROR_MESSAGE_BYTES;
+        while !cleaned.is_char_boundary(truncate_at) {
+            truncate_at -= 1;
+        }
+        format!("{}... [error truncated]", &cleaned[..truncate_at])
+    } else {
+        cleaned
+    }
+}

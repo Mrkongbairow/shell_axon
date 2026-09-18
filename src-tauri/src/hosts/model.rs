@@ -56,6 +56,13 @@ impl AuthMethod {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Unknown fields are rejected rather than ignored.
+///
+/// These files are written only by this application, so an unexpected field means
+/// the file is corrupt, hand-edited, or from an incompatible build. Silently
+/// dropping it would hide the mismatch; the schema version check already rejects
+/// files from a newer build, so failing closed here is consistent.
+#[serde(deny_unknown_fields)]
 pub struct HostProfile {
     pub id: String,
     pub name: String,

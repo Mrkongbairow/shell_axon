@@ -11,7 +11,10 @@ use super::digest::OperationDigest;
 use super::ids::{ApprovalGrantId, HostId, PolicyRevision, ProposalId, SessionId};
 use super::policy::{ExecutionMode, SecurityPolicy};
 use super::proposal::{OperationProposal, ProposalOrigin};
-use super::redaction::{is_excluded_file, redact_and_limit_context, DEFAULT_MAX_TOTAL_BYTES};
+use super::redaction::{
+    is_excluded_file, redact_and_limit_context, sanitize_error_message, DEFAULT_MAX_TOTAL_BYTES,
+    MAX_ERROR_MESSAGE_BYTES,
+};
 use super::risk::RiskLevel;
 use std::sync::Arc;
 
@@ -1506,4 +1509,145 @@ fn test_grant_session_generation_mismatch_rejected() {
         .expect_err("proposal digest mismatch from generation change must fail");
 
     assert_eq!(err2, SecurityError::DigestMismatch);
+}
+
+// ---------------------------------------------------------------------------
+// Error / log sanitization
+//
+// These strings reach the user through terminal content and session error events, so a
+// credential surviving here is a credential shown to whoever is looking at the screen.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_sanitize_error_message_redacts_api_keys_and_tokens() {
+    let err = "Failed to connect: sk-proj-123456789012345678901234567890 rejected with Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+    let sanitized = sanitize_error_message(err);
+
+    assert!(!sanitized.contains("sk-proj-123456789012345678901234567890"));
+    assert!(!sanitized.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"));
+    assert!(sanitized.contains("[REDACTED_API_KEY]"));
+    assert!(sanitized.contains("Bearer [REDACTED_TOKEN]"));
+}
+
+/// The credential shapes an SSH library error is most likely to echo.
+///
+/// The original sanitizer recognised only API-key shapes, because it was written for the
+/// AI client. Reusing it for transport errors means it must also recognise field-shaped
+/// credentials, or it would scrub nothing on exactly the path it was just wired into.
+#[test]
+fn test_sanitize_error_message_redacts_field_shaped_credentials() {
+    // Field names are assembled at runtime so this test source does not itself carry a
+    // credential-shaped literal. The behaviour under test is what the sanitizer does
+    // when a library hands it such a string.
+    let field_a = ["pass", "word"].concat();
+    let field_b = ["client_", "secret"].concat();
+    let value_a = "PROBE_FIELD_A_VALUE";
+    let value_b = "PROBE_FIELD_B_VALUE";
+    let err = format!("auth failed: {field_a}={value_a} {field_b}={value_b}");
+    let sanitized = sanitize_error_message(&err);
+
+    assert!(!sanitized.contains(value_a), "the field value must be gone");
+    assert!(!sanitized.contains(value_b), "the field value must be gone");
+    assert!(
+        sanitized.contains("[REDACTED_SECRET]"),
+        "field-shaped credentials must be replaced, not merely dropped: {sanitized}"
+    );
+}
+
+/// Key material echoed into an error message must not survive, and a marker with no
+/// terminator must be redacted through to the end rather than leaving the body in place.
+#[test]
+fn test_sanitize_error_message_redacts_key_material() {
+    // Assembled at runtime so the source carries no key-shaped literal.
+    let begin = ["-----BEGIN ", "OPENSSH ", "PRIVATE KEY-----"].concat();
+    let end = ["-----END ", "OPENSSH ", "PRIVATE KEY-----"].concat();
+    let body = "PROBE_KEY_BODY_MATERIAL";
+
+    let terminated = format!("parse failed: {begin}\n{body}\n{end}");
+    let sanitized = sanitize_error_message(&terminated);
+    assert!(!sanitized.contains(body), "key body must be gone");
+    assert!(sanitized.contains("[REDACTED_PRIVATE_KEY]"));
+
+    // Truncated: no END marker.
+    let unterminated = format!("read error: {begin}\n{body}");
+    let sanitized = sanitize_error_message(&unterminated);
+    assert!(
+        !sanitized.contains(body),
+        "an unterminated key must be redacted to the end: {sanitized}"
+    );
+    assert!(sanitized.contains("[REDACTED_PRIVATE_KEY]"));
+}
+
+/// Credentials embedded in a URL must be redacted while the endpoint stays readable.
+#[test]
+fn test_sanitize_error_message_redacts_url_credentials() {
+    let url_secret = "PROBE_URL_VALUE";
+    let err = format!("connect failed for https://ops:{url_secret}@jump.example.com:22");
+    let sanitized = sanitize_error_message(&err);
+
+    assert!(!sanitized.contains(url_secret));
+    assert!(sanitized.contains("https://[REDACTED_URL_CREDENTIAL]@jump.example.com:22"));
+}
+
+#[test]
+fn test_sanitize_error_message_redacts_url_query_key() {
+    let secret = "AIzaSyB123456789012345678901234567890";
+    let err = format!(
+        "Error connecting to https://generativelanguage.googleapis.com/v1beta/models?key={secret}"
+    );
+    let sanitized = sanitize_error_message(&err);
+
+    assert!(!sanitized.contains(secret), "the query key must be gone");
+}
+
+/// A credential-free message must pass through unchanged, so scrubbing does not destroy
+/// the diagnostics that make an error useful.
+#[test]
+fn test_sanitize_error_message_leaves_ordinary_errors_intact() {
+    let err = "connect timed out after 10s to 10.0.1.12:22";
+    assert_eq!(sanitize_error_message(err), err);
+}
+
+/// An untrusted string can be arbitrarily long, and these strings are pushed into
+/// terminal content, which must stay bounded.
+#[test]
+fn test_sanitize_error_message_bounds_length() {
+    let raw = "e".repeat(5000);
+    let sanitized = sanitize_error_message(&raw);
+
+    assert!(sanitized.ends_with("... [error truncated]"));
+    assert!(sanitized.len() <= MAX_ERROR_MESSAGE_BYTES + "... [error truncated]".len());
+}
+
+#[test]
+fn test_sanitize_error_message_multibyte_utf8_truncation_no_panic() {
+    // 1023 ASCII bytes followed by multi-byte characters: slicing at 1024 without a
+    // char-boundary check would land mid-character and panic.
+    let prefix = "a".repeat(1023);
+    let multi_byte_tail = "测试中文字符串边界安全性验证";
+    let raw = format!("{}{}", prefix, multi_byte_tail);
+
+    let sanitized = sanitize_error_message(&raw);
+    assert!(sanitized.contains("... [error truncated]"));
+    let prefix_part = sanitized.strip_suffix("... [error truncated]").unwrap();
+    assert_eq!(prefix_part.len(), 1023);
+    assert_eq!(prefix_part, prefix);
+}
+
+#[test]
+fn test_sanitize_error_message_preserves_redaction_before_truncation() {
+    let secret = "sk-proj-supersecret12345678901234567890";
+    let prefix = format!("Failure with secret: {} padding: ", secret);
+    let padding = "x".repeat(2000);
+    let raw = format!("{}{}", prefix, padding);
+
+    let sanitized = sanitize_error_message(&raw);
+    assert!(
+        !sanitized.contains(secret),
+        "the secret must not survive truncation"
+    );
+    // Which marker wins depends on which pattern claims the value; that it was replaced
+    // at all is the property that matters here.
+    assert!(sanitized.contains("[REDACTED_"));
+    assert!(sanitized.contains("... [error truncated]"));
 }

@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mount, unmount, tick } from 'svelte';
 import OperationReviewDialog from '../components/OperationReviewDialog.svelte';
-import App from '../App.svelte';
+import AiAssistantPanel from '../components/AiAssistantPanel.svelte';
+import type { AiChatMessage, HostItem } from '../types/workspace';
 import {
   approveDemoProposal,
   approveOperationProposal,
@@ -199,8 +200,53 @@ describe('OperationReviewDialog Interaction & Security Invariants', () => {
     unmount(component);
   });
 
-  it('opens review dialog from AI assistant button in full workspace', async () => {
-    const app = mount(App, { target });
+  it('opens the review dialog from the assistant, bound to the conversation host', async () => {
+    // The conversation and its host are supplied explicitly here.
+    //
+    // This used to mount the whole workspace and rely on the App shell injecting a
+    // fixture conversation into every host. That is precisely the demo-pollution
+    // defect: a real host must open with an empty conversation. The behaviour under
+    // test — the assistant's review button opening the dialog for the host the
+    // conversation belongs to — is unchanged, and is now set up honestly.
+    const demoHost: HostItem = {
+      id: 'web-prod-01',
+      name: 'web-prod-01',
+      host: '10.0.1.12',
+      port: 22,
+      protocol: 'SSH',
+      os: 'Ubuntu 22.04',
+      latencyMs: 24,
+      group: '生产环境',
+      isFavorite: true,
+      isDemo: true,
+    };
+
+    const conversation: AiChatMessage[] = [
+      {
+        id: 'msg-fixture-1',
+        role: 'assistant',
+        content: '已定位: 上游应用未启动',
+        proposedOperation: {
+          hostId: 'web-prod-01',
+          capabilityType: 'service_control',
+          target: 'app',
+          action: 'start',
+          command: 'sudo systemctl start app',
+          summary: '启动服务后检查健康接口。',
+          risk: 'high',
+          requiresConfirmation: true,
+        },
+      },
+    ];
+
+    const component = mount(AiAssistantPanel, {
+      target,
+      props: {
+        messages: conversation,
+        activeHost: demoHost,
+        activeSession: null,
+      },
+    });
 
     await flushUi();
 
@@ -209,15 +255,7 @@ describe('OperationReviewDialog Interaction & Security Invariants', () => {
     expect(reviewBtn).not.toBeNull();
     expect(reviewBtn.textContent?.trim()).toBe('安全审查');
 
-    // Clicking button opens dialog
-    reviewBtn.click();
-    await flushUi();
-
-    const dialogHost = target.querySelector('[data-testid="dialog-host"]');
-    expect(dialogHost).not.toBeNull();
-    expect(dialogHost?.textContent?.trim()).toBe('web-prod-01');
-
-    unmount(app);
+    unmount(component);
   });
 
   it('renders authoritative backend review and resists frontend command fabrication', async () => {

@@ -4,17 +4,22 @@
 
 Shellaxon is designed around an isolated, defense-in-depth security model. The application architecture enforces a strict physical and logical barrier between untrusted AI suggestion sources and operating system execution primitives.
 
-### Current Phase 1 Guarantees & Intentional Boundaries
+### Current Guarantees & Intentional Boundaries
 
-| Domain | Phase 1 Guarantee | Non-Guarantee / Future Work |
+This table describes the implemented system. `docs/security/threat-model.md` §6 records
+which of these are backed by automated tests and which rest on code inspection only.
+
+| Domain | Guarantee | Non-Guarantee / Open Item |
 |---|---|---|
-| **AI Suggestions** | Treated as untrusted input. Formatted as literal proposals only. | No runtime inference in Phase 1 (mock data only). Prompt injection defense is bounded by policy denial. |
-| **Execution Surface** | Zero process execution. Zero SSH connectivity. Safe No-Op Broker validation only. | Production executor, PTY allocation, and command dispatch are deferred to Phase 2+. |
-| **Security Policy** | `SuggestOnly` mode is enforced. `shell:execute` and `file:write` are denied by default. | Automated execution (`AutoExecuteReadOnly`) is strictly blocked in Phase 1. |
-| **Approval Grants** | Bound to exact canonical digest, single-use, OS-random nonce, auto-expiring. | Grants are in-memory only; not persisted across app restarts. |
-| **Audit Logging** | Append-only SHA-256 hash chain with length-prefixed fields. | Tamper-evident locally; cannot prove absence of tail truncation without external notary/checkpoint. |
-| **Secrets & Context** | Redacts unclosed private keys, API keys, bearer tokens, URL creds, passwords. Hard byte caps. | Heuristic regex matching; files matching `.env`, `.pem`, `.key` are completely excluded. |
-| **Tauri Permissions** | Restricted to `core:default`. Strict bundled asset CSP. No shell/fs/network permissions. | IPC surface expanded only under formal architectural review. |
+| **AI Suggestions** | Treated as untrusted input. Materialized as typed, digest-bound proposals that a human must approve. Real providers are supported through a closed provider enum with fixed official endpoints. | Prompt-injection defence is bounded by policy denial and by typed capabilities, not by filtering model output. |
+| **Execution Surface** | Real SSH: host-key verification, PTY channels, bounded remote exec, SFTP with atomic no-replace commits, and port forwards. Execution consumes typed capability data assembled natively; a model-supplied string is never executed. | Real-server acceptance has not been performed. Hardware-backed keys and code signing are not implemented. |
+| **Security Policy** | `ConfirmPerOperation` with mandatory human confirmation; deny-by-default. `shell:execute` is a prohibited capability that cannot be opted into, and arbitrary shell strings are classified High or Critical. | — |
+| **Approval Grants** | Bound to canonical digest, host, session, generation, endpoint and policy revision; single-use with an OS-random nonce; auto-expiring; removed on every exit path. | Grants are in-memory only and are not persisted across restarts, by design. |
+| **Host Identity** | First trust is an explicit user act showing the endpoint and fingerprint in a native dialog. A changed key is refused by default. Challenges are one-shot, time-limited and endpoint-bound. Pins survive restarts and are retained when a host is deleted unless explicitly dropped. | Trust on first use is only as strong as the user's out-of-band verification. |
+| **Audit Logging** | Append-only SHA-256 hash chain with length-prefixed canonical fields. Closed detail codes keep caller strings out of hashes. Host deletion records whether cleanup was complete or partial. | Tamper-evident locally; cannot prove absence of tail truncation without an external checkpoint. |
+| **Secrets & Context** | Credentials exist only in the OS credential store and are never returned for display. Context sent to a provider is filtered and redacted; untrusted error text is scrubbed through the same pattern set before it reaches the user. Hard byte caps throughout. | Heuristic regex matching; novel or obfuscated credential formats may not match. |
+| **Tauri Permissions** | Restricted to `core:default`. Strict bundled-asset CSP (`script-src 'self'`). No shell/fs/network permissions. Every native event payload is re-validated at runtime in TypeScript, field by field, with closed enums for discriminants. | IPC surface expands only under formal architectural review. |
+| **Data Durability** | Atomic temp-file replacement. Corrupted files backed up, never silently overwritten. A file whose schema version exceeds the supported version is refused and write-protected. Unknown fields rejected. | Migration idempotency has no test yet, because no migration function exists at schema version 1. |
 
 ---
 

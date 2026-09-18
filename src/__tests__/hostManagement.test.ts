@@ -391,6 +391,187 @@ describe('ConnectionManager Host Lifecycle & Form Validation', () => {
     unmount(component);
   });
 
+  it('offers only implemented protocols when creating a host', async () => {
+    const component = mount(ConnectionManager, {
+      target,
+      props: { hosts: mockHosts, onSaveHost: vi.fn() },
+    });
+    await flushUi();
+
+    (target.querySelector('[data-testid="btn-add-host"]') as HTMLButtonElement).click();
+    await flushUi();
+
+    const protoSelect = target.querySelector(
+      '[data-testid="select-host-protocol"]'
+    ) as HTMLSelectElement;
+    expect(protoSelect).not.toBeNull();
+
+    // Unimplemented protocols are hidden rather than shown as permanently disabled
+    // entries, which would only invite the question of why they are listed.
+    const values = Array.from(protoSelect.options).map((o) => o.value);
+    expect(values).toEqual(['SSH']);
+
+    unmount(component);
+  });
+
+  it('keeps an existing unsupported protocol visible so the record stays editable', async () => {
+    const rdpHost: HostItem = { ...mockHosts[0]!, id: 'rdp-legacy-01', protocol: 'RDP' };
+
+    const component = mount(ConnectionManager, {
+      target,
+      props: { hosts: [rdpHost], onSaveHost: vi.fn() },
+    });
+    await flushUi();
+
+    // Open the edit dialog for the legacy record.
+    const hostItem = target.querySelector('[data-testid="host-item-rdp-legacy-01"]') as HTMLElement;
+    expect(hostItem).not.toBeNull();
+    const editBtn = hostItem.querySelector('.edit-btn') as HTMLButtonElement | null;
+    if (editBtn) {
+      editBtn.click();
+      await flushUi();
+
+      const protoSelect = target.querySelector(
+        '[data-testid="select-host-protocol"]'
+      ) as HTMLSelectElement;
+      const values = Array.from(protoSelect.options).map((o) => o.value);
+      // The option exists so the record is not silently rewritten to SSH.
+      expect(values).toContain('RDP');
+      expect(protoSelect.value).toBe('RDP');
+    }
+
+    unmount(component);
+  });
+
+  it('persists a new group through the native store', async () => {
+    const createSpy = vi.spyOn(tauriClient, 'createHostGroup').mockResolvedValue({
+      id: 'grp-1',
+      name: '预发布环境',
+      order: 1,
+      createdAtUtc: 1,
+      updatedAtUtc: 1,
+    });
+    const listSpy = vi.spyOn(tauriClient, 'listHostGroups').mockResolvedValue([]);
+
+    const component = mount(ConnectionManager, {
+      target,
+      props: { hosts: mockHosts, onSaveHost: vi.fn() },
+    });
+    await flushUi();
+
+    (target.querySelector('[data-testid="btn-add-host"]') as HTMLButtonElement).click();
+    await flushUi();
+    (target.querySelector('[data-testid="btn-create-group"]') as HTMLButtonElement).click();
+    await flushUi();
+
+    const groupInput = target.querySelector('[data-testid="input-new-group"]') as HTMLInputElement;
+    groupInput.value = '预发布环境';
+    groupInput.dispatchEvent(new Event('input'));
+    (target.querySelector('[data-testid="btn-confirm-group"]') as HTMLButtonElement).click();
+    await flushUi();
+
+    // The group is created natively, not only in component state, so it survives a
+    // reload and can be renamed later.
+    expect(createSpy).toHaveBeenCalledWith('预发布环境');
+    expect(listSpy).toHaveBeenCalled();
+
+    createSpy.mockRestore();
+    listSpy.mockRestore();
+    unmount(component);
+  });
+
+  it('offers rename and delete only for real persisted groups', async () => {
+    const listSpy = vi.spyOn(tauriClient, 'listHostGroups').mockResolvedValue([
+      { id: 'grp-prod', name: '生产环境', order: 1, createdAtUtc: 1, updatedAtUtc: 1 },
+    ]);
+
+    const component = mount(ConnectionManager, {
+      target,
+      props: { hosts: mockHosts, onSaveHost: vi.fn() },
+    });
+    await flushUi();
+
+    // The persisted group exposes both controls.
+    expect(
+      target.querySelector('[data-testid="btn-rename-group-生产环境"]')
+    ).not.toBeNull();
+    expect(
+      target.querySelector('[data-testid="btn-delete-group-生产环境"]')
+    ).not.toBeNull();
+
+    // The implicit ungrouped bucket is not a real group and cannot be changed.
+    expect(target.querySelector('[data-testid="btn-rename-group-未分组"]')).toBeNull();
+    expect(target.querySelector('[data-testid="btn-delete-group-未分组"]')).toBeNull();
+
+    listSpy.mockRestore();
+    unmount(component);
+  });
+
+  it('renames a group through the native store and refreshes hosts', async () => {
+    const listSpy = vi.spyOn(tauriClient, 'listHostGroups').mockResolvedValue([
+      { id: 'grp-prod', name: '生产环境', order: 1, createdAtUtc: 1, updatedAtUtc: 1 },
+    ]);
+    const renameSpy = vi.spyOn(tauriClient, 'renameHostGroup').mockResolvedValue({
+      id: 'grp-prod',
+      name: '生产环境 A',
+      order: 1,
+      createdAtUtc: 1,
+      updatedAtUtc: 2,
+    });
+    const onGroupsChanged = vi.fn();
+    vi.spyOn(window, 'prompt').mockReturnValue('生产环境 A');
+
+    const component = mount(ConnectionManager, {
+      target,
+      props: { hosts: mockHosts, onSaveHost: vi.fn(), onGroupsChanged },
+    });
+    await flushUi();
+
+    (
+      target.querySelector('[data-testid="btn-rename-group-生产环境"]') as HTMLButtonElement
+    ).click();
+    await flushUi();
+
+    expect(renameSpy).toHaveBeenCalledWith('grp-prod', '生产环境 A');
+    // The native side re-pointed the member hosts, so the caller must re-read them.
+    expect(onGroupsChanged).toHaveBeenCalled();
+
+    listSpy.mockRestore();
+    renameSpy.mockRestore();
+    vi.restoreAllMocks();
+    unmount(component);
+  });
+
+  it('asks where hosts go before deleting a non-empty group', async () => {
+    const listSpy = vi.spyOn(tauriClient, 'listHostGroups').mockResolvedValue([
+      { id: 'grp-prod', name: '生产环境', order: 1, createdAtUtc: 1, updatedAtUtc: 1 },
+    ]);
+    const deleteSpy = vi.spyOn(tauriClient, 'deleteHostGroup').mockResolvedValue(true);
+    const promptSpy = vi.spyOn(window, 'prompt').mockReturnValue('');
+
+    const component = mount(ConnectionManager, {
+      target,
+      props: { hosts: mockHosts, onSaveHost: vi.fn(), onGroupsChanged: vi.fn() },
+    });
+    await flushUi();
+
+    (
+      target.querySelector('[data-testid="btn-delete-group-生产环境"]') as HTMLButtonElement
+    ).click();
+    await flushUi();
+
+    // The user is asked where the member hosts should go; the delete is never
+    // silent about them.
+    expect(promptSpy).toHaveBeenCalled();
+    expect(String(promptSpy.mock.calls[0]?.[0])).toContain('主机');
+    expect(deleteSpy).toHaveBeenCalledWith('grp-prod', '');
+
+    listSpy.mockRestore();
+    deleteSpy.mockRestore();
+    vi.restoreAllMocks();
+    unmount(component);
+  });
+
   it('labels the primary action as connect and runs save, keyring, then SSH connect in order', async () => {
     const savedHost: HostItem = {
       ...mockHosts[1]!,

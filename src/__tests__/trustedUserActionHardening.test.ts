@@ -35,6 +35,7 @@ const connectedSession: SessionInfo = {
   connectedAtUtc: 1700000000,
   lastActivityUtc: 1700000000,
   isDemo: false,
+  generation: 1,
 };
 
 describe('Trusted User-Action Hardening Frontend Invariants', () => {
@@ -109,28 +110,29 @@ describe('Trusted User-Action Hardening Frontend Invariants', () => {
     termComponent.prefillCommand("echo dangerous\r\nrm -rf /\0 injected");
     await flushUi();
 
-    const inputEl = termTarget.querySelector('[data-testid="input-terminal-cmd"]') as HTMLInputElement;
-    expect(inputEl).not.toBeNull();
-    // CR, LF, and NUL must be stripped!
-    expect(inputEl.value).not.toContain('\r');
-    expect(inputEl.value).not.toContain('\n');
-    expect(inputEl.value).not.toContain('\0');
-    expect(inputEl.value).toBe("echo dangerousrm -rf / injected");
+    // A real session has one input surface: the terminal. Prefill types the text
+    // onto the prompt, so the assertion is on what was sent.
+    expect(sendTerminalSpy).toHaveBeenCalledTimes(1);
+    const [sentSessionId, sentPayload] = sendTerminalSpy.mock.calls[0] as [string, string];
+    expect(sentSessionId).toBe('sess-prod-real-01');
 
-    // Backend must NOT have been called by prefill
-    expect(sendTerminalSpy).not.toHaveBeenCalled();
+    // CR, LF and NUL must be stripped: without that, a pasted newline would submit
+    // the command on the user's behalf.
+    expect(sentPayload).not.toContain('\r');
+    expect(sentPayload).not.toContain('\n');
+    expect(sentPayload).not.toContain('\0');
+    expect(sentPayload).toBe("echo dangerousrm -rf / injected");
+
+    // Crucially: no trailing newline, so nothing executes until the user presses
+    // Enter in the terminal.
+    expect(sentPayload.endsWith('\r')).toBe(false);
+    expect(sentPayload.endsWith('\n')).toBe(false);
 
     unmount(termComponent);
     termTarget.remove();
   });
 
-  it('manual submit with real active session works as expected', async () => {
-    const sendTerminalSpy = vi.spyOn(tauriClient, 'sendTerminalInput').mockResolvedValue({
-      sessionId: 'sess-prod-real-01',
-      lines: [],
-      activePrompt: '',
-    });
-
+  it('offers exactly one input surface for a real session', async () => {
     const component = mount(TerminalPanel, {
       target,
       props: {
@@ -141,15 +143,15 @@ describe('Trusted User-Action Hardening Frontend Invariants', () => {
 
     await flushUi();
 
-    const inputEl = target.querySelector('[data-testid="input-terminal-cmd"]') as HTMLInputElement;
-    inputEl.value = 'uptime';
-    inputEl.dispatchEvent(new Event('input'));
-
-    const form = inputEl.closest('form') as HTMLFormElement;
-    form.dispatchEvent(new Event('submit'));
-    await flushUi();
-
-    expect(sendTerminalSpy).toHaveBeenCalledWith('sess-prod-real-01', 'uptime\r');
+    // The terminal itself is the input. A second box that also executes would leave
+    // the user unsure which one is "the" terminal, and would hide the shell's own
+    // line editing and echo.
+    expect(target.querySelector('[data-testid="input-terminal-cmd"]')).toBeNull();
+    const hint = target.querySelector('[data-testid="terminal-input-hint"]');
+    expect(hint).not.toBeNull();
+    expect(hint?.textContent).toContain('按 Enter 执行');
+    // The real terminal is present.
+    expect(target.querySelector('[data-testid="xterm-screen-container"]')).not.toBeNull();
 
     unmount(component);
   });
@@ -168,15 +170,13 @@ describe('Trusted User-Action Hardening Frontend Invariants', () => {
 
     await flushUi();
 
-    const inputEl = target.querySelector('[data-testid="input-terminal-cmd"]') as HTMLInputElement;
-    expect(inputEl.disabled).toBe(true);
-    expect(inputEl.placeholder).toContain('无活动会话');
+    // No session means no terminal surface either; the panel says so rather than
+    // offering an input that could only fail.
+    expect(target.querySelector('[data-testid="input-terminal-cmd"]')).toBeNull();
+    expect(target.querySelector('[data-testid="terminal-input-hint"]')).not.toBeNull();
 
-    // Attempting submit programmatically must do nothing and never call backend
-    const form = inputEl.closest('form') as HTMLFormElement;
-    form.dispatchEvent(new Event('submit'));
-    await flushUi();
-
+    // Nothing may be sent to any session, and in particular the panel must never
+    // substitute a demo session id.
     expect(sendTerminalSpy).not.toHaveBeenCalled();
 
     // Clear button must be disabled
