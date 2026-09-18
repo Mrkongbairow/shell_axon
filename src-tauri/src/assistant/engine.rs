@@ -16,11 +16,12 @@ use crate::security::capability::{Capability, ServiceAction};
 use crate::security::ids::{HostId, ProposalId, SessionId};
 use crate::security::proposal::{OperationProposal, ProposalOrigin};
 use crate::security::redaction::{redact_and_limit_context, DEFAULT_MAX_TOTAL_BYTES};
-use crate::storage::{PersistedEnvelope, StorageManager};
+use crate::storage::StorageManager;
 
 pub struct DiagnosticEngine {
-    messages: Vec<AiChatMessage>,
-    storage: Option<StorageManager>,
+    /// Host-scoped conversation history. Replaces the former flat message list,
+    /// which could not keep two hosts apart.
+    conversations: crate::assistant::conversations::ConversationStore,
 }
 
 impl Default for DiagnosticEngine {
@@ -30,81 +31,71 @@ impl Default for DiagnosticEngine {
 }
 
 impl DiagnosticEngine {
+    /// Creates an engine holding only the user's own persisted conversations.
+    ///
+    /// No fixture conversation is seeded. A real workspace must open with an empty
+    /// assistant history, never a pre-written diagnosis of a host that does not
+    /// exist.
     pub fn new(storage: Option<StorageManager>) -> Self {
-        let mut engine = Self {
-            messages: Vec::new(),
-            storage,
-        };
-        if !engine.load_from_storage() {
+        Self {
+            conversations: crate::assistant::conversations::ConversationStore::new(storage),
+        }
+    }
+
+    /// Creates an engine pre-populated with the demo conversation fixture.
+    ///
+    /// Only for tests and for an explicitly requested demo session. Never call
+    /// this on the normal application startup path.
+    pub fn new_with_demo_fixtures(storage: Option<StorageManager>) -> Self {
+        let mut engine = Self::new(storage);
+        if engine.conversations.conversation_count() == 0 {
             engine.load_default_fixtures();
         }
         engine
     }
 
-    fn load_from_storage(&mut self) -> bool {
-        if let Some(ref storage) = self.storage {
-            if let Ok(Some(envelope)) =
-                storage.load_envelope::<Vec<AiChatMessage>>("conversations.json")
-            {
-                if !envelope.payload.is_empty() {
-                    self.messages = envelope.payload;
-                    return true;
-                }
-            }
-        }
-        false
+    pub fn conversations(&self) -> &crate::assistant::conversations::ConversationStore {
+        &self.conversations
     }
 
-    pub fn persist(&self, now_utc: i64) {
-        if let Some(ref storage) = self.storage {
-            let envelope = PersistedEnvelope::new(self.messages.clone(), now_utc);
-            let _ = storage.save_envelope("conversations.json", &envelope);
-        }
+    pub fn conversations_mut(&mut self) -> &mut crate::assistant::conversations::ConversationStore {
+        &mut self.conversations
     }
 
     fn load_default_fixtures(&mut self) {
         let now = 1700000000;
-        self.messages.push(AiChatMessage {
-            id: "msg-1".to_string(),
-            role: "user".to_string(),
-            content: "帮我排查这台服务器的 502 错误".to_string(),
-            checklist: None,
-            evidence: None,
-            proposed_operation: None,
-            created_at_utc: now - 120,
-        });
+        let summary = self.conversations.create(crate::api::DEMO_HOST_ID, now);
+        let conversation_id = summary.id;
 
-        self.messages.push(AiChatMessage {
-            id: "msg-2".to_string(),
-            role: "assistant".to_string(),
-            content: "[演示模式] 已定位: 上游应用未启动\nnginx 正常运行, 但 app 服务处于 inactive, 3000 端口连接失败。".to_string(),
-            checklist: Some(vec![
+        self.conversations.record_exchange(
+            Some(&conversation_id),
+            crate::api::DEMO_HOST_ID,
+            "帮我排查这台服务器的 502 错误",
+            "[演示模式] 已定位: 上游应用未启动\nnginx 正常运行, 但 app 服务处于 inactive, 3000 端口连接失败。",
+            Some(vec![
                 ChecklistItem { text: "读取服务状态与错误日志".to_string(), completed: true },
                 ChecklistItem { text: "关联上游端口与应用服务".to_string(), completed: true },
                 ChecklistItem { text: "等待确认修复".to_string(), completed: false },
             ]),
-            evidence: Some(vec![
+            Some(vec![
                 "nginx -> active".to_string(),
                 "app -> inactive".to_string(),
                 "connect() failed to upstream: 127.0.0.1:3000".to_string(),
             ]),
-            proposed_operation: None,
-            created_at_utc: now - 100,
-        });
-    }
-
-    pub fn get_history(&self) -> Vec<AiChatMessage> {
-        self.messages.clone()
-    }
-
-    pub fn clear_history(&mut self) {
-        self.messages.clear();
-        self.persist(chrono::Utc::now().timestamp());
+            None,
+            now,
+        );
     }
 
     /// Records completed user and assistant messages into persistent conversation history.
+    ///
+    /// `conversation_id` must belong to `host_id`; an unknown or missing id creates
+    /// a new conversation for that host rather than writing into someone else's.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_exchange(
         &mut self,
+        conversation_id: Option<&str>,
+        host_id: &str,
         user_prompt: &str,
         assistant_content: &str,
         checklist: Option<Vec<ChecklistItem>>,
@@ -112,32 +103,20 @@ impl DiagnosticEngine {
         proposed_operation: Option<ProposedOperationCard>,
         now_utc: i64,
     ) -> AiChatMessage {
-        // Redact user prompt before persisting
+        // Redact the user prompt before it is persisted, so a pasted secret never
+        // reaches disk.
         let clean_prompt = ProviderDispatcher::sanitize_prompt(user_prompt);
 
-        let user_msg = AiChatMessage {
-            id: format!("msg-user-{}", uuid::Uuid::new_v4()),
-            role: "user".to_string(),
-            content: clean_prompt,
-            checklist: None,
-            evidence: None,
-            proposed_operation: None,
-            created_at_utc: now_utc,
-        };
-        self.messages.push(user_msg);
-
-        let assistant_msg = AiChatMessage {
-            id: format!("msg-ai-{}", uuid::Uuid::new_v4()),
-            role: "assistant".to_string(),
-            content: assistant_content.to_string(),
+        self.conversations.record_exchange(
+            conversation_id,
+            host_id,
+            &clean_prompt,
+            assistant_content,
             checklist,
             evidence,
             proposed_operation,
-            created_at_utc: now_utc,
-        };
-        self.messages.push(assistant_msg.clone());
-        self.persist(now_utc);
-        assistant_msg
+            now_utc,
+        )
     }
 
     /// Processes explicit demo requests with visibly labelled deterministic responses.
@@ -154,6 +133,10 @@ impl DiagnosticEngine {
         if raw_prompt.len() > 4096 {
             return Err("提问内容不能超过 4096 个字符".to_string());
         }
+
+        // Bind the exchange to the conversation and host the caller asked for.
+        // An empty host id means the host-less conversation mode.
+        let conversation_id = req.conversation_id.clone();
 
         let prompt = ProviderDispatcher::sanitize_prompt(raw_prompt);
 
@@ -173,8 +156,12 @@ impl DiagnosticEngine {
             }
         }
 
-        let host_id = req.host_id.unwrap_or_else(|| "web-prod-01".to_string());
-        let session_id = req.session_id.unwrap_or_else(|| "sess-demo-01".to_string());
+        // A demo request that names no host or session is malformed. Inventing a
+        // fixture host here would attribute a proposal to infrastructure that does
+        // not exist, so the ids are left empty and `OperationProposal::new` rejects
+        // them (it fails closed on empty identifiers).
+        let host_id = req.host_id.clone().unwrap_or_default();
+        let session_id = req.session_id.clone().unwrap_or_default();
 
         let lower = prompt.to_lowercase();
         let (reply_content, checklist, evidence, proposed_op) = if lower.contains("502")
@@ -389,6 +376,8 @@ impl DiagnosticEngine {
         };
 
         let assistant_msg = self.record_exchange(
+            conversation_id.as_deref(),
+            &host_id,
             raw_prompt,
             &reply_content,
             checklist,
@@ -429,6 +418,54 @@ mod tests {
     use crate::security::policy::SecurityPolicy;
     use std::fs;
     use std::sync::Arc;
+
+    /// A real installation must open the assistant with an empty conversation.
+    ///
+    /// Regression guard: the engine used to seed a fixture 502 diagnosis, which a
+    /// real host would then display as if it had been produced for that host.
+    #[test]
+    fn test_new_engine_starts_without_demo_conversation() {
+        let engine = DiagnosticEngine::new(None);
+        assert_eq!(engine.conversations().conversation_count(), 0);
+    }
+
+    #[test]
+    fn test_demo_conversation_requires_explicit_opt_in() {
+        let engine = DiagnosticEngine::new_with_demo_fixtures(None);
+        let listed = engine.conversations().list(Some(crate::api::DEMO_HOST_ID));
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].message_count, 2);
+    }
+
+    /// A demo request that names no session must be rejected, not attributed to a
+    /// fixture host. The engine used to invent `web-prod-01` / `sess-demo-01`,
+    /// which produced a proposal aimed at infrastructure that does not exist.
+    #[test]
+    fn test_unbound_demo_request_fails_closed_instead_of_inventing_a_host() {
+        let clock = Arc::new(MockClock::new(1700000000));
+        let mut broker = SecurityBroker::new(SecurityPolicy::default(), clock);
+        let mut engine = DiagnosticEngine::new(None);
+
+        let req = AiChatRequest {
+            prompt: "重启 nginx 服务".to_string(),
+            host_id: None,
+            session_id: None,
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: Vec::new(),
+            is_demo: true,
+            provider_id: None,
+            request_id: None,
+            conversation_id: None,
+        };
+
+        let err = engine
+            .process_prompt(&mut broker, req, 1700000000)
+            .expect_err("unbound demo request must not succeed");
+        assert!(err.contains("cannot be empty"), "unexpected error: {err}");
+        // Nothing was recorded against any host.
+        assert_eq!(engine.conversations().conversation_count(), 0);
+    }
 
     #[test]
     fn test_diagnostic_engine_502_produces_pending_proposal_in_demo_mode() {
@@ -523,7 +560,7 @@ mod tests {
         let req = AiChatRequest {
             prompt: "重启 nginx 服务".to_string(),
             host_id: Some("web-prod-01".to_string()),
-            session_id: None,
+            session_id: Some("sess-demo-01".to_string()),
             include_terminal_buffer: false,
             include_nginx_log: false,
             custom_context: Vec::new(),
@@ -536,9 +573,25 @@ mod tests {
             .process_prompt(&mut broker, req, 1700000000)
             .expect("prompt");
 
+        // The engine starts empty, so whatever it holds now was produced by this
+        // test. Durability is about that content surviving, not about fixtures.
+        let produced: usize = engine
+            .conversations()
+            .list(None)
+            .iter()
+            .map(|c| c.message_count)
+            .sum();
+        assert!(produced >= 1, "prompt should have recorded a conversation");
+
         // Open new engine from same storage
         let engine2 = DiagnosticEngine::new(Some(storage));
-        assert!(engine2.get_history().len() >= 3);
+        let restored: usize = engine2
+            .conversations()
+            .list(None)
+            .iter()
+            .map(|c| c.message_count)
+            .sum();
+        assert_eq!(restored, produced);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

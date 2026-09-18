@@ -858,6 +858,123 @@ impl ProviderDispatcher {
         }
     }
 
+    /// Maximum bytes accepted from a provider's model-list response.
+    ///
+    /// A model list is metadata, not content. Anything larger is either a
+    /// misbehaving endpoint or an attempt to make the app buffer an unbounded body.
+    pub const MAX_MODEL_LIST_BYTES: usize = 256 * 1024;
+
+    /// Maximum models returned to the UI, after filtering.
+    pub const MAX_MODELS_RETURNED: usize = 500;
+
+    /// Fetches the provider's available model ids.
+    ///
+    /// Runs entirely in Rust and reuses the same endpoint policy as a chat request:
+    /// the provider id and base URL are canonicalised against the authoritative
+    /// registry, redirects are disabled at the client, the response is read with a
+    /// byte ceiling, and the body is parsed strictly.
+    pub async fn fetch_provider_models(
+        base_url: &str,
+        provider_id: &str,
+        api_key: Option<&str>,
+        timeout_secs: u32,
+    ) -> Result<Vec<String>, String> {
+        validate_provider_id(provider_id)?;
+        let authoritative = AuthoritativeProvider::from_id(provider_id)?;
+        if authoritative.requires_api_key() {
+            let key = api_key.unwrap_or("").trim();
+            if key.is_empty() {
+                return Err("未配置 API 访问密钥，无法拉取模型列表。".to_string());
+            }
+            validate_api_key(key)?;
+        }
+
+        // Same canonical endpoint validation as a real request.
+        let (parsed_url, _) = validate_and_canonicalize_endpoint(provider_id, "", base_url)?;
+        let adapter = Self::get_adapter(provider_id)?;
+        let url = adapter.build_test_endpoint(parsed_url.as_str())?;
+
+        // Redirects are disabled by the shared client builder, so a 3xx cannot
+        // bounce the request to an internal address.
+        let client = create_ai_http_client(timeout_secs)?;
+        let headers = adapter.build_headers(api_key)?;
+
+        let resp = client
+            .get(&url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| {
+                let sanitized = sanitize_error_message(&format!("{}", e));
+                if e.is_timeout() {
+                    format!("拉取模型列表超时: 端点在 {} 秒内未响应。", timeout_secs)
+                } else {
+                    format!("拉取模型列表失败: {}", sanitized)
+                }
+            })?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(match status.as_u16() {
+                401 | 403 => {
+                    "拉取模型列表失败 (HTTP 401/403): API 密钥无效或未获授权。".to_string()
+                }
+                429 => "拉取模型列表失败 (HTTP 429): 请求受限或额度耗尽。".to_string(),
+                _ => format!("拉取模型列表失败 (HTTP {})", status.as_u16()),
+            });
+        }
+
+        let body = read_bounded_body(resp, Self::MAX_MODEL_LIST_BYTES).await?;
+        Self::parse_model_list(&body)
+    }
+
+    /// Parses a model-list body strictly.
+    ///
+    /// Accepts the two shapes the supported providers actually return:
+    /// OpenAI-compatible `{"data":[{"id":...}]}` and Google's
+    /// `{"models":[{"name":"models/..."}]}`. Anything else is an error rather than
+    /// a silent empty list, so a policy or endpoint change cannot masquerade as
+    /// "this provider has no models".
+    pub fn parse_model_list(body: &str) -> Result<Vec<String>, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(body).map_err(|_| "模型列表响应不是合法 JSON".to_string())?;
+
+        let entries: &Vec<serde_json::Value> =
+            if let Some(data) = value.get("data").and_then(|d| d.as_array()) {
+                data
+            } else if let Some(models) = value.get("models").and_then(|m| m.as_array()) {
+                models
+            } else {
+                return Err("模型列表响应缺少 data 或 models 数组".to_string());
+            };
+
+        let mut ids: Vec<String> = Vec::new();
+        for entry in entries {
+            // OpenAI shape uses `id`; Google uses `name` with a `models/` prefix.
+            let raw = entry
+                .get("id")
+                .and_then(|i| i.as_str())
+                .or_else(|| entry.get("name").and_then(|n| n.as_str()));
+            let Some(raw) = raw else { continue };
+
+            let id = raw.strip_prefix("models/").unwrap_or(raw);
+            // A model id that fails the grammar is dropped rather than surfaced:
+            // it would be rejected later anyway, and showing it invites the user to
+            // select something that cannot be used.
+            if id.is_empty() || validate_model_id(id).is_err() {
+                continue;
+            }
+            ids.push(id.to_string());
+            if ids.len() >= Self::MAX_MODELS_RETURNED {
+                break;
+            }
+        }
+
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    }
+
     /// Dispatches streaming request to external provider and delivers real-time token events.
     #[allow(clippy::too_many_arguments)]
     pub async fn stream_chat_completion(
@@ -867,6 +984,7 @@ impl ProviderDispatcher {
         api_key: Option<&str>,
         prompt: &str,
         timeout_secs: u32,
+        params: &crate::settings::model::GenerationParams,
         sink: &dyn AiEventSink,
         request_id: &str,
         conversation_id: &str,
@@ -895,27 +1013,51 @@ impl ProviderDispatcher {
             prompt: prompt.to_string(),
             model: model_id.to_string(),
             system_prompt: None,
-            temperature: 0.3,
-            max_tokens: 2048,
-            stream: true,
+            temperature: params.temperature,
+            max_tokens: params.max_tokens,
+            stream: params.stream,
         })?;
 
         let mut terminal_guard =
             TerminalStateGuard::new(sink, request_id, conversation_id, provider_id, model_id);
         terminal_guard.emit_started()?;
 
-        // Send HTTP request with redirects strictly disabled
-        let mut resp = client
-            .post(&endpoint)
-            .headers(headers)
-            .body(req_body)
-            .send()
-            .await
-            .map_err(|e| {
-                let sanitized = sanitize_error_message(&e.to_string());
-                let _ = terminal_guard.emit_error(sanitized.clone());
-                sanitized
-            })?;
+        // Send the request, retrying a transport failure a bounded number of times.
+        //
+        // Retrying is only safe here, before any response bytes have been read: once
+        // the stream has started, a retry would replay tokens the user has already
+        // seen. Only transport failures are retried — a 4xx is a client error and
+        // repeating it would just burn the user's quota.
+        let mut resp = {
+            let mut attempt = 0u8;
+            loop {
+                // Redirects are strictly disabled by the shared client builder.
+                match client
+                    .post(&endpoint)
+                    .headers(headers.clone())
+                    .body(req_body.clone())
+                    .send()
+                    .await
+                {
+                    Ok(response) => break response,
+                    Err(e) => {
+                        let sanitized = sanitize_error_message(&e.to_string());
+                        if attempt < params.max_retries {
+                            attempt += 1;
+                            // Back off a little so a momentarily unavailable endpoint
+                            // is not hammered.
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                250u64.saturating_mul(attempt as u64),
+                            ))
+                            .await;
+                            continue;
+                        }
+                        let _ = terminal_guard.emit_error(sanitized.clone());
+                        return Err(sanitized);
+                    }
+                }
+            }
+        };
 
         let status = resp.status();
         if !status.is_success() {
@@ -1072,6 +1214,130 @@ mod tests {
     use crate::assistant::streaming::MockAiEventSink;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    // -----------------------------------------------------------------------
+    // Model list fetching
+    // -----------------------------------------------------------------------
+
+    /// The OpenAI-compatible shape used by DeepSeek, OpenAI, Anthropic, Qwen,
+    /// Zhipu and Kimi.
+    #[test]
+    fn test_parse_model_list_openai_shape() {
+        let body = r#"{"object":"list","data":[{"id":"gpt-4o"},{"id":"gpt-4o-mini"}]}"#;
+        let models = ProviderDispatcher::parse_model_list(body).expect("parse");
+        assert_eq!(
+            models,
+            vec!["gpt-4o".to_string(), "gpt-4o-mini".to_string()]
+        );
+    }
+
+    /// Google returns `name` with a `models/` prefix rather than `id`.
+    #[test]
+    fn test_parse_model_list_google_shape_strips_prefix() {
+        let body =
+            r#"{"models":[{"name":"models/gemini-1.5-pro"},{"name":"models/gemini-1.5-flash"}]}"#;
+        let models = ProviderDispatcher::parse_model_list(body).expect("parse");
+        assert!(models.contains(&"gemini-1.5-pro".to_string()));
+        assert!(
+            models.iter().all(|m| !m.starts_with("models/")),
+            "the models/ prefix must be stripped"
+        );
+    }
+
+    /// A response that is not JSON, or has an unexpected shape, must be an error
+    /// rather than an empty list: "no models" and "we could not read the answer"
+    /// are different facts and the UI must not conflate them.
+    #[test]
+    fn test_parse_model_list_rejects_malformed_and_unexpected_shapes() {
+        for body in [
+            "",                              // empty
+            "not json at all",               // not JSON
+            "<html><body>502</body></html>", // an error page
+            r#"{"error":"unauthorized"}"#,   // no data/models array
+            r#"{"data":"not-an-array"}"#,    // wrong type
+            r#"{"models":{}}"#,              // wrong type
+        ] {
+            assert!(
+                ProviderDispatcher::parse_model_list(body).is_err(),
+                "expected {body:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_model_list_filters_invalid_ids_and_dedupes() {
+        let body = r#"{"data":[
+            {"id":"gpt-4o"},
+            {"id":"gpt-4o"},
+            {"id":""},
+            {"id":"has spaces"},
+            {"id":"semi;colon"},
+            {"id":"../traversal"},
+            {"id":"ok-model"},
+            {"not_an_id":"x"}
+        ]}"#;
+        let models = ProviderDispatcher::parse_model_list(body).expect("parse");
+        assert_eq!(models, vec!["gpt-4o".to_string(), "ok-model".to_string()]);
+    }
+
+    #[test]
+    fn test_parse_model_list_is_capped() {
+        let entries: Vec<String> = (0..(ProviderDispatcher::MAX_MODELS_RETURNED + 200))
+            .map(|i| format!(r#"{{"id":"model-{i}"}}"#))
+            .collect();
+        let body = format!(r#"{{"data":[{}]}}"#, entries.join(","));
+        let models = ProviderDispatcher::parse_model_list(&body).expect("parse");
+        assert!(models.len() <= ProviderDispatcher::MAX_MODELS_RETURNED);
+    }
+
+    /// The fetch path must reject the same endpoints a chat request would.
+    #[tokio::test]
+    async fn test_fetch_models_rejects_malicious_endpoints_before_any_network_call() {
+        for base_url in [
+            "http://api.openai.com/v1",                   // plaintext
+            "https://169.254.169.254/latest/meta-data",   // link-local metadata
+            "https://127.0.0.1:8080/v1",                  // loopback for a remote provider
+            "https://10.0.0.5/v1",                        // private range
+            "https://evil.example.com/v1",                // not the authoritative host
+            "https://api.openai.com/v1/chat/completions", // operation path
+        ] {
+            let result = ProviderDispatcher::fetch_provider_models(
+                base_url,
+                "openai",
+                Some("sk-test1234567890"),
+                5,
+            )
+            .await;
+            assert!(
+                result.is_err(),
+                "expected {base_url} to be rejected before any network call"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fetch_models_requires_a_key_when_the_provider_needs_one() {
+        let result = ProviderDispatcher::fetch_provider_models(
+            "https://api.openai.com/v1",
+            "openai",
+            None,
+            5,
+        )
+        .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_fetch_models_rejects_unknown_provider() {
+        let result = ProviderDispatcher::fetch_provider_models(
+            "https://api.openai.com/v1",
+            "not-a-provider",
+            Some("sk-test1234567890"),
+            5,
+        )
+        .await;
+        assert!(result.is_err());
+    }
 
     #[test]
     fn test_pre_dispatch_context_redaction() {
@@ -1230,6 +1496,7 @@ mod tests {
             Some("ant-key"),
             "test",
             5,
+            &crate::settings::model::GenerationParams::default(),
             &sink,
             "req-ant",
             "conv-ant",
@@ -1247,6 +1514,7 @@ mod tests {
             Some("gem-key"),
             "test",
             5,
+            &crate::settings::model::GenerationParams::default(),
             &sink,
             "req-gem",
             "conv-gem",
@@ -1264,6 +1532,7 @@ mod tests {
             Some("sk-test"),
             "test",
             5,
+            &crate::settings::model::GenerationParams::default(),
             &sink,
             "req-oa",
             "conv-oa",
@@ -1281,6 +1550,7 @@ mod tests {
             Some("sk-test"),
             "test",
             5,
+            &crate::settings::model::GenerationParams::default(),
             &sink,
             "req-ds",
             "conv-ds",
@@ -1323,13 +1593,14 @@ mod tests {
             None,
             "ping",
             10,
+            &crate::settings::model::GenerationParams::default(),
             &sink,
             "req-ollama-01",
             "conv-01",
             &mut rx,
         )
         .await
-        .unwrap();
+        .unwrap_or_else(|e| panic!("ollama ndjson stream failed: {e}"));
 
         assert_eq!(result, "Local Ollama");
 
@@ -1486,6 +1757,7 @@ mod tests {
             None,
             "hello",
             5,
+            &crate::settings::model::GenerationParams::default(),
             &sink,
             "req-cancel-test",
             "conv-cancel-test",
@@ -1531,6 +1803,7 @@ mod tests {
             None,
             "huge delta",
             5,
+            &crate::settings::model::GenerationParams::default(),
             &sink,
             "req-huge-delta",
             "conv-huge-delta",
@@ -1539,7 +1812,8 @@ mod tests {
         .await;
 
         assert!(res.is_err());
-        assert!(res.unwrap_err().contains("16 KB 上限"));
+        let err = res.unwrap_err();
+        assert!(err.contains("16 KB 上限"), "unexpected error: {err}");
     }
 
     #[tokio::test]
@@ -1571,6 +1845,7 @@ mod tests {
             None,
             "test",
             5,
+            &crate::settings::model::GenerationParams::default(),
             &sink,
             "req-newline-free",
             "conv-newline-free",
@@ -1617,6 +1892,7 @@ mod tests {
             None,
             "test",
             5,
+            &crate::settings::model::GenerationParams::default(),
             &sink,
             "req-trailing-oversized",
             "conv-trailing-oversized",
@@ -1625,7 +1901,8 @@ mod tests {
         .await;
 
         assert!(res.is_err());
-        assert!(res.unwrap_err().contains("16 KB 上限"));
+        let err = res.unwrap_err();
+        assert!(err.contains("16 KB 上限"), "unexpected error: {err}");
         let tokens = sink.get_tokens();
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0].delta, "Start ");
@@ -1933,14 +2210,17 @@ mod tests {
         let url_a = base_url.clone();
         let url_b = base_url.clone();
 
+        // Bound outside the join: `tokio::join!` holds both futures, so a temporary
+        // borrowed inline would be dropped while still in use.
+        let params = crate::settings::model::GenerationParams::default();
         let (res_a, res_b) = tokio::join!(
             ProviderDispatcher::stream_chat_completion(
-                &url_a, "ollama", "llama3", None, "prompt_a", 5, &sink_a, "req-A", "conv-A",
-                &mut rx_a,
+                &url_a, "ollama", "llama3", None, "prompt_a", 5, &params, &sink_a, "req-A",
+                "conv-A", &mut rx_a,
             ),
             ProviderDispatcher::stream_chat_completion(
-                &url_b, "ollama", "llama3", None, "prompt_b", 5, &sink_b, "req-B", "conv-B",
-                &mut rx_b,
+                &url_b, "ollama", "llama3", None, "prompt_b", 5, &params, &sink_b, "req-B",
+                "conv-B", &mut rx_b,
             ),
         );
 

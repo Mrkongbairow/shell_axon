@@ -1,59 +1,17 @@
 //! Production HTTP client with strict TLS verification, bounded timeouts,
 //! no-redirect policy, and secret-safe error sanitization.
 
-use regex::Regex;
-use std::sync::LazyLock;
 use std::time::Duration;
 
 pub const DEFAULT_AI_CONNECT_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_AI_REQUEST_TIMEOUT_SECS: u64 = 60;
 pub const MAX_ERROR_BODY_BYTES: usize = 65536; // 64 KB
 
-static RE_API_KEY_LEAK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:sk-(?:proj-)?[a-zA-Z0-9_-]{12,}|xox[baprs]-[0-9a-zA-Z]{10,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[a-zA-Z0-9_]{20,})\b")
-        .expect("valid regex")
-});
-
-static RE_BEARER_TOKEN_LEAK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bBearer\s+[a-zA-Z0-9_\-\./+=]{10,}\b").expect("valid regex")
-});
-
-static RE_HEADER_KEY_LEAK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(?:x-api-key|x-goog-api-key|api[-_]?key|authorization)\s*[:=]\s*(['"][^'"]*['"]|[^\s,;]+)"#)
-        .expect("valid regex")
-});
-
-static RE_QUERY_PARAM_KEY_LEAK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)([?&](?:key|api_key|token|access_token|secret)=)[^&\s#]+")
-        .expect("valid regex")
-});
-
-/// Redacts any API keys, tokens, or credential fields from an error or log string.
-pub fn sanitize_error_message(raw_error: &str) -> String {
-    let mut cleaned = RE_API_KEY_LEAK
-        .replace_all(raw_error, "[REDACTED_API_KEY]")
-        .to_string();
-    cleaned = RE_BEARER_TOKEN_LEAK
-        .replace_all(&cleaned, "Bearer [REDACTED_TOKEN]")
-        .to_string();
-    cleaned = RE_HEADER_KEY_LEAK
-        .replace_all(&cleaned, "$1: [REDACTED_KEY]")
-        .to_string();
-    cleaned = RE_QUERY_PARAM_KEY_LEAK
-        .replace_all(&cleaned, "$1[REDACTED]")
-        .to_string();
-
-    // Bound length to avoid DOS via massive error strings
-    if cleaned.len() > 1024 {
-        let mut truncate_at = 1024;
-        while !cleaned.is_char_boundary(truncate_at) {
-            truncate_at -= 1;
-        }
-        format!("{}... [error truncated]", &cleaned[..truncate_at])
-    } else {
-        cleaned
-    }
-}
+/// Credential scrubbing for untrusted text lives in the security domain, where the
+/// "error messages must never contain secret material" invariant is stated, so that
+/// non-AI callers (SSH transport errors) can enforce it without depending on the
+/// assistant module.
+pub use crate::security::redaction::sanitize_error_message;
 
 /// Builds a production HTTP client with strict security boundaries.
 pub fn create_ai_http_client(timeout_secs: u32) -> Result<reqwest::Client, String> {
@@ -65,6 +23,18 @@ pub fn create_ai_http_client(timeout_secs: u32) -> Result<reqwest::Client, Strin
         .timeout(Duration::from_secs(timeout_val))
         // Prefer no redirects for credential-bearing API calls to prevent credential leakage
         .redirect(reqwest::redirect::Policy::none())
+        // Credentials must never travel through an ambient system proxy.
+        //
+        // `reqwest` honours `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` from the
+        // environment by default. On a machine with a corporate or sandbox proxy
+        // configured, that would silently route `Authorization: Bearer <api-key>`
+        // headers (and Ollama traffic that must stay on loopback) through a third
+        // party. Provider endpoints are a fixed allow-list reached directly over
+        // TLS, so ambient proxy inheritance is refused rather than trusted.
+        //
+        // If proxy support is ever required, it must be an explicit, per-provider
+        // opt-in with its own threat model — not an inherited environment default.
+        .no_proxy()
         .user_agent("Shellaxon-AI/1.0")
         // Default TLS verification in rustls-tls is active; do NOT use danger_accept_invalid_certs
         .build()
@@ -102,58 +72,9 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
-    fn test_sanitize_error_message_redacts_keys() {
-        let err = "Failed to connect: sk-proj-123456789012345678901234567890 rejected with Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
-        let sanitized = sanitize_error_message(err);
-
-        assert!(!sanitized.contains("sk-proj-123456789012345678901234567890"));
-        assert!(!sanitized.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"));
-        assert!(sanitized.contains("[REDACTED_API_KEY]"));
-        assert!(sanitized.contains("Bearer [REDACTED_TOKEN]"));
-    }
-
-    #[test]
-    fn test_sanitize_error_message_redacts_url_query_key() {
-        let err = "Error connecting to https://generativelanguage.googleapis.com/v1beta/models?key=AIzaSyB123456789012345678901234567890";
-        let sanitized = sanitize_error_message(err);
-
-        assert!(!sanitized.contains("AIzaSyB123456789012345678901234567890"));
-        assert!(sanitized.contains("key=[REDACTED]"));
-    }
-
-    #[test]
     fn test_create_ai_http_client_valid() {
         let client = create_ai_http_client(30);
         assert!(client.is_ok());
-    }
-
-    #[test]
-    fn test_sanitize_error_message_multibyte_utf8_truncation_no_panic() {
-        // Construct string with 1023 ascii bytes followed by 3-byte Chinese characters
-        // Slicing at 1024 without char boundary check would land on byte 2 of a 3-byte UTF-8 char and panic!
-        let prefix = "a".repeat(1023);
-        let multi_byte_tail = "测试中文字符串边界安全性验证";
-        let raw = format!("{}{}", prefix, multi_byte_tail);
-
-        let sanitized = sanitize_error_message(&raw);
-        assert!(sanitized.contains("... [error truncated]"));
-        // Ensure no panic, and the truncated prefix is valid UTF-8
-        let prefix_part = sanitized.strip_suffix("... [error truncated]").unwrap();
-        assert_eq!(prefix_part.len(), 1023);
-        assert_eq!(prefix_part, prefix);
-    }
-
-    #[test]
-    fn test_sanitize_error_message_preserves_redaction_before_truncation() {
-        let secret = "sk-proj-supersecret12345678901234567890";
-        let prefix = format!("Failure with secret: {} padding: ", secret);
-        let padding = "x".repeat(2000);
-        let raw = format!("{}{}", prefix, padding);
-
-        let sanitized = sanitize_error_message(&raw);
-        assert!(!sanitized.contains(secret));
-        assert!(sanitized.contains("[REDACTED_API_KEY]"));
-        assert!(sanitized.contains("... [error truncated]"));
     }
 
     #[tokio::test]
@@ -176,5 +97,43 @@ mod tests {
 
         // Must return 302 directly rather than following redirect
         assert_eq!(resp.status().as_u16(), 302);
+    }
+
+    /// Regression guard: the AI client must never route through an ambient system proxy.
+    ///
+    /// This assertion is load-bearing on any machine that exports
+    /// `HTTP_PROXY`/`HTTPS_PROXY` (corporate laptops and sandboxed CI alike).
+    /// Before `.no_proxy()` was applied, a loopback request was handed to the
+    /// proxy instead of the local listener: the test failed intermittently, and
+    /// in production the `Authorization: Bearer <api-key>` header of a real
+    /// provider call would have been disclosed to that proxy.
+    #[tokio::test]
+    async fn test_ai_client_bypasses_ambient_system_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await.unwrap();
+
+            let body = "{\"ok\":true}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let client = create_ai_http_client(5).unwrap();
+        let resp = client
+            .get(format!("http://{}", addr))
+            .send()
+            .await
+            .expect("loopback request must reach the local server directly, never a proxy");
+
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.text().await.unwrap(), "{\"ok\":true}");
     }
 }

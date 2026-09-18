@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod context;
+pub mod conversations;
 pub mod engine;
 pub mod model;
 pub mod policy;
@@ -11,6 +12,7 @@ pub mod streaming;
 
 pub use client::{create_ai_http_client, read_bounded_body, sanitize_error_message};
 pub use context::{assemble_and_redact_context, AssembledContext, SafeContextMetadata};
+pub use conversations::{Conversation, ConversationStore, ConversationSummary};
 pub use engine::DiagnosticEngine;
 pub use model::{
     AiChatMessage, AiChatRequest, ChecklistItem, ContextSnippet, ProposedOperationCard,

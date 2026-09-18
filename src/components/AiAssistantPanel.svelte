@@ -10,11 +10,17 @@
     AiStateEvent,
     SessionInfo,
   } from '../types/workspace';
-  import type { RedactionResult, DemoEvaluationResult, SecurityPolicySummary } from '../types/security';
+  import type { DemoEvaluationResult, SecurityPolicySummary } from '../types/security';
+import type { AiContextPreview } from '../services/tauriClient';
+import type { ConversationSummary } from '../services/tauriClient';
   import {
     sendAiChatMessage,
-    clearAiChatHistory,
-    previewContextRedaction,
+    clearAiConversation,
+    createAiConversation,
+    deleteAiConversation,
+    getAiConversation,
+    listAiConversations,
+    previewAiContext,
     listenAiToken,
     listenAiState,
     cancelAiRequest,
@@ -50,6 +56,13 @@
   let activeRequestId = $state<string | null>(null);
   let policySummary = $state<SecurityPolicySummary | null>(null);
 
+  /** Conversations belonging to the selected host. */
+  let conversations = $state<ConversationSummary[]>([]);
+  /** Currently open conversation, or null while none is available. */
+  let activeConversationId = $state<string | null>(null);
+  /** Surfaced when history could not be read, instead of showing an empty chat. */
+  let conversationError = $state<string | null>(null);
+
   // Provider resolution
   let providers = $state<AiProviderConfig[]>([]);
   let appSettings = $state<AppSettings | null>(null);
@@ -77,7 +90,8 @@
   let includeTerminal = $state(true);
   let includeLogs = $state(true);
   let isContextModalOpen = $state(false);
-  let contextPreview = $state<RedactionResult | null>(null);
+  let aiContextPreview = $state<AiContextPreview | null>(null);
+  let contextPreviewError = $state<string | null>(null);
   let isPreviewingContext = $state(false);
 
   // Sequence tracking per request
@@ -119,6 +133,91 @@
       localMessages = [...messages];
     }
   });
+
+  // ---------------------------------------------------------------------------
+  // Conversation lifecycle (host-scoped)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Loads the conversation list for the selected host.
+   *
+   * Conversations belong to a host, so switching hosts must switch history rather
+   * than sharing one global list. With no conversation for the host yet, one is
+   * created so the user can start typing immediately.
+   */
+  async function loadConversationsForHost() {
+    const hostId = activeHost?.id ?? '';
+    conversationError = null;
+    try {
+      let list = await listAiConversations(hostId);
+      if (list.length === 0) {
+        await createAiConversation(hostId);
+        list = await listAiConversations(hostId);
+      }
+      conversations = list;
+      const stillPresent = list.some((c) => c.id === activeConversationId);
+      if (!stillPresent) {
+        activeConversationId = list[0]?.id ?? null;
+      }
+    } catch (err) {
+      conversationError = err instanceof Error ? err.message : String(err);
+      conversations = [];
+      activeConversationId = null;
+    }
+  }
+
+  /** Loads the messages of the active conversation. */
+  async function loadActiveConversationMessages() {
+    if (!activeConversationId) {
+      localMessages = [];
+      return;
+    }
+    try {
+      const conversation = await getAiConversation(activeConversationId);
+      localMessages = conversation ? [...conversation.messages] : [];
+    } catch (err) {
+      conversationError = err instanceof Error ? err.message : String(err);
+      localMessages = [];
+    }
+  }
+
+  $effect(() => {
+    // Re-run when the host changes.
+    const hostId = activeHost?.id ?? '';
+    void hostId;
+    void loadConversationsForHost();
+  });
+
+  $effect(() => {
+    // Re-run when the selected conversation changes.
+    const conversationId = activeConversationId;
+    void conversationId;
+    void loadActiveConversationMessages();
+  });
+
+  async function handleNewConversation() {
+    const hostId = activeHost?.id ?? '';
+    try {
+      const created = await createAiConversation(hostId);
+      await loadConversationsForHost();
+      activeConversationId = created.id;
+    } catch (err) {
+      conversationError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  /** Deletes the active conversation. Not recoverable. */
+  async function handleDeleteConversation() {
+    if (!activeConversationId) return;
+    const target = activeConversationId;
+    try {
+      await deleteAiConversation(target);
+      activeConversationId = null;
+      await loadConversationsForHost();
+    } catch (err) {
+      conversationError = err instanceof Error ? err.message : String(err);
+    }
+  }
 
   function updateMessageById(
     id: string,
@@ -280,8 +379,8 @@
     let reqIncludeTerminal = false;
 
     if (isDemoHost) {
-      reqHostId = activeHost?.id ?? 'web-prod-01';
-      reqSessionId = activeSession?.sessionId ?? 'sess-demo-01';
+      reqHostId = activeHost?.id;
+      reqSessionId = activeSession?.sessionId;
       reqIncludeTerminal = includeTerminal;
     } else if (activeHost && activeSession && activeSession.status === 'connected' && !activeSession.isDemo) {
       reqHostId = activeHost.id;
@@ -301,6 +400,9 @@
         includeTerminalBuffer: reqIncludeTerminal,
         includeNginxLog: isDemoHost ? includeLogs : false,
         requestId: reqId,
+        // Bind the exchange to the open conversation, so a reply can never be
+        // recorded into another host's history.
+        conversationId: activeConversationId ?? undefined,
         isDemo: isDemoHost,
       });
 
@@ -331,21 +433,74 @@
     }
   }
 
+  /**
+   * Clears the open conversation's messages.
+   *
+   * Clears only this host's conversation, and only the active one. Not
+   * recoverable — the button is labelled accordingly.
+   */
   async function handleClearChat() {
-    await clearAiChatHistory();
-    localMessages = [];
+    if (!activeConversationId) return;
+    try {
+      await clearAiConversation(activeConversationId);
+      localMessages = [];
+      await loadConversationsForHost();
+    } catch (err) {
+      conversationError = err instanceof Error ? err.message : String(err);
+    }
   }
 
-  async function openContextModal() {
-    isContextModalOpen = true;
+  /**
+   * Loads the exact context that a request would dispatch.
+   *
+   * The preview is produced by the native layer from the session's real, bounded
+   * terminal output and the real redaction pipeline. It deliberately does not
+   * fall back to a sample: showing invented text would train the user to trust a
+   * preview that says nothing about what is actually leaving the machine.
+   */
+  async function refreshAiContextPreview() {
     isPreviewingContext = true;
+    contextPreviewError = null;
+    aiContextPreview = null;
     try {
-      const hostLabel = activeHost?.name ?? (activeHost?.isDemo ? 'web-prod-01' : '未绑定主机');
-      const sample = `Host: ${hostLabel}\nLog: 2026-09-10 14:02:11 [error] connect() failed to upstream: 127.0.0.1:3000\nConfig snippet: password = "demo_password_123"`;
-      contextPreview = await previewContextRedaction({ text: sample });
+      if (!activeHost || !activeSession) {
+        contextPreviewError = '尚未选择主机与会话，无法生成上下文预览。';
+        return;
+      }
+      if (activeSession.isDemo) {
+        contextPreviewError = '演示会话不产生真实 AI 上下文，请连接真实主机后查看。';
+        return;
+      }
+      if (activeSession.status !== 'connected') {
+        contextPreviewError = '会话未连接，无法读取真实终端输出。';
+        return;
+      }
+      aiContextPreview = await previewAiContext({
+        hostId: activeHost.id,
+        sessionId: activeSession.sessionId,
+        prompt: lastPrompt,
+        includeTerminalBuffer: includeTerminal,
+      });
+    } catch (err) {
+      contextPreviewError = err instanceof Error ? err.message : String(err);
     } finally {
       isPreviewingContext = false;
     }
+  }
+
+  function openContextModal() {
+    isContextModalOpen = true;
+    void refreshAiContextPreview();
+  }
+
+  function setIncludeTerminal(value: boolean) {
+    includeTerminal = value;
+    if (isContextModalOpen) void refreshAiContextPreview();
+  }
+
+  function setIncludeLogs(value: boolean) {
+    includeLogs = value;
+    if (isContextModalOpen) void refreshAiContextPreview();
   }
 
   async function handleReviewClick(op: ProposedOperation) {
@@ -433,10 +588,41 @@
       >
         <span>{activeProvider.name} · {activeProvider.model}</span>
       </div>
-      <button class="icon-btn" title="清空对话" aria-label="清空对话" onclick={handleClearChat}>
+      <button
+        class="icon-btn"
+        title="新建会话"
+        aria-label="新建会话"
+        onclick={handleNewConversation}
+        data-testid="btn-new-conversation"
+      >
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+          <line x1="12" y1="5" x2="12" y2="19" />
+          <line x1="5" y1="12" x2="19" y2="12" />
+        </svg>
+      </button>
+      <button
+        class="icon-btn"
+        title="清空当前会话（不可恢复）"
+        aria-label="清空当前会话"
+        onclick={handleClearChat}
+        data-testid="btn-clear-conversation"
+      >
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
           <polyline points="3 6 5 6 21 6" />
           <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+        </svg>
+      </button>
+      <button
+        class="icon-btn"
+        title="删除当前会话（不可恢复）"
+        aria-label="删除当前会话"
+        onclick={handleDeleteConversation}
+        data-testid="btn-delete-conversation"
+      >
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="9" />
+          <line x1="9" y1="9" x2="15" y2="15" />
+          <line x1="15" y1="9" x2="9" y2="15" />
         </svg>
       </button>
       <button class="icon-btn" title="隐藏 AI 助手" aria-label="隐藏 AI 助手" onclick={onCollapse} data-testid="btn-collapse-ai">
@@ -447,10 +633,35 @@
     </div>
   </div>
 
+  <!-- Conversation selector: history is scoped to the selected host. -->
+  <div class="conversation-bar">
+    {#if conversationError}
+      <span class="conversation-error" role="alert" data-testid="conversation-error">
+        {conversationError}
+      </span>
+    {:else if conversations.length === 0}
+      <span class="conversation-empty">尚无会话</span>
+    {:else}
+      <select
+        class="conversation-select"
+        aria-label="选择会话"
+        data-testid="select-conversation"
+        value={activeConversationId ?? ''}
+        onchange={(e) => (activeConversationId = (e.currentTarget as HTMLSelectElement).value)}
+      >
+        {#each conversations as conversation (conversation.id)}
+          <option value={conversation.id}>
+            {conversation.title}（{conversation.messageCount} 条）
+          </option>
+        {/each}
+      </select>
+    {/if}
+  </div>
+
   <!-- Context Tags Bar -->
   <div class="context-bar">
     <span class="context-label">上下文:</span>
-    <span class="context-tag">{activeHost?.name ?? (activeHost?.isDemo ? 'web-prod-01' : '纯对话模式')}</span>
+    <span class="context-tag">{activeHost?.name ?? '纯对话模式'}</span>
     {#if includeTerminal}
       <span class="context-tag">
         终端输出
@@ -655,25 +866,46 @@
 
         <div class="context-toggles">
           <label class="toggle-item">
-            <input type="checkbox" bind:checked={includeTerminal} />
+            <input
+              type="checkbox"
+              checked={includeTerminal}
+              onchange={(e) => setIncludeTerminal((e.currentTarget as HTMLInputElement).checked)}
+            />
             <span>包含当前终端活动历史</span>
           </label>
 
           <label class="toggle-item">
-            <input type="checkbox" bind:checked={includeLogs} />
+            <input
+              type="checkbox"
+              checked={includeLogs}
+              onchange={(e) => setIncludeLogs((e.currentTarget as HTMLInputElement).checked)}
+            />
             <span>包含系统错误日志流 (/var/log/nginx/error.log)</span>
           </label>
         </div>
 
         {#if isPreviewingContext}
           <div class="loading-state">正在生成脱敏安全预览...</div>
-        {:else if contextPreview}
-          <div class="preview-box">
-            <span class="preview-title">脱敏效果预览 (原始 {contextPreview.originalByteSize} 字节 -> 清理后 {contextPreview.cleanByteSize} 字节):</span>
-            <pre><code>{contextPreview.cleanText}</code></pre>
+        {:else if contextPreviewError}
+          <div class="loading-state" data-testid="context-preview-error">{contextPreviewError}</div>
+        {:else if aiContextPreview}
+          <div class="preview-box" data-testid="context-preview">
+            <span class="preview-title">
+              本次将实际发送的内容（脱敏后 {aiContextPreview.totalCleanBytes} 字节，
+              终端 {aiContextPreview.terminalLineCount} 行
+              {#if aiContextPreview.terminalTruncated}· 已按上限截断{/if}）:
+            </span>
+            <pre><code>{aiContextPreview.redactedText}</code></pre>
             <div class="pattern-types">
-              {#each contextPreview.redactedPatternTypes as p}
-                <span class="redact-tag">{p}</span>
+              {#if aiContextPreview.redactedSecretCount > 0}
+                <span class="redact-tag">
+                  已脱敏 {aiContextPreview.redactedSecretCount} 处敏感内容
+                </span>
+              {:else}
+                <span class="redact-tag">未检测到敏感内容</span>
+              {/if}
+              {#each aiContextPreview.excludedContext as item}
+                <span class="redact-tag">未包含: {item}</span>
               {/each}
             </div>
           </div>
@@ -769,6 +1001,34 @@
     border-bottom: 1px solid var(--border-subtle);
     font-size: 11px;
     overflow-x: auto;
+  }
+
+  .conversation-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 12px 6px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 11px;
+  }
+
+  .conversation-select {
+    flex: 1;
+    min-width: 0;
+    padding: 2px 4px;
+    font-size: 11px;
+    color: var(--text-secondary);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+  }
+
+  .conversation-empty {
+    color: var(--text-muted);
+  }
+
+  .conversation-error {
+    color: var(--danger-text, #f09595);
   }
 
   .context-label {

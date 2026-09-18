@@ -39,6 +39,7 @@ const mockSession: SessionInfo = {
   status: 'connected',
   lastActivityUtc: 0,
   isDemo: true,
+  generation: 1,
 };
 
 describe('AiAssistantPanel Chat Interactions & Security Guardrails', () => {
@@ -350,7 +351,7 @@ describe('AiAssistantPanel Chat Interactions & Security Guardrails', () => {
     evalSpy.mockRestore();
   });
 
-  it('opens context management modal and displays redaction preview', async () => {
+  it('explains why no context preview is available without a connected session', async () => {
     const component = mount(AiAssistantPanel, {
       target,
       props: {
@@ -366,15 +367,67 @@ describe('AiAssistantPanel Chat Interactions & Security Guardrails', () => {
     manageBtn.click();
     await flushUi();
 
-    // Modal should be opened
     const modalTitle = target.querySelector('h3');
     expect(modalTitle?.textContent).toContain('上下文管理与敏感数据脱敏预览');
 
-    // Should display redacted preview
-    const previewBox = target.querySelector('.preview-box');
-    expect(previewBox).not.toBeNull();
-    expect(previewBox?.textContent).toContain('脱敏效果预览');
+    // With no live session there is nothing real to preview, and the panel must
+    // say so rather than render an invented sample.
+    const errorEl = target.querySelector('[data-testid="context-preview-error"]');
+    expect(errorEl).not.toBeNull();
+    expect(target.querySelector('[data-testid="context-preview"]')).toBeNull();
 
+    unmount(component);
+  });
+
+  it('shows the exact redacted context that would be dispatched', async () => {
+    const spy = vi.spyOn(tauriClient, 'previewAiContext').mockResolvedValue({
+      hostId: 'prod-01',
+      sessionId: 'sess-prod-01',
+      sessionGeneration: 3,
+      redactedText: 'Prompt: 查看状态\nTerminal:\nops@prod-01:~$ uptime\n 10:00 up 3 days',
+      includedTerminal: true,
+      terminalLineCount: 2,
+      terminalTruncated: false,
+      totalCleanBytes: 62,
+      redactedSecretCount: 1,
+      excludedContext: ['logs'],
+    });
+
+    const realHost: HostItem = { ...mockHost, id: 'prod-01', name: 'prod-01', isDemo: false };
+    const realSession: SessionInfo = {
+      sessionId: 'sess-prod-01',
+      hostId: 'prod-01',
+      hostName: 'prod-01',
+      status: 'connected',
+      lastActivityUtc: 1700000000,
+      isDemo: false,
+      generation: 3,
+    };
+
+    const component = mount(AiAssistantPanel, {
+      target,
+      props: { messages: [], activeHost: realHost, activeSession: realSession },
+    });
+
+    await flushUi();
+
+    const manageBtn = target.querySelector('[data-testid="btn-manage-context"]') as HTMLButtonElement;
+    manageBtn.click();
+    await flushUi();
+
+    const previewBox = target.querySelector('[data-testid="context-preview"]');
+    expect(previewBox).not.toBeNull();
+    // The preview is the real content returned by the native layer, verbatim.
+    expect(previewBox?.textContent).toContain('ops@prod-01:~$ uptime');
+    expect(previewBox?.textContent).toContain('已脱敏 1 处敏感内容');
+    expect(previewBox?.textContent).toContain('未包含: logs');
+
+    // It must be requested for the bound session, not a sample.
+    expect(spy).toHaveBeenCalledWith(
+      expect.objectContaining({ hostId: 'prod-01', sessionId: 'sess-prod-01' })
+    );
+
+    spy.mockRestore();
     unmount(component);
   });
 

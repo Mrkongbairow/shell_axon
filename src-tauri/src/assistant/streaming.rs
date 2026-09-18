@@ -118,10 +118,25 @@ impl AiEventSink for MockAiEventSink {
     }
 }
 
+/// Maximum in-flight AI requests.
+///
+/// Each in-flight request holds an HTTP connection and streams tokens, so the count
+/// must be bounded: without a cap a burst of requests — from a UI bug or an impatient
+/// user — could exhaust sockets or the provider's rate limit and make every request
+/// fail instead of some succeeding.
+pub const MAX_CONCURRENT_AI_REQUESTS: usize = 8;
+
 /// Global registry managing in-flight AI request cancellation tokens.
 #[derive(Default)]
 pub struct AiCancellationRegistry {
-    senders: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    senders: Mutex<HashMap<String, AiCancellationEntry>>,
+}
+
+struct AiCancellationEntry {
+    /// Owning session, when the request was bound to one. Used to abort every
+    /// in-flight request belonging to a session during session teardown.
+    session_id: Option<String>,
+    sender: tokio::sync::watch::Sender<bool>,
 }
 
 impl AiCancellationRegistry {
@@ -129,11 +144,49 @@ impl AiCancellationRegistry {
         Self::default()
     }
 
-    pub fn register(&self, request_id: &str) -> tokio::sync::watch::Receiver<bool> {
+    pub fn register(&self, request_id: &str) -> Result<tokio::sync::watch::Receiver<bool>, String> {
+        self.register_bound(request_id, None)
+    }
+
+    /// Registers a request bound to a session so it can be aborted with the session.
+    pub fn register_for_session(
+        &self,
+        request_id: &str,
+        session_id: &str,
+    ) -> Result<tokio::sync::watch::Receiver<bool>, String> {
+        self.register_bound(request_id, Some(session_id.to_string()))
+    }
+
+    fn register_bound(
+        &self,
+        request_id: &str,
+        session_id: Option<String>,
+    ) -> Result<tokio::sync::watch::Receiver<bool>, String> {
         let (tx, rx) = tokio::sync::watch::channel(false);
         let mut lock = self.senders.lock().unwrap();
-        lock.insert(request_id.to_string(), tx);
-        rx
+
+        // Re-registering the same id replaces the entry, so it must not count against
+        // the cap: a retry of the same request is not a new one.
+        if !lock.contains_key(request_id) && lock.len() >= MAX_CONCURRENT_AI_REQUESTS {
+            return Err(format!(
+                "并发 AI 请求数已达上限 ({})，请等待现有请求完成或取消后再试",
+                MAX_CONCURRENT_AI_REQUESTS
+            ));
+        }
+
+        lock.insert(
+            request_id.to_string(),
+            AiCancellationEntry {
+                session_id,
+                sender: tx,
+            },
+        );
+        Ok(rx)
+    }
+
+    /// Number of in-flight requests.
+    pub fn in_flight(&self) -> usize {
+        self.senders.lock().map(|l| l.len()).unwrap_or(0)
     }
 
     pub fn unregister(&self, request_id: &str) {
@@ -143,12 +196,28 @@ impl AiCancellationRegistry {
 
     pub fn cancel(&self, request_id: &str) -> bool {
         let lock = self.senders.lock().unwrap();
-        if let Some(tx) = lock.get(request_id) {
-            let _ = tx.send(true);
+        if let Some(entry) = lock.get(request_id) {
+            let _ = entry.sender.send(true);
             true
         } else {
             false
         }
+    }
+
+    /// Cancels every in-flight request bound to the given session.
+    ///
+    /// Returns the number of requests that were signalled. Called during session
+    /// teardown so a closed session cannot keep streaming into the UI.
+    pub fn cancel_for_session(&self, session_id: &str) -> usize {
+        let lock = self.senders.lock().unwrap();
+        let mut cancelled = 0;
+        for entry in lock.values() {
+            if entry.session_id.as_deref() == Some(session_id) {
+                let _ = entry.sender.send(true);
+                cancelled += 1;
+            }
+        }
+        cancelled
     }
 }
 
@@ -331,7 +400,7 @@ mod tests {
     #[test]
     fn test_cancellation_registry_lifecycle() {
         let registry = AiCancellationRegistry::new();
-        let rx = registry.register("req-cancel-01");
+        let rx = registry.register("req-cancel-01").expect("register");
         assert!(!(*rx.borrow()));
 
         let cancelled = registry.cancel("req-cancel-01");
@@ -340,5 +409,31 @@ mod tests {
 
         registry.unregister("req-cancel-01");
         assert!(!registry.cancel("req-cancel-01"));
+    }
+
+    /// Each in-flight request holds a connection, so the count is bounded.
+    #[test]
+    fn test_concurrent_requests_are_capped() {
+        let registry = AiCancellationRegistry::new();
+
+        for i in 0..MAX_CONCURRENT_AI_REQUESTS {
+            registry
+                .register(&format!("req-{i}"))
+                .expect("register below the cap");
+        }
+        assert_eq!(registry.in_flight(), MAX_CONCURRENT_AI_REQUESTS);
+
+        let refused = registry.register("req-over");
+        assert!(refused.is_err(), "the cap must refuse a new request");
+        assert_eq!(registry.in_flight(), MAX_CONCURRENT_AI_REQUESTS);
+
+        // Re-registering the same id replaces its entry rather than being refused:
+        // a retry of the same request is not a new one.
+        assert!(registry.register("req-0").is_ok());
+        assert_eq!(registry.in_flight(), MAX_CONCURRENT_AI_REQUESTS);
+
+        // Freeing a slot lets a new request through.
+        registry.unregister("req-0");
+        assert!(registry.register("req-now-ok").is_ok());
     }
 }
