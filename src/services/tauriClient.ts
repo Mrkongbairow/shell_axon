@@ -542,6 +542,62 @@ export async function getSecurityPolicySummary(): Promise<SecurityPolicySummary>
   throw new Error('native policy unavailable in browser preview');
 }
 
+export interface AiContextPreview {
+  hostId: string;
+  sessionId: string;
+  sessionGeneration: number;
+  /** The literal redacted body that would be dispatched to the provider. */
+  redactedText: string;
+  includedTerminal: boolean;
+  terminalLineCount: number;
+  terminalTruncated: boolean;
+  totalCleanBytes: number;
+  redactedSecretCount: number;
+  /** Context kinds the user has not selected, so the UI can name them. */
+  excludedContext: string[];
+}
+
+/**
+ * Fetches the exact context a request would send, already redacted.
+ *
+ * The preview must come from the native side so it is assembled by the same
+ * bounded output ring and redaction pipeline that a real dispatch uses. A
+ * frontend-side sample could not show the user's own terminal output.
+ */
+export async function previewAiContext(params: {
+  hostId: string;
+  sessionId: string;
+  prompt?: string;
+  includeTerminalBuffer: boolean;
+}): Promise<AiContextPreview> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<any>('preview_ai_context', {
+      req: {
+        hostId: params.hostId,
+        sessionId: params.sessionId,
+        prompt: params.prompt ?? '',
+        includeTerminalBuffer: params.includeTerminalBuffer,
+      },
+    });
+    return {
+      hostId: raw.hostId ?? raw.host_id ?? '',
+      sessionId: raw.sessionId ?? raw.session_id ?? '',
+      sessionGeneration: Number(raw.sessionGeneration ?? raw.session_generation ?? 0),
+      redactedText: raw.redactedText ?? raw.redacted_text ?? '',
+      includedTerminal: Boolean(raw.includedTerminal ?? raw.included_terminal),
+      terminalLineCount: Number(raw.terminalLineCount ?? raw.terminal_line_count ?? 0),
+      terminalTruncated: Boolean(raw.terminalTruncated ?? raw.terminal_truncated),
+      totalCleanBytes: Number(raw.totalCleanBytes ?? raw.total_clean_bytes ?? 0),
+      redactedSecretCount: Number(raw.redactedSecretCount ?? raw.redacted_secret_count ?? 0),
+      excludedContext: raw.excludedContext ?? raw.excluded_context ?? [],
+    };
+  }
+
+  // Browser preview has no native session to read, so it must not pretend to.
+  throw new Error('上下文预览需要在原生应用中运行：浏览器预览无法读取真实终端输出');
+}
+
 export async function previewContextRedaction(params: {
   filename?: string;
   text: string;
@@ -571,11 +627,33 @@ export async function previewContextRedaction(params: {
   };
 }
 
-export async function verifyAuditLog(): Promise<{
+/**
+ * How the audit chain compared against its checkpoint on load.
+ *
+ * `intact` and `unanchored` mean the log is usable. `truncated` and `replaced` mean
+ * entries may have been removed — the internal chain check cannot see either,
+ * because a shortened chain still verifies against itself.
+ */
+export type AuditIntegrity =
+  | { unanchored: Record<string, never> }
+  | { intact: Record<string, never> }
+  | { chainBroken: { detail: string } }
+  | { truncated: { expectedSequence: number; foundSequence: number } }
+  | { replaced: { expectedHead: string; foundHead: string } }
+  /** The file outgrew its read limit. Not evidence of tampering, but unverifiable. */
+  | { tooLarge: { sizeBytes: number; limitBytes: number } };
+
+export interface AuditVerification {
   isValid: boolean;
   totalEvents: number;
   errorMessage?: string | null;
-}> {
+  integrity?: AuditIntegrity | null;
+  integritySummary?: string | null;
+  /** True when the log can be trusted as a complete record. */
+  integrityTrustworthy: boolean;
+}
+
+export async function verifyAuditLog(): Promise<AuditVerification> {
   if (isTauriEnvironment()) {
     const { invoke } = await import('@tauri-apps/api/core');
     const raw = await invoke<any>('verify_audit_log');
@@ -583,6 +661,11 @@ export async function verifyAuditLog(): Promise<{
       isValid: raw.isValid ?? raw.is_valid ?? false,
       totalEvents: raw.totalEvents ?? raw.total_events ?? 0,
       errorMessage: raw.errorMessage ?? raw.error_message ?? null,
+      integrity: raw.integrity ?? null,
+      integritySummary: raw.integritySummary ?? raw.integrity_summary ?? null,
+      integrityTrustworthy: Boolean(
+        raw.integrityTrustworthy ?? raw.integrity_trustworthy
+      ),
     };
   }
 
@@ -590,6 +673,9 @@ export async function verifyAuditLog(): Promise<{
     isValid: true,
     totalEvents: 4,
     errorMessage: null,
+    integrity: null,
+    integritySummary: '浏览器预览无法校验原生审计链',
+    integrityTrustworthy: false,
   };
 }
 
@@ -676,7 +762,21 @@ export async function listHosts(): Promise<HostItem[]> {
   return [...browserHostsCache];
 }
 
-export async function saveHost(host: Partial<HostItem> & { name: string; host: string }): Promise<HostItem> {
+/**
+ * What saving a host changed beyond the record itself.
+ *
+ * An endpoint change closes the host's live sessions, which is reported so the UI can
+ * explain a terminal that went away instead of leaving the user to guess.
+ */
+export interface HostSaveOutcome {
+  host: HostItem;
+  endpointChanged: boolean;
+  sessionsClosed: number;
+}
+
+export async function saveHost(
+  host: Partial<HostItem> & { name: string; host: string }
+): Promise<HostSaveOutcome> {
   const protocol = host.protocol ?? 'SSH';
   const port = host.port ?? (protocol === 'TIL' ? 0 : 22);
 
@@ -703,22 +803,27 @@ export async function saveHost(host: Partial<HostItem> & { name: string; host: s
       },
     });
 
+    const saved = raw.host ?? raw;
     return {
-      id: raw.id,
-      name: raw.name,
-      host: raw.host,
-      port: raw.port,
-      protocol: raw.protocol,
-      os: raw.os,
-      latencyMs: raw.latencyMs ?? raw.latency_ms ?? 0,
-      group: raw.group,
-      isFavorite: raw.isFavorite ?? raw.is_favorite ?? false,
-      status: 'online',
-      username: raw.username,
-      authMethod: raw.authMethod ?? raw.auth_method,
-      keyPath: raw.keyPath ?? raw.key_path ?? null,
-      isDemo: Boolean(raw.isDemo ?? raw.is_demo),
-      notes: raw.notes,
+      host: {
+        id: saved.id,
+        name: saved.name,
+        host: saved.host,
+        port: saved.port,
+        protocol: saved.protocol,
+        os: saved.os,
+        latencyMs: saved.latencyMs ?? saved.latency_ms ?? 0,
+        group: saved.group,
+        isFavorite: saved.isFavorite ?? saved.is_favorite ?? false,
+        status: 'online',
+        username: saved.username,
+        authMethod: saved.authMethod ?? saved.auth_method,
+        keyPath: saved.keyPath ?? saved.key_path ?? null,
+        isDemo: Boolean(saved.isDemo ?? saved.is_demo),
+        notes: saved.notes,
+      },
+      endpointChanged: Boolean(raw.endpointChanged ?? raw.endpoint_changed),
+      sessionsClosed: Number(raw.sessionsClosed ?? raw.sessions_closed ?? 0),
     };
   }
 
@@ -743,13 +848,20 @@ export async function saveHost(host: Partial<HostItem> & { name: string; host: s
   };
 
   const idx = browserHostsCache.findIndex((h) => h.id === id);
+  const previous = idx >= 0 ? browserHostsCache[idx] : undefined;
+  // The browser preview mirrors the native rule: an endpoint change means anything
+  // authorised against the old endpoint no longer applies.
+  const endpointChanged = Boolean(
+    previous && (previous.host !== saved.host || previous.port !== saved.port)
+  );
+
   if (idx >= 0) {
     browserHostsCache[idx] = saved;
   } else {
     browserHostsCache.push(saved);
   }
 
-  return saved;
+  return { host: saved, endpointChanged, sessionsClosed: 0 };
 }
 
 export async function deleteHost(hostId: string): Promise<boolean> {
@@ -776,6 +888,339 @@ export async function toggleFavoriteHost(hostId: string): Promise<boolean> {
     return found.isFavorite;
   }
   return false;
+}
+
+/**
+ * What actually happened when a host was deleted.
+ *
+ * Deleting a host is several independent operations; any can fail on its own. The
+ * UI must be able to say which parts succeeded, because a half-deletion reported as
+ * a clean success is the failure mode this report exists to prevent.
+ */
+export interface HostDeletionReport {
+  hostId: string;
+  sessionStopped: boolean;
+  sessionStopError?: string;
+  /** AI requests cancelled because they belonged to this host. */
+  cancelledAiRequests: number;
+  /** Pending operation proposals invalidated because they targeted this host. */
+  cancelledProposals: number;
+  /** Host-key challenges rejected because they belonged to this host. */
+  cancelledHostKeyChallenges: number;
+  /** True when a re-read confirmed no session or challenge survives. */
+  resourcesReleased: boolean;
+  credentialsRemoved: string[];
+  credentialsFailed: Array<{ kind: string; message: string }>;
+  hostRecordRemoved: boolean;
+  knownHostPinRetained: boolean;
+  knownHostPinRemoved: boolean;
+  /** True when the deletion was written to the audit chain. */
+  auditRecorded: boolean;
+}
+
+/**
+ * Deletes a host, tearing down resources and reporting each step.
+ *
+ * The pinned host key is kept unless `removeKnownHostPin` is explicitly true.
+ */
+export async function deleteHostWithReport(
+  hostId: string,
+  removeKnownHostPin = false
+): Promise<HostDeletionReport> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<any>('delete_host_with_report', {
+      hostId,
+      removeKnownHostPin,
+    });
+    return {
+      hostId: raw?.hostId ?? hostId,
+      sessionStopped: Boolean(raw?.sessionStopped),
+      sessionStopError: raw?.sessionStopError ?? undefined,
+      cancelledAiRequests: Number(raw?.cancelledAiRequests ?? 0),
+      cancelledProposals: Number(raw?.cancelledProposals ?? 0),
+      cancelledHostKeyChallenges: Number(raw?.cancelledHostKeyChallenges ?? 0),
+      resourcesReleased: Boolean(raw?.resourcesReleased),
+      credentialsRemoved: raw?.credentialsRemoved ?? [],
+      credentialsFailed: raw?.credentialsFailed ?? [],
+      hostRecordRemoved: Boolean(raw?.hostRecordRemoved),
+      knownHostPinRetained: Boolean(raw?.knownHostPinRetained),
+      knownHostPinRemoved: Boolean(raw?.knownHostPinRemoved),
+      auditRecorded: Boolean(raw?.auditRecorded),
+    };
+  }
+
+  // Browser preview has no credentials or sessions to tear down.
+  browserHostsCache = browserHostsCache.filter((h) => h.id !== hostId);
+  return {
+    hostId,
+    sessionStopped: true,
+    cancelledAiRequests: 0,
+    cancelledProposals: 0,
+    cancelledHostKeyChallenges: 0,
+    resourcesReleased: true,
+    credentialsRemoved: [],
+    credentialsFailed: [],
+    hostRecordRemoved: true,
+    knownHostPinRetained: true,
+    knownHostPinRemoved: false,
+    auditRecorded: false,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Configuration export / import
+// ---------------------------------------------------------------------------
+
+/** A secret-free configuration bundle produced by an export. */
+export interface PortableExport {
+  filenameSuggestion: string;
+  json: string;
+  sizeBytes: number;
+}
+
+/**
+ * How an import applies to the existing configuration.
+ *
+ * `merge` cannot destroy data the file does not mention; `replace` removes anything
+ * the file omits, including host credentials.
+ */
+export type ImportMode = 'merge' | 'replace';
+
+export interface ImportOutcome {
+  mode: ImportMode;
+  hostsAdded: number;
+  hostsUpdated: number;
+  hostsRemoved: number;
+  groupsAdded: number;
+  groupsUpdated: number;
+  groupsRemoved: number;
+  providersAdded: number;
+  providersUpdated: number;
+  providersRemoved: number;
+  settingsApplied: boolean;
+  layoutApplied: boolean;
+  /** Providers whose credential must be re-entered: the export never carried it. */
+  credentialsRequired: string[];
+}
+
+/** Exports the configuration. Contains no credentials. */
+export async function exportConfiguration(): Promise<PortableExport> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<any>('export_configuration');
+    return {
+      filenameSuggestion: raw.filenameSuggestion ?? raw.filename_suggestion ?? 'config.json',
+      json: raw.json ?? '',
+      sizeBytes: Number(raw.sizeBytes ?? raw.size_bytes ?? 0),
+    };
+  }
+
+  throw new Error('浏览器预览无法导出真实配置');
+}
+
+/**
+ * Imports a configuration bundle.
+ *
+ * The payload is validated natively before anything is applied, and it can never
+ * supply a credential.
+ */
+export async function importConfiguration(
+  json: string,
+  mode: ImportMode = 'merge'
+): Promise<ImportOutcome> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<any>('import_configuration', { json, mode });
+    return {
+      mode: (raw.mode ?? mode) as ImportMode,
+      hostsAdded: Number(raw.hostsAdded ?? 0),
+      hostsUpdated: Number(raw.hostsUpdated ?? 0),
+      hostsRemoved: Number(raw.hostsRemoved ?? 0),
+      groupsAdded: Number(raw.groupsAdded ?? 0),
+      groupsUpdated: Number(raw.groupsUpdated ?? 0),
+      groupsRemoved: Number(raw.groupsRemoved ?? 0),
+      providersAdded: Number(raw.providersAdded ?? 0),
+      providersUpdated: Number(raw.providersUpdated ?? 0),
+      providersRemoved: Number(raw.providersRemoved ?? 0),
+      settingsApplied: Boolean(raw.settingsApplied),
+      layoutApplied: Boolean(raw.layoutApplied),
+      credentialsRequired: raw.credentialsRequired ?? [],
+    };
+  }
+
+  throw new Error('浏览器预览无法导入配置');
+}
+
+// ---------------------------------------------------------------------------
+// Known Hosts (pinned SSH host keys)
+// ---------------------------------------------------------------------------
+
+/** A pinned SSH host key, for the audit list. */
+export interface KnownHostEntry {
+  host: string;
+  port: number;
+  fingerprintSha256: string;
+  keyType: string;
+  firstSeenUtc: number;
+  lastVerifiedUtc: number;
+}
+
+/** Browser-preview store: the preview has no SSH, so nothing is ever pinned. */
+let browserKnownHosts: KnownHostEntry[] = [];
+
+function normalizeKnownHost(raw: any): KnownHostEntry {
+  return {
+    host: raw?.host ?? '',
+    port: Number(raw?.port ?? 0),
+    fingerprintSha256: raw?.fingerprintSha256 ?? raw?.fingerprint_sha256 ?? '',
+    keyType: raw?.keyType ?? raw?.key_type ?? '',
+    firstSeenUtc: Number(raw?.firstSeenUtc ?? raw?.first_seen_utc ?? 0),
+    lastVerifiedUtc: Number(raw?.lastVerifiedUtc ?? raw?.last_verified_utc ?? 0),
+  };
+}
+
+/** Lists every pinned host key. Read-only. */
+export async function listKnownHosts(): Promise<KnownHostEntry[]> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<any[]>('list_known_hosts');
+    return (raw ?? []).map(normalizeKnownHost);
+  }
+  return [...browserKnownHosts];
+}
+
+/**
+ * Removes a pinned host key.
+ *
+ * The native side shows a confirmation naming the endpoint and fingerprint before
+ * removing anything, so this call can legitimately fail with a cancellation.
+ */
+export async function removeKnownHost(host: string, port: number): Promise<boolean> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return Boolean(await invoke<boolean>('remove_known_host', { host, port }));
+  }
+
+  const before = browserKnownHosts.length;
+  browserKnownHosts = browserKnownHosts.filter(
+    (e) => !(e.host === host && e.port === port)
+  );
+  return browserKnownHosts.length !== before;
+}
+
+// ---------------------------------------------------------------------------
+// Host Groups
+// ---------------------------------------------------------------------------
+
+/**
+ * A persisted host group.
+ *
+ * Groups are their own entity, so an empty one survives a restart and can be
+ * renamed, reordered or deleted without touching its members.
+ */
+export interface HostGroup {
+  id: string;
+  name: string;
+  order: number;
+  createdAtUtc: number;
+  updatedAtUtc: number;
+}
+
+/** Browser-preview group store. */
+let browserGroups: HostGroup[] = [];
+let browserGroupSeq = 0;
+
+function normalizeHostGroup(raw: any): HostGroup {
+  return {
+    id: raw.id ?? '',
+    name: raw.name ?? '',
+    order: Number(raw.order ?? 0),
+    createdAtUtc: Number(raw.createdAtUtc ?? raw.created_at_utc ?? 0),
+    updatedAtUtc: Number(raw.updatedAtUtc ?? raw.updated_at_utc ?? 0),
+  };
+}
+
+export async function listHostGroups(): Promise<HostGroup[]> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<any[]>('list_host_groups');
+    return (raw ?? []).map(normalizeHostGroup);
+  }
+  return [...browserGroups].sort((a, b) => a.order - b.order);
+}
+
+export async function createHostGroup(name: string): Promise<HostGroup> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<any>('create_host_group', { name });
+    return normalizeHostGroup(raw);
+  }
+
+  browserGroupSeq += 1;
+  const now = Math.floor(Date.now() / 1000);
+  const group: HostGroup = {
+    id: `grp-browser-${browserGroupSeq}`,
+    name: name.trim().replace(/\s+/g, ' '),
+    order: browserGroups.length + 1,
+    createdAtUtc: now,
+    updatedAtUtc: now,
+  };
+  browserGroups = [...browserGroups, group];
+  return group;
+}
+
+export async function renameHostGroup(groupId: string, newName: string): Promise<HostGroup> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<any>('rename_host_group', { groupId, newName });
+    return normalizeHostGroup(raw);
+  }
+
+  const found = browserGroups.find((g) => g.id === groupId);
+  if (!found) throw new Error('未找到指定分组');
+  found.name = newName.trim().replace(/\s+/g, ' ');
+  return found;
+}
+
+/**
+ * Deletes a group.
+ *
+ * `moveHostsTo` must name where its hosts go; omitting it while the group still
+ * has hosts is refused by the native side rather than silently orphaning them.
+ */
+export async function deleteHostGroup(
+  groupId: string,
+  moveHostsTo?: string
+): Promise<boolean> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return Boolean(
+      await invoke<boolean>('delete_host_group', { groupId, moveHostsTo: moveHostsTo ?? null })
+    );
+  }
+
+  const before = browserGroups.length;
+  browserGroups = browserGroups.filter((g) => g.id !== groupId);
+  return browserGroups.length !== before;
+}
+
+export async function reorderHostGroups(groupIds: string[]): Promise<HostGroup[]> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<any[]>('reorder_host_groups', { groupIds });
+    return (raw ?? []).map(normalizeHostGroup);
+  }
+
+  const ordered: HostGroup[] = [];
+  groupIds.forEach((id, index) => {
+    const found = browserGroups.find((g) => g.id === id);
+    if (found) {
+      found.order = index + 1;
+      ordered.push(found);
+    }
+  });
+  return ordered;
 }
 
 export async function getHostCredentialStatus(hostId: string): Promise<HostCredentialStatus> {
@@ -871,6 +1316,7 @@ let browserSessions: SessionInfo[] = [
     lastActivityUtc: Math.floor(Date.now() / 1000),
     errorMessage: null,
     isDemo: true,
+    generation: 1,
   },
 ];
 
@@ -908,6 +1354,7 @@ export function normalizeSessionInfo(raw: any): SessionInfo {
           expiresAtUtc: challengeRaw.expiresAtUtc ?? challengeRaw.expires_at_utc ?? 0,
         }
       : null,
+    generation: Number(raw.generation ?? 0),
   };
 }
 
@@ -922,8 +1369,13 @@ export async function connectSession(hostId: string): Promise<SessionInfo> {
   const hostName = host ? host.name : hostId;
   const isDemo = Boolean(host?.isDemo);
 
+  // Mirror the native contract: at most one session per host, and every
+  // connect/reconnect advances the generation so stale consumers can be dropped.
+  const existing = browserSessions.find((item) => item.hostId === hostId);
+  const generation = (existing?.generation ?? 0) + 1;
+
   const sess: SessionInfo = {
-    sessionId: `sess-${Date.now()}`,
+    sessionId: existing?.sessionId ?? `sess-${Date.now()}`,
     hostId,
     hostName,
     status: isDemo ? 'connected' : 'error',
@@ -931,9 +1383,10 @@ export async function connectSession(hostId: string): Promise<SessionInfo> {
     lastActivityUtc: Math.floor(Date.now() / 1000),
     errorMessage: isDemo ? null : `连接失败: 目标主机 ${hostName} 外部认证凭据未配置或网络不可达。请前往设置配置私钥。`,
     isDemo,
+    generation,
   };
 
-  browserSessions.push(sess);
+  browserSessions = [...browserSessions.filter((item) => item.hostId !== hostId), sess];
   return sess;
 }
 
@@ -946,9 +1399,46 @@ export async function disconnectSession(sessionId: string): Promise<boolean> {
   const s = browserSessions.find((item) => item.sessionId === sessionId);
   if (s) {
     s.status = 'disconnected';
+    s.generation = s.generation + 1;
     return true;
   }
   return false;
+}
+
+export interface SessionCloseReport {
+  sessionId: string;
+  closed: boolean;
+  aiRequestsCancelled: number;
+  proposalsInvalidated: number;
+}
+
+/**
+ * Fully closes a session and releases every resource it owns.
+ *
+ * Use this (not `disconnectSession`) when a tab is closed or a host is deleted:
+ * it aborts in-flight AI streams bound to the session, invalidates pending
+ * operation proposals, and tears down PTY/SFTP/forward resources.
+ */
+export async function closeSession(sessionId: string): Promise<SessionCloseReport> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<any>('close_session', { sessionId });
+    return {
+      sessionId: raw.sessionId ?? raw.session_id ?? sessionId,
+      closed: Boolean(raw.closed),
+      aiRequestsCancelled: Number(raw.aiRequestsCancelled ?? raw.ai_requests_cancelled ?? 0),
+      proposalsInvalidated: Number(raw.proposalsInvalidated ?? raw.proposals_invalidated ?? 0),
+    };
+  }
+
+  const existed = browserSessions.some((item) => item.sessionId === sessionId);
+  browserSessions = browserSessions.filter((item) => item.sessionId !== sessionId);
+  return {
+    sessionId,
+    closed: existed,
+    aiRequestsCancelled: 0,
+    proposalsInvalidated: 0,
+  };
 }
 
 export async function listActiveSessions(): Promise<SessionInfo[]> {
@@ -1083,6 +1573,9 @@ const mockOutputListeners = new Set<TerminalOutputCallback>();
 const mockStateListeners = new Set<TerminalStateCallback>();
 
 export function emitMockTerminalOutput(event: TerminalOutputEvent): void {
+  // Routed through the same validator the real listener uses, so a test cannot pass
+  // on a payload the native path would have dropped.
+  if (!validateTerminalOutputEvent(event)) return;
   for (const cb of mockOutputListeners) {
     try {
       cb(event);
@@ -1093,6 +1586,7 @@ export function emitMockTerminalOutput(event: TerminalOutputEvent): void {
 }
 
 export function emitMockTerminalState(event: TerminalStateEvent): void {
+  if (!validateTerminalStateEvent(event)) return;
   for (const cb of mockStateListeners) {
     try {
       cb(event);
@@ -1116,8 +1610,9 @@ export async function listenTerminalOutput(
   if (isTauriEnvironment()) {
     try {
       const { listen } = await import('@tauri-apps/api/event');
-      unlistenTauri = await listen<TerminalOutputEvent>(EVENT_TERMINAL_OUTPUT, (e) => {
-        callback(e.payload);
+      unlistenTauri = await listen<any>(EVENT_TERMINAL_OUTPUT, (e) => {
+        const event = validateTerminalOutputEvent(e.payload);
+        if (event) callback(event);
       });
     } catch {
       // Event subsystem initialization fallback
@@ -1141,8 +1636,9 @@ export async function listenTerminalState(
   if (isTauriEnvironment()) {
     try {
       const { listen } = await import('@tauri-apps/api/event');
-      unlistenTauri = await listen<TerminalStateEvent>(EVENT_TERMINAL_STATE, (e) => {
-        callback(e.payload);
+      unlistenTauri = await listen<any>(EVENT_TERMINAL_STATE, (e) => {
+        const event = validateTerminalStateEvent(e.payload);
+        if (event) callback(event);
       });
     } catch {
       // Event subsystem initialization fallback
@@ -1187,10 +1683,116 @@ export async function readSftpFile(sessionId: string, path: string): Promise<str
     return await invoke<string>('read_sftp_file', { req: { sessionId, path } });
   }
 
-  if (path.includes('nginx.conf')) {
-    return 'server {\n    listen 80;\n    server_name localhost;\n    location / {\n        proxy_pass http://127.0.0.1:3000;\n    }\n}\n';
+  // Browser preview has no remote filesystem. Say so plainly instead of
+  // special-casing a fixture filename into something that looks like real content.
+  return `# 浏览器预览：无法读取远程文件\n# 请求路径: ${path}\n`;
+}
+
+/**
+ * Resolves the remote user's home directory.
+ *
+ * The browser must open wherever the server says the user lives. A hardcoded
+ * default makes a healthy connection look broken.
+ */
+export async function resolveSftpHome(sessionId: string): Promise<string> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<string>('resolve_sftp_home', { sessionId });
+    return typeof raw === 'string' && raw.startsWith('/') ? raw : '/';
   }
-  return `# Content of ${path}\n# Simulated demonstration file\n`;
+
+  return '/var/www/app';
+}
+
+// ---------------------------------------------------------------------------
+// SFTP transfer progress
+// ---------------------------------------------------------------------------
+
+export const EVENT_SFTP_TRANSFER_PROGRESS = 'shellaxon://sftp-transfer-progress';
+
+/**
+ * A progress event for one transfer.
+ *
+ * Carries the host/session/generation it belongs to so a listener can discard
+ * events from a superseded connection instead of showing a stale progress bar.
+ */
+export interface SftpTransferProgressEvent {
+  transferId: string;
+  sessionId: string;
+  generation: number;
+  direction: 'upload' | 'download';
+  filename: string;
+  bytesCompleted: number;
+  bytesTotal: number;
+  progressPercent: number;
+  speedFormatted: string;
+  status: 'in_progress' | 'completed' | 'failed' | 'cancelled';
+  errorMessage?: string;
+}
+
+export type SftpTransferProgressCallback = (event: SftpTransferProgressEvent) => void;
+
+const mockSftpProgressListeners = new Set<SftpTransferProgressCallback>();
+
+function normalizeSftpProgress(raw: any): SftpTransferProgressEvent {
+  const direction = raw.direction === 'download' ? 'download' : 'upload';
+  const status = ['in_progress', 'completed', 'failed', 'cancelled'].includes(raw.status)
+    ? raw.status
+    : 'in_progress';
+  return {
+    transferId: raw.transferId ?? raw.transfer_id ?? '',
+    sessionId: raw.sessionId ?? raw.session_id ?? '',
+    generation: Number(raw.generation ?? 0),
+    direction,
+    filename: raw.filename ?? '',
+    bytesCompleted: Number(raw.bytesCompleted ?? raw.bytes_completed ?? 0),
+    bytesTotal: Number(raw.bytesTotal ?? raw.bytes_total ?? 0),
+    progressPercent: Number(raw.progressPercent ?? raw.progress_percent ?? 0),
+    speedFormatted: raw.speedFormatted ?? raw.speed_formatted ?? '',
+    status,
+    errorMessage: raw.errorMessage ?? raw.error_message ?? undefined,
+  };
+}
+
+/**
+ * Subscribes to SFTP transfer progress.
+ *
+ * The Rust side already emits these; without a subscriber the transfer queue has
+ * no real data and can only show fixtures.
+ */
+export async function listenSftpTransferProgress(
+  callback: SftpTransferProgressCallback
+): Promise<() => void> {
+  mockSftpProgressListeners.add(callback);
+  let unlistenTauri: (() => void) | null = null;
+  if (isTauriEnvironment()) {
+    try {
+      const { listen } = await import('@tauri-apps/api/event');
+      unlistenTauri = await listen<any>(EVENT_SFTP_TRANSFER_PROGRESS, (e) => {
+        callback(normalizeSftpProgress(e.payload));
+      });
+    } catch {
+      // Event subsystem initialization fallback
+    }
+  }
+
+  return () => {
+    mockSftpProgressListeners.delete(callback);
+    if (unlistenTauri) {
+      unlistenTauri();
+    }
+  };
+}
+
+/** Emits a mock progress event, for browser preview and tests. */
+export function emitMockSftpTransferProgress(event: SftpTransferProgressEvent): void {
+  for (const listener of mockSftpProgressListeners) {
+    listener(event);
+  }
+}
+
+export function clearMockSftpProgressListeners(): void {
+  mockSftpProgressListeners.clear();
 }
 
 export async function prepareSftpCreateFile(
@@ -1354,6 +1956,13 @@ export async function listPortForwards(): Promise<PortForwardRule[]> {
         type: typeStr,
         remoteTarget: target,
         desc: name,
+        // Absent means the native side did not claim a tunnel; treat that as a
+        // reservation rather than assuming traffic is flowing.
+        isTunnel: Boolean(r.is_tunnel ?? r.isTunnel),
+        activeConnections: Number(r.active_connections ?? r.activeConnections ?? 0),
+        totalConnections: Number(r.total_connections ?? r.totalConnections ?? 0),
+        bytesSent: Number(r.bytes_sent ?? r.bytesSent ?? 0),
+        bytesReceived: Number(r.bytes_received ?? r.bytesReceived ?? 0),
       };
     });
   }
@@ -1392,6 +2001,9 @@ export async function startPortForward(rule: Partial<PortForwardRule> & { localP
         description: name,
         status: rule.status === 'paused' ? 'paused' : 'active',
         error_message: null,
+        // Binding the rule to its session is what lets the native side open a real
+        // SSH channel. Without it the port is only reserved.
+        session_id: rule.sessionId ?? '',
       },
     });
     return {
@@ -1405,6 +2017,12 @@ export async function startPortForward(rule: Partial<PortForwardRule> & { localP
       type: 'Local (L)',
       remoteTarget: raw.remote_target ?? target,
       desc: raw.description ?? name,
+      isTunnel: Boolean(raw.is_tunnel),
+      sessionId: raw.session_id ?? rule.sessionId ?? '',
+      activeConnections: Number(raw.active_connections ?? 0),
+      totalConnections: Number(raw.total_connections ?? 0),
+      bytesSent: Number(raw.bytes_sent ?? 0),
+      bytesReceived: Number(raw.bytes_received ?? 0),
     };
   }
 
@@ -1689,6 +2307,74 @@ let browserAppSettings: AppSettings = {
   maxContextBytes: 32768,
 };
 
+/**
+ * Persisted workspace layout.
+ *
+ * Panel visibility and sizes are view state, not policy, so they are stored
+ * separately from `AppSettings`. Sizes are clamped by the native side.
+ */
+export interface WorkspaceLayout {
+  hostPanelVisible: boolean;
+  sftpPanelVisible: boolean;
+  aiPanelVisible: boolean;
+  demoLogVisible: boolean;
+  hostPanelWidth: number;
+  aiPanelWidth: number;
+  sftpPanelHeight: number;
+}
+
+export const DEFAULT_WORKSPACE_LAYOUT: WorkspaceLayout = {
+  hostPanelVisible: true,
+  sftpPanelVisible: true,
+  aiPanelVisible: true,
+  demoLogVisible: true,
+  hostPanelWidth: 260,
+  aiPanelWidth: 380,
+  sftpPanelHeight: 240,
+};
+
+/** Browser-preview layout, so the preview still remembers panel toggles. */
+let browserLayout: WorkspaceLayout = { ...DEFAULT_WORKSPACE_LAYOUT };
+
+function normalizeWorkspaceLayout(raw: any): WorkspaceLayout {
+  const bool = (value: unknown, fallback: boolean) =>
+    typeof value === 'boolean' ? value : fallback;
+  const num = (value: unknown, fallback: number) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  };
+  return {
+    hostPanelVisible: bool(raw?.hostPanelVisible, true),
+    sftpPanelVisible: bool(raw?.sftpPanelVisible, true),
+    aiPanelVisible: bool(raw?.aiPanelVisible, true),
+    demoLogVisible: bool(raw?.demoLogVisible, true),
+    hostPanelWidth: num(raw?.hostPanelWidth, DEFAULT_WORKSPACE_LAYOUT.hostPanelWidth),
+    aiPanelWidth: num(raw?.aiPanelWidth, DEFAULT_WORKSPACE_LAYOUT.aiPanelWidth),
+    sftpPanelHeight: num(raw?.sftpPanelHeight, DEFAULT_WORKSPACE_LAYOUT.sftpPanelHeight),
+  };
+}
+
+export async function getWorkspaceLayout(): Promise<WorkspaceLayout> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<any>('get_workspace_layout');
+    return normalizeWorkspaceLayout(raw);
+  }
+  return { ...browserLayout };
+}
+
+export async function saveWorkspaceLayout(
+  layout: WorkspaceLayout
+): Promise<WorkspaceLayout> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<any>('save_workspace_layout', { layout });
+    return normalizeWorkspaceLayout(raw);
+  }
+  browserLayout = { ...layout };
+  return { ...browserLayout };
+}
+
 export async function getAppSettings(): Promise<AppSettings> {
   if (isTauriEnvironment()) {
     const { invoke } = await import('@tauri-apps/api/core');
@@ -1748,6 +2434,14 @@ export async function listAiProviders(): Promise<AiProviderConfig[]> {
       status: p.status,
       timeoutSecs: p.timeoutSecs ?? p.timeout_secs ?? 30,
       isDefault: p.isDefault ?? p.is_default ?? false,
+      generation: p.generation
+        ? {
+            temperature: Number(p.generation.temperature ?? 0.3),
+            maxTokens: Number(p.generation.maxTokens ?? p.generation.max_tokens ?? 2048),
+            stream: p.generation.stream !== false,
+            maxRetries: Number(p.generation.maxRetries ?? p.generation.max_retries ?? 0),
+          }
+        : undefined,
     }));
   }
 
@@ -1772,6 +2466,14 @@ export async function saveAiProvider(
         status: (config.status ?? 'unconfigured') as any,
         timeout_secs: config.timeoutSecs ?? 30,
         is_default: Boolean(config.isDefault),
+        // Sent explicitly: the native side defaults a missing block, so omitting it
+        // would silently discard whatever the user configured.
+        generation: {
+          temperature: config.generation?.temperature ?? 0.3,
+          maxTokens: config.generation?.maxTokens ?? 2048,
+          stream: config.generation?.stream ?? true,
+          maxRetries: config.generation?.maxRetries ?? 0,
+        },
       },
       newKey: newKey || null,
     });
@@ -1787,6 +2489,14 @@ export async function saveAiProvider(
       status: raw.status,
       timeoutSecs: raw.timeoutSecs ?? raw.timeout_secs,
       isDefault: raw.isDefault ?? raw.is_default,
+      generation: raw.generation
+        ? {
+            temperature: Number(raw.generation.temperature ?? 0.3),
+            maxTokens: Number(raw.generation.maxTokens ?? raw.generation.max_tokens ?? 2048),
+            stream: raw.generation.stream !== false,
+            maxRetries: Number(raw.generation.maxRetries ?? raw.generation.max_retries ?? 0),
+          }
+        : undefined,
     };
   }
 
@@ -1870,9 +2580,99 @@ export async function testAiProvider(providerId: string): Promise<ProviderTestRe
   };
 }
 
+/**
+ * Fetches the provider's available model ids.
+ *
+ * The request is made by the native side under the same endpoint policy as a chat
+ * request, so the renderer never contacts the provider and the API key stays in the
+ * native credential store.
+ */
+export async function fetchAiProviderModels(providerId: string): Promise<string[]> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<string[]>('fetch_ai_provider_models', { providerId });
+    return Array.isArray(raw) ? raw.filter((m) => typeof m === 'string') : [];
+  }
+
+  // The browser preview has no credentials and no network path to a provider.
+  throw new Error('浏览器预览无法拉取真实模型列表，请在原生应用中操作');
+}
+
 // ---------------------------------------------------------------------------
 // AI Assistant & Streaming Events
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Native event validation
+// ---------------------------------------------------------------------------
+//
+// `listen<T>` is a TypeScript *assertion*, not a check: it tells the compiler what to
+// assume, and nothing verifies it at run time. A malformed payload — from a version
+// mismatch, a backend bug, or a confused native side — would otherwise be consumed as
+// `undefined` fields and produce a silently broken UI.
+//
+// Each event is therefore checked before it reaches a consumer. A payload that fails
+// is dropped with a diagnostic rather than passed on: a dropped event degrades one
+// interaction, whereas a malformed one can corrupt ordering, generation checks, or
+// stream state.
+
+/** Drops a malformed event and says so, instead of passing `undefined` downstream. */
+function rejectEvent(eventName: string, reason: string): null {
+  console.warn(`[Shellaxon] 已丢弃格式非法的原生事件 ${eventName}：${reason}`);
+  return null;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/**
+ * Terminal output events drive ordering and stale-generation rejection, so
+ * `sessionId`, `generation` and `sequence` are all required and must be numbers.
+ */
+function validateTerminalOutputEvent(payload: any): TerminalOutputEvent | null {
+  if (!isNonEmptyString(payload?.sessionId)) return rejectEvent(EVENT_TERMINAL_OUTPUT, '缺少 sessionId');
+  if (!isFiniteNumber(payload?.generation)) return rejectEvent(EVENT_TERMINAL_OUTPUT, 'generation 不是有限数值');
+  if (!isFiniteNumber(payload?.sequence)) return rejectEvent(EVENT_TERMINAL_OUTPUT, 'sequence 不是有限数值');
+  if (typeof payload?.dataBase64 !== 'string') return rejectEvent(EVENT_TERMINAL_OUTPUT, '缺少 dataBase64');
+  if (payload?.kind !== 'stdout' && payload?.kind !== 'stderr') {
+    return rejectEvent(EVENT_TERMINAL_OUTPUT, 'kind 不是已知取值');
+  }
+  return payload as TerminalOutputEvent;
+}
+
+const TERMINAL_LIFECYCLE_STATES = ['connecting', 'connected', 'disconnected', 'error', 'closed'];
+
+function validateTerminalStateEvent(payload: any): TerminalStateEvent | null {
+  if (!isNonEmptyString(payload?.sessionId)) return rejectEvent(EVENT_TERMINAL_STATE, '缺少 sessionId');
+  if (!isFiniteNumber(payload?.generation)) return rejectEvent(EVENT_TERMINAL_STATE, 'generation 不是有限数值');
+  if (!TERMINAL_LIFECYCLE_STATES.includes(payload?.state)) {
+    return rejectEvent(EVENT_TERMINAL_STATE, 'state 不是已知取值');
+  }
+  return payload as TerminalStateEvent;
+}
+
+/** Token events are matched by `requestId`; an empty one would attach to nothing. */
+function validateAiTokenEvent(payload: any): AiTokenEvent | null {
+  if (!isNonEmptyString(payload?.requestId)) return rejectEvent(EVENT_AI_TOKEN, '缺少 requestId');
+  if (!isFiniteNumber(payload?.sequence)) return rejectEvent(EVENT_AI_TOKEN, 'sequence 不是有限数值');
+  if (typeof payload?.delta !== 'string') return rejectEvent(EVENT_AI_TOKEN, '缺少 delta');
+  return payload as AiTokenEvent;
+}
+
+const AI_STREAM_STATES = ['started', 'streaming', 'completed', 'cancelled', 'error'];
+
+function validateAiStateEvent(payload: any): AiStateEvent | null {
+  if (!isNonEmptyString(payload?.requestId)) return rejectEvent(EVENT_AI_STATE, '缺少 requestId');
+  if (!AI_STREAM_STATES.includes(payload?.state)) {
+    return rejectEvent(EVENT_AI_STATE, 'state 不是已知取值');
+  }
+  return payload as AiStateEvent;
+}
 
 export const EVENT_AI_TOKEN = 'shellaxon://ai-token';
 export const EVENT_AI_STATE = 'shellaxon://ai-state';
@@ -1884,6 +2684,7 @@ const mockAiTokenListeners = new Set<AiTokenCallback>();
 const mockAiStateListeners = new Set<AiStateCallback>();
 
 export function emitMockAiToken(event: AiTokenEvent): void {
+  if (!validateAiTokenEvent(event)) return;
   for (const cb of mockAiTokenListeners) {
     try {
       cb(event);
@@ -1894,6 +2695,7 @@ export function emitMockAiToken(event: AiTokenEvent): void {
 }
 
 export function emitMockAiState(event: AiStateEvent): void {
+  if (!validateAiStateEvent(event)) return;
   for (const cb of mockAiStateListeners) {
     try {
       cb(event);
@@ -1914,8 +2716,9 @@ export async function listenAiToken(callback: AiTokenCallback): Promise<() => vo
   if (isTauriEnvironment()) {
     try {
       const { listen } = await import('@tauri-apps/api/event');
-      unlistenTauri = await listen<AiTokenEvent>(EVENT_AI_TOKEN, (e) => {
-        callback(e.payload);
+      unlistenTauri = await listen<any>(EVENT_AI_TOKEN, (e) => {
+        const event = validateAiTokenEvent(e.payload);
+        if (event) callback(event);
       });
     } catch {
       // Event subsystem initialization fallback
@@ -1936,8 +2739,9 @@ export async function listenAiState(callback: AiStateCallback): Promise<() => vo
   if (isTauriEnvironment()) {
     try {
       const { listen } = await import('@tauri-apps/api/event');
-      unlistenTauri = await listen<AiStateEvent>(EVENT_AI_STATE, (e) => {
-        callback(e.payload);
+      unlistenTauri = await listen<any>(EVENT_AI_STATE, (e) => {
+        const event = validateAiStateEvent(e.payload);
+        if (event) callback(event);
       });
     } catch {
       // Event subsystem initialization fallback
@@ -2085,39 +2889,144 @@ export async function sendAiChatMessage(request: {
   return assistantMsg;
 }
 
-export async function getAiChatHistory(): Promise<AiChatMessage[]> {
-  if (isTauriEnvironment()) {
-    const { invoke } = await import('@tauri-apps/api/core');
-    const rawList = await invoke<any[]>('get_ai_chat_history');
-    return rawList.map((raw) => ({
-      id: raw.id,
-      role: raw.role,
-      content: raw.content,
-      checklist: raw.checklist,
-      evidence: raw.evidence,
-      proposedOperation: raw.proposed_operation ? {
-        proposalId: raw.proposed_operation.proposal_id,
-        digest: raw.proposed_operation.digest,
-        hostId: raw.proposed_operation.host_id,
-        capability: raw.proposed_operation.capability,
-        command: raw.proposed_operation.command,
-        summary: raw.proposed_operation.summary,
-        risk: raw.proposed_operation.risk,
-        requiresConfirmation: raw.proposed_operation.requires_confirmation,
-        expiresAtUtc: raw.proposed_operation.expires_at_utc,
-      } : undefined,
-      createdAtUtc: raw.created_at_utc,
-    }));
-  }
-
-  return [...browserAiMessages];
+/**
+ * Listing projection for a conversation: no message bodies.
+ *
+ * History is scoped by host, so a listing never has to carry message content and
+ * cannot leak one host's history into another's view.
+ */
+export interface ConversationSummary {
+  id: string;
+  hostId: string;
+  title: string;
+  createdAtUtc: number;
+  updatedAtUtc: number;
+  messageCount: number;
 }
 
-export async function clearAiChatHistory(): Promise<void> {
+export interface Conversation extends ConversationSummary {
+  messages: AiChatMessage[];
+}
+
+function normalizeConversationSummary(raw: any): ConversationSummary {
+  return {
+    id: raw.id ?? '',
+    hostId: raw.hostId ?? raw.host_id ?? '',
+    title: raw.title ?? '',
+    createdAtUtc: Number(raw.createdAtUtc ?? raw.created_at_utc ?? 0),
+    updatedAtUtc: Number(raw.updatedAtUtc ?? raw.updated_at_utc ?? 0),
+    messageCount: Number(raw.messageCount ?? raw.message_count ?? 0),
+  };
+}
+
+function normalizeConversationMessages(rawList: any[]): AiChatMessage[] {
+  return (rawList ?? []).map((raw) => ({
+    id: raw.id,
+    role: raw.role,
+    content: raw.content,
+    checklist: raw.checklist,
+    evidence: raw.evidence,
+    proposedOperation: raw.proposed_operation
+      ? {
+          proposalId: raw.proposed_operation.proposal_id,
+          digest: raw.proposed_operation.digest,
+          hostId: raw.proposed_operation.host_id,
+          capability: raw.proposed_operation.capability,
+          command: raw.proposed_operation.command,
+          summary: raw.proposed_operation.summary,
+          risk: raw.proposed_operation.risk,
+          requiresConfirmation: raw.proposed_operation.requires_confirmation,
+          expiresAtUtc: raw.proposed_operation.expires_at_utc,
+        }
+      : undefined,
+    createdAtUtc: raw.created_at_utc,
+  }));
+}
+
+/** Browser-preview conversation store, keyed by host id. */
+let browserConversations: Conversation[] = [];
+let browserConversationSeq = 0;
+
+/**
+ * Lists conversations, optionally restricted to one host.
+ *
+ * Passing `undefined` lists every host; an empty string lists the host-less
+ * conversation mode.
+ */
+export async function listAiConversations(hostId?: string): Promise<ConversationSummary[]> {
   if (isTauriEnvironment()) {
     const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('clear_ai_chat_history');
-    return;
+    const rawList = await invoke<any[]>('list_ai_conversations', { hostId: hostId ?? null });
+    return (rawList ?? []).map(normalizeConversationSummary);
   }
-  browserAiMessages = [];
+
+  return browserConversations
+    .filter((c) => hostId === undefined || c.hostId === hostId)
+    .map((c) => ({ ...c, messages: undefined as unknown as AiChatMessage[] }))
+    .map(({ messages: _messages, ...summary }) => summary)
+    .sort((a, b) => b.updatedAtUtc - a.updatedAtUtc);
+}
+
+export async function createAiConversation(hostId?: string): Promise<ConversationSummary> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<any>('create_ai_conversation', { hostId: hostId ?? null });
+    return normalizeConversationSummary(raw);
+  }
+
+  browserConversationSeq += 1;
+  const now = Math.floor(Date.now() / 1000);
+  const conversation: Conversation = {
+    id: `conv-browser-${browserConversationSeq}`,
+    hostId: hostId ?? '',
+    title: '新会话',
+    createdAtUtc: now,
+    updatedAtUtc: now,
+    messageCount: 0,
+    messages: [],
+  };
+  browserConversations = [...browserConversations, conversation];
+  const { messages: _messages, ...summary } = conversation;
+  return summary;
+}
+
+export async function getAiConversation(
+  conversationId: string
+): Promise<Conversation | null> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const raw = await invoke<any>('get_ai_conversation', { conversationId });
+    if (!raw) return null;
+    return {
+      ...normalizeConversationSummary(raw),
+      messages: normalizeConversationMessages(raw.messages),
+    };
+  }
+
+  return browserConversations.find((c) => c.id === conversationId) ?? null;
+}
+
+/** Deletes a conversation. **Not recoverable.** */
+export async function deleteAiConversation(conversationId: string): Promise<boolean> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return Boolean(await invoke<boolean>('delete_ai_conversation', { conversationId }));
+  }
+  const before = browserConversations.length;
+  browserConversations = browserConversations.filter((c) => c.id !== conversationId);
+  return browserConversations.length !== before;
+}
+
+/** Clears a conversation's messages but keeps the conversation. **Not recoverable.** */
+export async function clearAiConversation(conversationId: string): Promise<boolean> {
+  if (isTauriEnvironment()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return Boolean(await invoke<boolean>('clear_ai_conversation', { conversationId }));
+  }
+  const found = browserConversations.find((c) => c.id === conversationId);
+  if (!found) return false;
+  found.messages = [];
+  found.title = '新会话';
+  found.messageCount = 0;
+  return true;
 }

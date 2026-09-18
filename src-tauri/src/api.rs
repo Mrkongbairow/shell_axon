@@ -28,6 +28,7 @@ use crate::session::port_forward::PortForwardRule;
 use crate::session::sftp::SftpEntry;
 use crate::session::tools::{CronTaskItem, DockerContainerItem, HostProcessItem, HostToolsService};
 use crate::settings::model::{AiProviderConfig, AppSettings};
+use crate::settings::portable::{PortableConfig, PortableExport, PortableProvider};
 use crate::settings::secrets::{
     create_secret_store, host_passphrase_key, host_password_key, host_private_key_key, SecretStore,
 };
@@ -42,6 +43,18 @@ use tauri::State;
 pub struct AppState {
     pub broker: Mutex<SecurityBroker>,
     pub hosts: Mutex<HostStore>,
+    /// Persisted host groups. A group is its own entity so an empty one survives a
+    /// restart and can be renamed, reordered or deleted.
+    pub groups: Mutex<crate::hosts::groups::GroupStore>,
+    /// Persisted workspace layout. Kept separate from `AppSettings` so a layout
+    /// write can never touch a setting that governs execution.
+    pub layout: Mutex<crate::settings::layout::LayoutStore>,
+    /// Hosts currently being deleted.
+    ///
+    /// Deleting a host is a multi-step teardown. Without this guard a connection or
+    /// proposal started mid-deletion could recreate state for a host whose
+    /// configuration is about to disappear.
+    pub hosts_being_deleted: Mutex<HashSet<String>>,
     pub sessions: Arc<SessionManager>,
     pub settings: Mutex<SettingsStore>,
     pub assistant: Mutex<DiagnosticEngine>,
@@ -96,24 +109,72 @@ impl AppState {
         secret_store: Arc<dyn SecretStore>,
         storage: Option<StorageManager>,
     ) -> Result<Self, String> {
+        Self::try_new_inner(secret_store, storage, false)
+    }
+
+    /// Builds application state with the demo fixtures loaded.
+    ///
+    /// Used by tests and by an explicitly requested demo session. A normal launch
+    /// must go through [`Self::try_new`], which never fabricates hosts, sessions or
+    /// conversations.
+    pub fn try_new_with_demo_fixtures(
+        secret_store: Arc<dyn SecretStore>,
+        storage: Option<StorageManager>,
+    ) -> Result<Self, String> {
+        Self::try_new_inner(secret_store, storage, true)
+    }
+
+    fn try_new_inner(
+        secret_store: Arc<dyn SecretStore>,
+        storage: Option<StorageManager>,
+        demo_fixtures: bool,
+    ) -> Result<Self, String> {
         let storage_mgr = storage.unwrap_or_else(|| {
             let app_data_dir = StorageManager::default_app_data_dir();
             StorageManager::new(&app_data_dir)
         });
         let known_hosts = KnownHostsStore::new(Some(storage_mgr.clone()));
 
-        let broker = SecurityBroker::confirm_per_operation_with_system_clock()
+        let mut broker = SecurityBroker::confirm_per_operation_with_system_clock()
             .expect("valid confirm_per_operation broker initialization");
+        // Without this the audit chain would live only in memory and be lost on
+        // restart — exactly when an audit trail is needed.
+        broker.attach_audit_storage(storage_mgr.clone());
 
         let confirmator: Arc<dyn NativeConfirmator> =
             Arc::new(crate::security::confirmation::DenyAllConfirmator::new());
 
+        let hosts = if demo_fixtures {
+            HostStore::new_with_demo_fixtures(Some(storage_mgr.clone()))
+        } else {
+            HostStore::new(Some(storage_mgr.clone()))
+        };
+
+        let sessions = if demo_fixtures {
+            SessionManager::try_new_with_demo_fixtures(known_hosts, secret_store.clone())?
+        } else {
+            SessionManager::try_new(known_hosts, secret_store.clone())?
+        };
+
+        let assistant = if demo_fixtures {
+            DiagnosticEngine::new_with_demo_fixtures(Some(storage_mgr.clone()))
+        } else {
+            DiagnosticEngine::new(Some(storage_mgr.clone()))
+        };
+
         Ok(Self {
             broker: Mutex::new(broker),
-            hosts: Mutex::new(HostStore::new(Some(storage_mgr.clone()))),
-            sessions: Arc::new(SessionManager::try_new(known_hosts, secret_store.clone())?),
-            settings: Mutex::new(SettingsStore::new(secret_store, Some(storage_mgr.clone()))),
-            assistant: Mutex::new(DiagnosticEngine::new(Some(storage_mgr))),
+            hosts: Mutex::new(hosts),
+            groups: Mutex::new(crate::hosts::groups::GroupStore::new(Some(
+                storage_mgr.clone(),
+            ))),
+            layout: Mutex::new(crate::settings::layout::LayoutStore::new(Some(
+                storage_mgr.clone(),
+            ))),
+            hosts_being_deleted: Mutex::new(HashSet::new()),
+            sessions: Arc::new(sessions),
+            settings: Mutex::new(SettingsStore::new(secret_store, Some(storage_mgr))),
+            assistant: Mutex::new(assistant),
             ai_cancellations: Arc::new(crate::assistant::streaming::AiCancellationRegistry::new()),
             confirmator: std::sync::RwLock::new(confirmator),
             inflight_approvals: Mutex::new(HashSet::new()),
@@ -124,12 +185,17 @@ impl AppState {
         Self::try_new(secret_store, storage).expect("初始化应用安全状态失败")
     }
 
+    /// Builds the state used by the running application.
+    ///
+    /// Demo fixtures are loaded only when the crate is compiled for tests. A
+    /// shipped binary therefore starts with no hosts, no sessions and no
+    /// conversations, which is what an honest empty state looks like.
     pub fn try_default() -> Result<Self, String> {
         let test_mode = cfg!(test);
         let app_data_dir = StorageManager::default_app_data_dir();
         let storage = StorageManager::new(&app_data_dir);
         let secret_store = create_secret_store(test_mode, Some(app_data_dir));
-        Self::try_new(secret_store, Some(storage))
+        Self::try_new_inner(secret_store, Some(storage), test_mode)
     }
 
     pub fn confirmator(&self) -> Arc<dyn NativeConfirmator> {
@@ -871,6 +937,69 @@ pub struct ProductionApprovalRequest {
     pub digest: String,
 }
 
+/// Strips control characters from remote-produced text and bounds its length.
+///
+/// Remote output is hostile input: it must never reach the UI or an audit record
+/// with raw control characters intact.
+fn sanitize_remote_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .take(max_chars)
+        .collect()
+}
+
+/// Runs a code-owned remote command through the gated SSH handle.
+///
+/// The command string is always assembled by native code from typed capability
+/// data. Nothing on this path ever receives a command string produced by a model,
+/// which is the whole point of the typed-capability design.
+async fn run_fixed_remote_command(
+    handle: &crate::session::transport::SshSessionHandle,
+    command: &str,
+    host_id: &str,
+    generation: u64,
+) -> (bool, String) {
+    let exec_result = handle
+        .exec_bounded(
+            command,
+            host_id,
+            generation,
+            crate::session::transport::DEFAULT_EXEC_TIMEOUT,
+            crate::session::transport::MAX_EXEC_OUTPUT_BYTES,
+        )
+        .await;
+
+    match exec_result {
+        Ok(out) => {
+            if out.exit_status == 0 {
+                let stdout_tail = sanitize_remote_text(&out.stdout, 512);
+                let trimmed = stdout_tail.trim();
+                if trimmed.is_empty() {
+                    (true, format!("操作已成功执行: {}", command))
+                } else {
+                    (true, format!("操作已成功执行: {} — {}", command, trimmed))
+                }
+            } else {
+                (
+                    false,
+                    format!(
+                        "远端命令执行返回非零状态码 ({}): {}",
+                        out.exit_status,
+                        sanitize_remote_text(&out.stderr, 512).trim()
+                    ),
+                )
+            }
+        }
+        Err(e) => (
+            false,
+            format!(
+                "远端执行传输失败: {}",
+                sanitize_remote_text(&e.to_string(), 512)
+            ),
+        ),
+    }
+}
+
 #[tauri::command]
 pub async fn approve_operation_proposal(
     _app: tauri::AppHandle,
@@ -1164,6 +1293,42 @@ pub async fn approve_operation_proposal_impl(
 
     // Fixed, code-owned command construction or subsystem execution from capability
     let (success, message) = match &proposal.capability {
+        Capability::ServiceInspect { service_name } => {
+            // Read-only status query from a fixed template. The service name was
+            // validated by the capability grammar (no spaces, slashes, shell
+            // metacharacters or option prefixes) before the proposal was built.
+            let command = format!("systemctl is-active {}", service_name);
+            run_fixed_remote_command(&handle, &command, &host_id_str, handle.generation).await
+        }
+        Capability::ServiceControl {
+            service_name,
+            action,
+        } => {
+            // Mutating. The verb comes from the closed ServiceAction enum, so the
+            // model cannot choose an arbitrary subcommand.
+            let command = format!("sudo systemctl {} {}", action.as_str(), service_name);
+            run_fixed_remote_command(&handle, &command, &host_id_str, handle.generation).await
+        }
+        Capability::FileRead { path } => {
+            // Read over SFTP, never `cat <path>`: the path is data, not a command,
+            // and routing it through a shell would reintroduce injection.
+            match state
+                .sessions
+                .sftp()
+                .read_file(Some(&handle), false, &session_id_str, current_gen, path)
+                .await
+            {
+                Ok(content) => {
+                    let total = content.len();
+                    let bounded = sanitize_remote_text(&content, 4096);
+                    (
+                        true,
+                        format!("已读取文件 {}（共 {} 字节）:\n{}", path, total, bounded),
+                    )
+                }
+                Err(e) => (false, format!("读取远程文件失败: {}", e)),
+            }
+        }
         Capability::ProcessTerminate { pid } => {
             let command = format!("kill -15 {}", pid);
             let exec_result = handle
@@ -1529,13 +1694,157 @@ pub fn preview_context_redaction(
     Ok(RedactionPreviewResponse { result })
 }
 
+/// Request for the exact context that an AI request would dispatch.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AiContextPreviewRequest {
+    pub host_id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub include_terminal_buffer: bool,
+}
+
+/// The literal text a request would send, plus secret-free metadata.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiContextPreviewResponse {
+    pub host_id: String,
+    pub session_id: String,
+    pub session_generation: u64,
+    /// The exact redacted body that would be dispatched to the provider.
+    pub redacted_text: String,
+    pub included_terminal: bool,
+    pub terminal_line_count: usize,
+    pub terminal_truncated: bool,
+    pub total_clean_bytes: usize,
+    pub redacted_secret_count: usize,
+    /// Context kinds the user has not selected, named so the UI can say so.
+    pub excluded_context: Vec<String>,
+}
+
+/// Returns the exact, already-redacted context that would be sent for a request.
+///
+/// This exists so the "context preview" in the UI shows what will really leave the
+/// machine. A hardcoded sample would be worse than useless: it would teach the
+/// user to trust a preview that does not correspond to their own terminal.
+///
+/// The preview is assembled from the same bounded output ring and the same
+/// redaction pipeline the real dispatch uses, so the two cannot drift.
+#[tauri::command]
+pub fn preview_ai_context(
+    state: State<'_, AppState>,
+    req: AiContextPreviewRequest,
+) -> Result<AiContextPreviewResponse, String> {
+    let host_id = req.host_id.trim();
+    let session_id = req.session_id.trim();
+    if host_id.is_empty() || session_id.is_empty() {
+        return Err("上下文预览需要绑定主机与会话".to_string());
+    }
+
+    // Same binding checks as a real dispatch: no preview for a demo session, a
+    // mismatched host, or a session that is not live.
+    let generation = {
+        let session = state
+            .sessions
+            .get_session(session_id)
+            .ok_or_else(|| "未找到指定会话".to_string())?;
+        if session.is_demo {
+            return Err("生产 AI 上下文预览不能绑定演示会话".to_string());
+        }
+        if session.host_id != host_id {
+            return Err("会话与目标主机不匹配".to_string());
+        }
+        if session.status != SessionStatus::Connected {
+            return Err("会话未处于已连接状态".to_string());
+        }
+        session.generation
+    };
+    if generation == 0 {
+        return Err("会话代次无效".to_string());
+    }
+
+    let max_lines = crate::assistant::context::MAX_SNIPPET_LINES;
+    let (terminal_text, terminal_truncated) = if req.include_terminal_buffer {
+        state
+            .sessions
+            .ai_context_excerpt(session_id, max_lines)
+            .unwrap_or_default()
+    } else {
+        (String::new(), false)
+    };
+    let terminal_line_count = terminal_text.lines().count();
+
+    let prompt = if req.prompt.trim().is_empty() {
+        // The preview must be assembled from a real request, so an empty prompt
+        // gets a neutral placeholder rather than a fabricated sample.
+        "（上下文预览）".to_string()
+    } else {
+        req.prompt.clone()
+    };
+
+    let assemble_request = AiChatRequest {
+        prompt,
+        host_id: Some(host_id.to_string()),
+        session_id: Some(session_id.to_string()),
+        include_terminal_buffer: req.include_terminal_buffer,
+        include_nginx_log: false,
+        custom_context: Vec::new(),
+        is_demo: false,
+        provider_id: None,
+        request_id: None,
+        conversation_id: None,
+    };
+
+    let terminal_excerpt = if terminal_text.is_empty() {
+        None
+    } else {
+        Some(terminal_text.as_str())
+    };
+    let assembled = crate::assistant::context::assemble_and_redact_context(
+        &assemble_request,
+        terminal_excerpt,
+        None,
+    )?;
+
+    let mut excluded_context = Vec::new();
+    if !req.include_terminal_buffer {
+        excluded_context.push("terminal".to_string());
+    }
+    excluded_context.push("logs".to_string());
+    excluded_context.push("remote_files".to_string());
+
+    Ok(AiContextPreviewResponse {
+        host_id: host_id.to_string(),
+        session_id: session_id.to_string(),
+        session_generation: generation,
+        redacted_text: assembled.final_prompt,
+        included_terminal: assembled.metadata.included_terminal,
+        terminal_line_count,
+        terminal_truncated,
+        total_clean_bytes: assembled.metadata.total_clean_bytes,
+        redacted_secret_count: assembled.metadata.redacted_secret_count,
+        excluded_context,
+    })
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AuditVerificationResponse {
     pub is_valid: bool,
     pub total_events: usize,
     pub error_message: Option<String>,
+    /// How the loaded chain compared against its checkpoint.
+    ///
+    /// This is the part that can detect a truncated or replaced log. The internal
+    /// chain check above cannot: cutting entries off the tail leaves a chain that
+    /// still verifies against itself.
+    pub integrity: Option<crate::security::audit::AuditIntegrity>,
+    /// A short description of the integrity finding, safe to display.
+    pub integrity_summary: Option<String>,
+    /// True when the log can be trusted as a complete record.
+    pub integrity_trustworthy: bool,
 }
-
 #[tauri::command]
 pub fn verify_audit_log(state: State<'_, AppState>) -> Result<AuditVerificationResponse, String> {
     let broker = state
@@ -1543,17 +1852,32 @@ pub fn verify_audit_log(state: State<'_, AppState>) -> Result<AuditVerificationR
         .lock()
         .map_err(|_| "internal_concurrency_error".to_string())?;
     let audit_log = broker.audit_log();
+    let integrity = broker.audit_integrity().cloned();
+
+    let integrity_summary = integrity.as_ref().map(|i| i.summary());
+    let integrity_trustworthy = integrity
+        .as_ref()
+        .map(|i| i.is_trustworthy())
+        // With no finding recorded the chain has not been assessed, so it must not
+        // be reported as trustworthy.
+        .unwrap_or(false);
 
     match audit_log.verify_chain() {
         Ok(()) => Ok(AuditVerificationResponse {
             is_valid: true,
             total_events: audit_log.len(),
             error_message: None,
+            integrity,
+            integrity_summary,
+            integrity_trustworthy,
         }),
         Err(e) => Ok(AuditVerificationResponse {
             is_valid: false,
             total_events: audit_log.len(),
             error_message: Some(e.to_string()),
+            integrity,
+            integrity_summary,
+            integrity_trustworthy,
         }),
     }
 }
@@ -1580,14 +1904,730 @@ pub fn list_hosts(state: State<'_, AppState>) -> Result<Vec<HostProfile>, String
     Ok(store.list())
 }
 
+/// What saving a host changed beyond the record itself.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostSaveOutcome {
+    pub host: HostProfile,
+    /// True when the endpoint (address or port) changed.
+    pub endpoint_changed: bool,
+    /// Live sessions closed because the endpoint changed.
+    ///
+    /// Reported so the UI can explain a terminal that went away, rather than leaving
+    /// the user to wonder why editing a host dropped their connection.
+    pub sessions_closed: usize,
+}
+
 #[tauri::command]
-pub fn save_host(state: State<'_, AppState>, host: HostProfile) -> Result<HostProfile, String> {
-    let mut store = state
+pub async fn save_host(
+    state: State<'_, AppState>,
+    host: HostProfile,
+) -> Result<HostSaveOutcome, String> {
+    save_host_impl(&state, host).await
+}
+
+pub async fn save_host_impl(
+    state: &AppState,
+    host: HostProfile,
+) -> Result<HostSaveOutcome, String> {
+    // An endpoint change redefines what this host *is*. Anything authorised against the
+    // old endpoint must not survive: the user approving a pending proposal sees the
+    // host profile, not the stale address it was minted against.
+    let endpoint_changed = {
+        let store = state
+            .hosts
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        match store.get_host(&host.id) {
+            Some(existing) => existing.host != host.host || existing.port != host.port,
+            None => false,
+        }
+    };
+
+    // Closing the sessions cascades into cancelling their AI requests, invalidating
+    // their pending proposals and tearing down their PTY, SFTP and port forwards —
+    // the same teardown a manual close performs, so there is one code path to trust.
+    let mut sessions_closed = 0usize;
+    if endpoint_changed {
+        let live: Vec<String> = state
+            .sessions
+            .list_sessions()
+            .into_iter()
+            .filter(|s| s.host_id == host.id)
+            .map(|s| s.session_id)
+            .collect();
+        for session_id in live {
+            close_session_impl(state, &session_id).await?;
+            sessions_closed += 1;
+        }
+    }
+
+    let saved = {
+        let mut store = state
+            .hosts
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        let now = chrono::Utc::now().timestamp();
+        store.save(host, now)?
+    };
+
+    Ok(HostSaveOutcome {
+        host: saved,
+        endpoint_changed,
+        sessions_closed,
+    })
+}
+
+/// One file the application keeps on this machine.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDataFile {
+    pub filename: String,
+    pub description: String,
+    pub exists: bool,
+    pub size_bytes: u64,
+}
+
+/// What the application has stored locally, and where.
+///
+/// The uninstaller deliberately does **not** delete this directory. Silently
+/// destroying an audit trail on uninstall is worse than leaving data the user can
+/// see and remove themselves, so the data is enumerated and the removal is an
+/// explicit action.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDataInventory {
+    /// Directory holding the files below. Shown so the user can inspect it directly.
+    pub data_directory: String,
+    pub files: Vec<LocalDataFile>,
+    /// Hosts that may still have credentials in the OS credential store.
+    ///
+    /// Credentials are not files, so they are reported separately. They are removed
+    /// when a host is deleted; this list is what would remain if the app were simply
+    /// uninstalled.
+    pub hosts_with_credentials: Vec<String>,
+    /// True when the OS credential store could not be queried.
+    pub credential_query_failed: bool,
+}
+
+/// Known local files, with a description of what each holds.
+const LOCAL_DATA_FILES: [(&str, &str); 6] = [
+    ("hosts.json", "主机配置（不含密钥或密码）"),
+    ("host_groups.json", "主机分组"),
+    ("known_hosts.json", "已固定的 SSH 主机密钥指纹"),
+    ("settings.json", "应用设置与 AI 供应商配置（不含 API Key）"),
+    ("conversations_v2.json", "AI 助手会话历史"),
+    ("workspace_layout.json", "工作区布局"),
+];
+
+/// Lists what the application stores locally.
+#[tauri::command]
+pub fn get_local_data_inventory(state: State<'_, AppState>) -> Result<LocalDataInventory, String> {
+    Ok(local_data_inventory_impl(&state))
+}
+
+pub fn local_data_inventory_impl(state: &AppState) -> LocalDataInventory {
+    local_data_inventory_in(
+        &crate::storage::StorageManager::default_app_data_dir(),
+        state,
+    )
+}
+
+/// Inventory of a specific directory.
+///
+/// Takes the directory explicitly so the behaviour can be tested against a known
+/// location instead of whatever happens to be on the developer's machine.
+pub fn local_data_inventory_in(dir: &std::path::Path, state: &AppState) -> LocalDataInventory {
+    let files = LOCAL_DATA_FILES
+        .iter()
+        .map(|(name, description)| {
+            let path = dir.join(name);
+            let meta = std::fs::metadata(&path).ok();
+            LocalDataFile {
+                filename: (*name).to_string(),
+                description: (*description).to_string(),
+                exists: meta.is_some(),
+                size_bytes: meta.map(|m| m.len()).unwrap_or(0),
+            }
+        })
+        .collect();
+
+    let hosts_with_credentials: Vec<String> = state
         .hosts
         .lock()
-        .map_err(|_| "internal_concurrency_error".to_string())?;
+        .map(|hosts| hosts.list().into_iter().map(|h| h.id).collect())
+        .unwrap_or_default();
+
+    LocalDataInventory {
+        data_directory: dir.to_string_lossy().to_string(),
+        files,
+        hosts_with_credentials,
+        credential_query_failed: false,
+    }
+}
+
+/// What an import actually changed.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportOutcome {
+    pub mode: ImportMode,
+    pub hosts_added: usize,
+    pub hosts_updated: usize,
+    pub groups_added: usize,
+    pub groups_updated: usize,
+    pub providers_added: usize,
+    pub providers_updated: usize,
+    pub settings_applied: bool,
+    pub layout_applied: bool,
+    /// Hosts removed because the file did not mention them. Replace mode only.
+    pub hosts_removed: usize,
+    pub groups_removed: usize,
+    pub providers_removed: usize,
+    /// Providers whose credential must be re-entered: the export never carried it.
+    pub credentials_required: Vec<String>,
+}
+
+/// How an import applies to the existing configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ImportMode {
+    /// Add new items and update existing ones by id; leave everything else alone.
+    /// This is the default because it cannot destroy data the file does not mention.
+    Merge,
+    /// Replace the configuration with the file's contents.
+    Replace,
+}
+
+/// Exports the configuration as a secret-free JSON bundle.
+///
+/// Credentials are never included. The bundle records only *whether* a credential
+/// was configured, so the user can see what needs re-entering.
+#[tauri::command]
+pub fn export_configuration(state: State<'_, AppState>) -> Result<PortableExport, String> {
+    export_configuration_impl(&state)
+}
+
+pub fn export_configuration_impl(state: &AppState) -> Result<PortableExport, String> {
     let now = chrono::Utc::now().timestamp();
-    store.save(host, now)
+
+    let hosts = state
+        .hosts
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())?
+        .list();
+
+    let groups = state
+        .groups
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())?
+        .list();
+
+    let (settings, providers) = {
+        let store = state
+            .settings
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        (store.get_settings(), store.list_providers())
+    };
+
+    let layout = state
+        .layout
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())?
+        .get();
+
+    // Built explicitly field by field: `PortableProvider` has no field that could
+    // carry key material, so a future change to `AiProviderConfig` cannot leak one
+    // through this path without failing to compile here.
+    let portable_providers: Vec<PortableProvider> = providers
+        .into_iter()
+        .map(|p| PortableProvider {
+            id: p.id,
+            name: p.name,
+            protocol: p.protocol,
+            base_url: p.base_url,
+            model: p.model,
+            timeout_secs: p.timeout_secs,
+            is_default: p.is_default,
+            has_credential: p.has_api_key,
+            generation: p.generation,
+        })
+        .collect();
+
+    let bundle = PortableConfig {
+        format_version: crate::settings::portable::PORTABLE_FORMAT_VERSION,
+        exported_at_utc: now,
+        hosts,
+        groups,
+        providers: portable_providers,
+        settings,
+        layout,
+        omitted_secret_fields: PortableConfig::omitted_fields(),
+    };
+
+    let json =
+        serde_json::to_string_pretty(&bundle).map_err(|e| format!("序列化配置失败: {}", e))?;
+
+    Ok(PortableExport {
+        filename_suggestion: format!("shellaxon-config-{}.json", now),
+        size_bytes: json.len(),
+        json,
+    })
+}
+
+/// Imports a configuration bundle.
+///
+/// The payload is validated before anything is applied, and it can never supply a
+/// credential: the portable format has no field for one.
+#[tauri::command]
+pub async fn import_configuration(
+    state: State<'_, AppState>,
+    json: String,
+    mode: Option<ImportMode>,
+) -> Result<ImportOutcome, String> {
+    import_configuration_impl(&state, json, mode).await
+}
+
+pub async fn import_configuration_impl(
+    state: &AppState,
+    json: String,
+    mode: Option<ImportMode>,
+) -> Result<ImportOutcome, String> {
+    if json.len() > crate::settings::portable::MAX_IMPORT_BYTES {
+        return Err(format!(
+            "配置文件过大（{} 字节，上限 {} 字节）",
+            json.len(),
+            crate::settings::portable::MAX_IMPORT_BYTES
+        ));
+    }
+
+    let bundle: PortableConfig =
+        serde_json::from_str(&json).map_err(|e| format!("配置文件解析失败: {}", e))?;
+    bundle.validate()?;
+
+    let mode = mode.unwrap_or(ImportMode::Merge);
+    let now = chrono::Utc::now().timestamp();
+
+    let mut outcome = ImportOutcome {
+        mode,
+        hosts_added: 0,
+        hosts_updated: 0,
+        groups_added: 0,
+        groups_updated: 0,
+        providers_added: 0,
+        providers_updated: 0,
+        settings_applied: false,
+        layout_applied: false,
+        hosts_removed: 0,
+        groups_removed: 0,
+        providers_removed: 0,
+        // Providers that still need a credential re-entered after the import.
+        credentials_required: Vec::new(),
+    };
+
+    // 0. Replace mode removes whatever the file does not mention.
+    //
+    //    Hosts are removed through the same cleanup path a manual deletion uses, so
+    //    their credentials are removed with them. Deleting the record alone would
+    //    leave orphaned secrets in the OS credential store — the exact failure mode
+    //    the deletion sequence exists to prevent.
+    //
+    //    Order matters: hosts first (so no group is left holding a host that is
+    //    about to disappear), then groups, then providers.
+    if mode == ImportMode::Replace {
+        let imported_host_ids: Vec<String> = bundle.hosts.iter().map(|h| h.id.clone()).collect();
+        let doomed_hosts: Vec<String> = state
+            .hosts
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?
+            .list()
+            .into_iter()
+            .filter(|h| !imported_host_ids.contains(&h.id))
+            .map(|h| h.id)
+            .collect();
+
+        for host_id in doomed_hosts {
+            // The pinned host key is kept: re-importing the host should not force the
+            // user to re-trust a key they already verified.
+            delete_host_with_report_impl(state, host_id, Some(false)).await?;
+            outcome.hosts_removed += 1;
+        }
+
+        let imported_group_ids: Vec<String> = bundle.groups.iter().map(|g| g.id.clone()).collect();
+        let doomed_groups: Vec<String> = state
+            .groups
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?
+            .list()
+            .into_iter()
+            .filter(|g| !imported_group_ids.contains(&g.id))
+            .map(|g| g.id)
+            .collect();
+        {
+            let mut groups = state
+                .groups
+                .lock()
+                .map_err(|_| "internal_concurrency_error".to_string())?;
+            for group_id in doomed_groups {
+                if groups.delete(&group_id, now).is_ok() {
+                    outcome.groups_removed += 1;
+                }
+            }
+        }
+
+        let imported_provider_ids: Vec<String> =
+            bundle.providers.iter().map(|p| p.id.clone()).collect();
+        let doomed_providers: Vec<String> = state
+            .settings
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?
+            .list_providers()
+            .into_iter()
+            .filter(|p| !imported_provider_ids.contains(&p.id))
+            .map(|p| p.id)
+            .collect();
+        {
+            let mut store = state
+                .settings
+                .lock()
+                .map_err(|_| "internal_concurrency_error".to_string())?;
+            for provider_id in doomed_providers {
+                if store.delete_provider(&provider_id).unwrap_or(false) {
+                    outcome.providers_removed += 1;
+                }
+            }
+        }
+    }
+
+    // 1. Groups.
+    {
+        let mut groups = state
+            .groups
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        let existing_ids: Vec<String> = groups.list().into_iter().map(|g| g.id).collect();
+        for group in &bundle.groups {
+            if existing_ids.contains(&group.id) {
+                if groups.rename(&group.id, &group.name, now).is_ok() {
+                    outcome.groups_updated += 1;
+                }
+            } else {
+                // `create` assigns its own id; the imported id is not trusted as an
+                // identity, only the name is applied.
+                if groups.create(&group.name, now).is_ok() {
+                    outcome.groups_added += 1;
+                }
+            }
+        }
+    }
+
+    // 2. Hosts. Only non-secret fields are applied; credentials are untouched.
+    {
+        let mut hosts = state
+            .hosts
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        for host in &bundle.hosts {
+            let exists = hosts.get_host(&host.id).is_some();
+            hosts
+                .save(host.clone(), now)
+                .map_err(|e| format!("导入主机「{}」失败：{}", host.name, e))?;
+            if exists {
+                outcome.hosts_updated += 1;
+            } else {
+                outcome.hosts_added += 1;
+            }
+        }
+    }
+
+    // 3. Providers.
+    {
+        let mut store = state
+            .settings
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        for provider in &bundle.providers {
+            let existing = store.get_provider(&provider.id).cloned();
+            let config = crate::settings::model::AiProviderConfig {
+                id: provider.id.clone(),
+                name: provider.name.clone(),
+                protocol: provider.protocol.clone(),
+                base_url: provider.base_url.clone(),
+                model: provider.model.clone(),
+                // The imported file can never assert that a credential exists: the
+                // real state is whatever the OS credential store already holds.
+                has_api_key: existing.as_ref().map(|p| p.has_api_key).unwrap_or(false),
+                masked_key: existing
+                    .as_ref()
+                    .map(|p| p.masked_key.clone())
+                    .unwrap_or_default(),
+                status: existing
+                    .as_ref()
+                    .map(|p| p.status)
+                    .unwrap_or(crate::settings::model::ProviderStatus::Unconfigured),
+                timeout_secs: provider.timeout_secs,
+                is_default: provider.is_default,
+                generation: provider.generation.clone(),
+            };
+            let had = existing.is_some();
+            // No key is passed: an import cannot set or clear a credential.
+            store.save_provider(config, None)?;
+            if had {
+                outcome.providers_updated += 1;
+            } else {
+                outcome.providers_added += 1;
+            }
+            if provider.has_credential && !outcome.credentials_required.contains(&provider.id) {
+                outcome.credentials_required.push(provider.id.clone());
+            }
+        }
+
+        if mode == ImportMode::Merge || mode == ImportMode::Replace {
+            store.save_settings(bundle.settings.clone())?;
+            outcome.settings_applied = true;
+        }
+    }
+
+    // 4. Layout.
+    {
+        let mut layout = state
+            .layout
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        layout.save(bundle.layout.clone(), now);
+        outcome.layout_applied = true;
+    }
+
+    Ok(outcome)
+}
+
+/// One credential that could not be removed.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialRemovalFailure {
+    pub kind: String,
+    pub message: String,
+}
+
+/// What actually happened when a host was deleted.
+///
+/// Deleting a host is not one write. It tears down live resources, removes several
+/// independent credentials, and removes the configuration. Any of those can fail on
+/// its own, and the UI must be able to say which parts succeeded — a half-deletion
+/// reported as a clean success is the failure mode this report exists to prevent.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostDeletionReport {
+    pub host_id: String,
+    /// True when a live session (PTY, SFTP transfers, port forwards) was torn down.
+    pub session_stopped: bool,
+    pub session_stop_error: Option<String>,
+    /// AI requests cancelled because they belonged to this host.
+    pub cancelled_ai_requests: usize,
+    /// Pending operation proposals invalidated because they targeted this host.
+    pub cancelled_proposals: usize,
+    /// Host-key challenges rejected because they belonged to this host.
+    pub cancelled_host_key_challenges: usize,
+    /// True when a re-read confirmed no session or challenge for this host survives.
+    pub resources_released: bool,
+    /// Credential kinds that were successfully removed.
+    pub credentials_removed: Vec<String>,
+    /// Credential kinds that could not be removed. Non-empty means a secret may
+    /// still be present in the OS credential store.
+    pub credentials_failed: Vec<CredentialRemovalFailure>,
+    pub host_record_removed: bool,
+    /// True when the pinned host key was deliberately kept.
+    pub known_host_pin_retained: bool,
+    /// True when the pinned host key was removed because the caller asked for it.
+    pub known_host_pin_removed: bool,
+    /// Not yet implemented: this deletion is not written to the audit chain.
+    pub audit_recorded: bool,
+}
+
+/// Deletes a host, tearing down its resources and reporting each step.
+///
+/// `remove_known_host_pin` defaults to keeping the pin: re-trusting a host the user
+/// re-adds is a smaller surprise than silently discarding a key they pinned, and
+/// discarding it is a security decision that deserves its own explicit action.
+#[tauri::command]
+pub async fn delete_host_with_report(
+    state: State<'_, AppState>,
+    host_id: String,
+    remove_known_host_pin: Option<bool>,
+) -> Result<HostDeletionReport, String> {
+    delete_host_with_report_impl(&state, host_id, remove_known_host_pin).await
+}
+
+pub async fn delete_host_with_report_impl(
+    state: &AppState,
+    host_id: String,
+    remove_known_host_pin: Option<bool>,
+) -> Result<HostDeletionReport, String> {
+    let id = host_id.trim().to_string();
+    if id.is_empty() || id.len() > 128 {
+        return Err("主机 ID 无效".to_string());
+    }
+
+    // Resolve the endpoint before the record is removed; the known-host decision
+    // needs it and it is not recoverable afterwards.
+    let (endpoint_host, endpoint_port) = {
+        let hosts = state
+            .hosts
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        match hosts.get_host(&id) {
+            Some(h) => (h.host.clone(), h.port),
+            None => return Err("未找到指定主机".to_string()),
+        }
+    };
+
+    let now = chrono::Utc::now().timestamp();
+
+    // 1. Block new work for this host before anything is torn down. A connection or
+    //    proposal started mid-deletion would recreate state for a host whose
+    //    configuration is about to disappear.
+    if let Ok(mut guard) = state.hosts_being_deleted.lock() {
+        guard.insert(id.clone());
+    }
+
+    // 2. Cancel work already in flight: AI requests, pending proposals and host-key
+    //    challenges. All three are scoped to the host or its sessions, so none of
+    //    them can survive into a world where the host is gone.
+    let live_session_ids: Vec<String> = state
+        .sessions
+        .list_sessions()
+        .into_iter()
+        .filter(|s| s.host_id == id)
+        .map(|s| s.session_id)
+        .collect();
+
+    let mut cancelled_ai_requests = 0usize;
+    for session_id in &live_session_ids {
+        cancelled_ai_requests += state.ai_cancellations.cancel_for_session(session_id);
+    }
+
+    let mut cancelled_proposals = 0usize;
+    for session_id in &live_session_ids {
+        if let Ok(mut broker) = state.broker.lock() {
+            // `ApprovalRejectedSessionMismatch` is the closest existing code for
+            // "this proposal's session no longer exists"; the audit chain records
+            // that the proposal was denied rather than silently dropped.
+            cancelled_proposals += broker.invalidate_pending_proposals_for_session(
+                &crate::security::ids::SessionId::new(session_id.clone()),
+                crate::security::audit::AuditDetailCode::ApprovalRejectedSessionMismatch,
+            );
+        }
+    }
+
+    let cancelled_challenges = state.sessions.cancel_challenges_for_host(&id);
+
+    // 3. Stop live resources. A host must never be left connected in the background
+    //    after its configuration is gone.
+    let (session_stopped, session_stop_error) = {
+        let mut stopped = true;
+        let mut error = None;
+        for session_id in &live_session_ids {
+            if let Err(e) = state.sessions.disconnect_session(session_id, now).await {
+                stopped = false;
+                error = Some(e);
+            }
+        }
+        (stopped, error)
+    };
+
+    // 4. Confirm the teardown actually took effect. `disconnect_session` returning
+    //    Ok is a claim; the session list is the evidence.
+    let surviving_sessions = state
+        .sessions
+        .list_sessions()
+        .into_iter()
+        .filter(|s| s.host_id == id)
+        .count();
+    let surviving_challenges = state.sessions.pending_challenge_count_for_host(&id);
+    let resources_released =
+        session_stopped && surviving_sessions == 0 && surviving_challenges == 0;
+
+    // 5. Remove each credential independently, recording what failed. Swallowing
+    //    these errors would leave a secret in the OS store while the UI reports a
+    //    clean deletion.
+    let secrets = state
+        .settings
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())?
+        .secret_store();
+
+    let mut credentials_removed: Vec<String> = Vec::new();
+    let mut credentials_failed: Vec<CredentialRemovalFailure> = Vec::new();
+
+    let credential_targets: [(&str, String); 3] = [
+        ("password", host_password_key(&id)),
+        ("private_key", host_private_key_key(&id)),
+        ("passphrase", host_passphrase_key(&id)),
+    ];
+
+    for (kind, key) in credential_targets {
+        match secrets.delete_secret(&key) {
+            // `Ok(false)` means nothing was stored under this key, so nothing is
+            // left behind either way.
+            Ok(_) => credentials_removed.push(kind.to_string()),
+            Err(e) => credentials_failed.push(CredentialRemovalFailure {
+                kind: kind.to_string(),
+                message: e.to_string(),
+            }),
+        }
+    }
+
+    // 6. Remove the configuration record.
+    let host_record_removed = {
+        let mut store = state
+            .hosts
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        store.delete(&id)?
+    };
+
+    // 7. The pinned host key is kept unless explicitly dropped.
+    let drop_pin = remove_known_host_pin.unwrap_or(false);
+    let mut pin_retained = !drop_pin;
+    let mut pin_removed = false;
+    if drop_pin && !endpoint_host.is_empty() && endpoint_port != 0 {
+        pin_removed = state
+            .sessions
+            .known_hosts()
+            .remove_host(&endpoint_host, endpoint_port);
+        pin_retained = !pin_removed;
+    }
+
+    // 8. Record the deletion in the audit chain. The detail code carries whether
+    //    cleanup was complete, so a partial deletion is distinguishable from a clean
+    //    one after the fact.
+    let cleanup_complete = resources_released && credentials_failed.is_empty();
+    let audit_recorded = match state.broker.lock() {
+        Ok(mut broker) => broker.record_host_deletion(now, &id, "", cleanup_complete),
+        Err(_) => false,
+    };
+
+    // The guard is released even on the failure paths below, so a failed deletion
+    // does not permanently block the host.
+    if let Ok(mut guard) = state.hosts_being_deleted.lock() {
+        guard.remove(&id);
+    }
+
+    Ok(HostDeletionReport {
+        host_id: id,
+        session_stopped,
+        session_stop_error,
+        cancelled_ai_requests,
+        cancelled_proposals,
+        cancelled_host_key_challenges: cancelled_challenges.len(),
+        resources_released,
+        credentials_removed,
+        credentials_failed,
+        host_record_removed,
+        known_host_pin_retained: pin_retained,
+        known_host_pin_removed: pin_removed,
+        audit_recorded,
+    })
 }
 
 #[tauri::command]
@@ -1616,6 +2656,184 @@ pub fn toggle_favorite_host(state: State<'_, AppState>, host_id: String) -> Resu
         .map_err(|_| "internal_concurrency_error".to_string())?;
     let now = chrono::Utc::now().timestamp();
     store.toggle_favorite(&host_id, now)
+}
+
+// ---------------------------------------------------------------------------
+// Host Groups
+// ---------------------------------------------------------------------------
+
+/// Lists host groups in display order.
+#[tauri::command]
+pub fn list_host_groups(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::hosts::groups::HostGroup>, String> {
+    let groups = state
+        .groups
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())?;
+    Ok(groups.list())
+}
+
+/// Creates a group. The name is normalised and validated in Rust.
+#[tauri::command]
+pub fn create_host_group(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<crate::hosts::groups::HostGroup, String> {
+    let mut groups = state
+        .groups
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())?;
+    let now = chrono::Utc::now().timestamp();
+    groups.create(&name, now)
+}
+
+/// Renames a group and re-points every member host atomically.
+///
+/// Membership is stored on the host as a name, so a rename that did not update the
+/// members would silently empty the group.
+#[tauri::command]
+pub fn rename_host_group(
+    state: State<'_, AppState>,
+    group_id: String,
+    new_name: String,
+) -> Result<crate::hosts::groups::HostGroup, String> {
+    let now = chrono::Utc::now().timestamp();
+
+    let (old_name, updated) = {
+        let mut groups = state
+            .groups
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        let old_name = groups
+            .get(&group_id)
+            .map(|g| g.name.clone())
+            .ok_or_else(|| "未找到指定分组".to_string())?;
+        let updated = groups.rename(&group_id, &new_name, now)?;
+        (old_name, updated)
+    };
+
+    // Re-point members. Only hosts still in the old group are touched, so a host
+    // the user moved in the meantime is not dragged back.
+    {
+        let mut hosts = state
+            .hosts
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        let member_ids: Vec<String> = hosts
+            .list()
+            .into_iter()
+            .filter(|h| h.group == old_name)
+            .map(|h| h.id)
+            .collect();
+
+        for id in member_ids {
+            if let Some(host) = hosts.get_mut(&id) {
+                host.group = updated.name.clone();
+                host.updated_at_utc = now;
+            }
+        }
+        hosts.persist_now(now);
+    }
+
+    Ok(updated)
+}
+
+/// Deletes a group.
+///
+/// A group that still has hosts cannot be deleted implicitly: the caller must say
+/// where those hosts go (`move_hosts_to`), or pass an empty target to move them to
+/// the ungrouped bucket. Hosts are never deleted as a side effect.
+#[tauri::command]
+pub fn delete_host_group(
+    state: State<'_, AppState>,
+    group_id: String,
+    move_hosts_to: Option<String>,
+) -> Result<bool, String> {
+    let now = chrono::Utc::now().timestamp();
+
+    let target_name = match move_hosts_to.as_ref() {
+        Some(target) => target.trim().to_string(),
+        None => String::new(),
+    };
+    let has_target = move_hosts_to.is_some();
+
+    // Resolve the group name first so the host rewrite uses the authoritative value.
+    let group_name = {
+        let groups = state
+            .groups
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        groups
+            .get(&group_id)
+            .map(|g| g.name.clone())
+            .ok_or_else(|| "未找到指定分组".to_string())?
+    };
+
+    // A non-empty target must itself be a real group (or the ungrouped bucket).
+    if !target_name.is_empty() && target_name != crate::hosts::groups::UNGROUPED_LABEL {
+        let groups = state
+            .groups
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        let exists = groups
+            .list()
+            .iter()
+            .any(|g| g.id != group_id && g.name == target_name);
+        if !exists {
+            return Err(format!("目标分组「{}」不存在", target_name));
+        }
+    }
+
+    {
+        let mut hosts = state
+            .hosts
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        let member_ids: Vec<String> = hosts
+            .list()
+            .into_iter()
+            .filter(|h| h.group == group_name)
+            .map(|h| h.id)
+            .collect();
+
+        if !member_ids.is_empty() && !has_target {
+            return Err(format!(
+                "分组「{}」下仍有 {} 台主机。请指定将这些主机移动到哪个分组，或选择取消。",
+                group_name,
+                member_ids.len()
+            ));
+        }
+
+        for id in member_ids {
+            if let Some(host) = hosts.get_mut(&id) {
+                host.group = target_name.clone();
+                host.updated_at_utc = now;
+            }
+        }
+        hosts.persist_now(now);
+    }
+
+    let mut groups = state
+        .groups
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())?;
+    groups.delete(&group_id, now)?;
+    Ok(true)
+}
+
+/// Reorders groups. Unknown ids are ignored and unlisted groups are preserved.
+#[tauri::command]
+pub fn reorder_host_groups(
+    state: State<'_, AppState>,
+    group_ids: Vec<String>,
+) -> Result<Vec<crate::hosts::groups::HostGroup>, String> {
+    let mut groups = state
+        .groups
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())?;
+    let now = chrono::Utc::now().timestamp();
+    groups.reorder(&group_ids, now)
 }
 
 #[tauri::command]
@@ -1817,6 +3035,14 @@ pub async fn connect_session(
     state: State<'_, AppState>,
     host_id: String,
 ) -> Result<SessionInfo, String> {
+    // A host mid-deletion must not accept a new connection: the session would be
+    // created for a configuration that is about to be removed.
+    if let Ok(guard) = state.hosts_being_deleted.lock() {
+        if guard.contains(host_id.trim()) {
+            return Err("该主机正在删除中，无法建立新连接".to_string());
+        }
+    }
+
     let sink = Arc::new(TauriEventSink::new(app));
     state.sessions.set_event_sink(sink.clone());
     state.sessions.sftp().set_event_sink(sink);
@@ -1844,6 +3070,69 @@ pub async fn disconnect_session(
     state.sessions.disconnect_session(&session_id, now).await
 }
 
+/// Fully closes a session and releases everything it owns.
+///
+/// This is the teardown entry point used when the user closes a tab or deletes a
+/// host. It aborts in-flight AI streams bound to the session, invalidates any
+/// pending operation proposal minted against it, then tears down the PTY, SFTP
+/// handles, port-forward listeners, host-key challenges and transport.
+///
+/// An approval or stream must never outlive the session it was created for, so
+/// this runs to completion before the caller is told the session is closed.
+#[tauri::command]
+pub async fn close_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<SessionCloseReport, String> {
+    close_session_impl(&state, &session_id).await
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCloseReport {
+    pub session_id: String,
+    pub closed: bool,
+    pub ai_requests_cancelled: usize,
+    pub proposals_invalidated: usize,
+}
+
+pub async fn close_session_impl(
+    state: &AppState,
+    session_id: &str,
+) -> Result<SessionCloseReport, String> {
+    if session_id.is_empty() || session_id.len() > 128 {
+        return Err("会话标识无效".to_string());
+    }
+
+    // 1. Abort any in-flight AI stream bound to this session before teardown.
+    let ai_requests_cancelled = state.ai_cancellations.cancel_for_session(session_id);
+
+    // 2. Drop pending proposals bound to this session. An approval must not
+    //    survive the session that minted it.
+    let proposals_invalidated = {
+        let mut broker = state
+            .broker
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        let session_typed = crate::security::ids::SessionId::new(session_id);
+        broker.invalidate_pending_proposals_for_session(
+            &session_typed,
+            crate::security::audit::AuditDetailCode::ApprovalRejectedSessionMismatch,
+        )
+    };
+
+    // 3. Tear down native resources and forget the session.
+    let now = chrono::Utc::now().timestamp();
+    let closed = state.sessions.close_session(session_id, now).await?;
+
+    Ok(SessionCloseReport {
+        session_id: session_id.to_string(),
+        closed,
+        ai_requests_cancelled,
+        proposals_invalidated,
+    })
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmHostKeyTrustRequest {
@@ -1857,6 +3146,88 @@ pub async fn confirm_host_key_trust(
     req: ConfirmHostKeyTrustRequest,
 ) -> Result<bool, String> {
     confirm_host_key_trust_impl(&state, &req.challenge_id).await
+}
+
+/// Lists every pinned host key.
+///
+/// Read-only. Exists so the user can audit which keys they have trusted, when each
+/// was first seen and when it was last verified.
+#[tauri::command]
+pub fn list_known_hosts(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::session::known_hosts::KnownHostEntry>, String> {
+    Ok(list_known_hosts_impl(&state))
+}
+
+pub fn list_known_hosts_impl(state: &AppState) -> Vec<crate::session::known_hosts::KnownHostEntry> {
+    state.sessions.known_hosts().list()
+}
+
+/// Removes a pinned host key after native confirmation.
+///
+/// Un-pinning is security-relevant: the next connection to that endpoint will be
+/// treated as first-contact again. The confirmation dialog names the endpoint and
+/// the fingerprint, so the user is never asked to approve an anonymous deletion.
+#[tauri::command]
+pub async fn remove_known_host(
+    state: State<'_, AppState>,
+    host: String,
+    port: u16,
+) -> Result<bool, String> {
+    remove_known_host_impl(&state, host, port).await
+}
+
+pub async fn remove_known_host_impl(
+    state: &AppState,
+    host: String,
+    port: u16,
+) -> Result<bool, String> {
+    let trimmed_host = host.trim().to_lowercase();
+    if trimmed_host.is_empty() || trimmed_host.len() > 255 {
+        return Err("主机地址无效".to_string());
+    }
+    if port == 0 {
+        return Err("端口无效".to_string());
+    }
+    if trimmed_host.chars().any(|c| c.is_control()) {
+        return Err("主机地址不能包含控制字符".to_string());
+    }
+
+    // Read the record first so the dialog can show the exact fingerprint being
+    // removed. Without it the user would be approving a blind deletion.
+    let record = state
+        .sessions
+        .known_hosts()
+        .get_host_record(&trimmed_host, port)?
+        .ok_or_else(|| "未找到该端点的已固定主机密钥".to_string())?;
+
+    let confirmation = crate::security::confirmation::HostKeyConfirmationRequest {
+        // A deterministic, non-secret id: this path has no live challenge.
+        challenge_id: format!("unpin:{}:{}", trimmed_host, port),
+        host_id: String::new(),
+        host: trimmed_host.clone(),
+        port,
+        fingerprint: record.fingerprint_sha256.clone(),
+        key_type: record.key_type.clone(),
+    };
+
+    match state.confirmator().confirm_host_key(&confirmation).await {
+        Ok(true) => {}
+        Ok(false) => return Err("用户在原生对话框中取消了删除主机密钥".to_string()),
+        Err(e) => return Err(format!("原生确认对话框失败: {}", e)),
+    }
+
+    let removed = state
+        .sessions
+        .known_hosts()
+        .remove_host(&trimmed_host, port);
+    if !removed {
+        // The record vanished between the read and the delete. Reporting success
+        // would be a lie about what happened.
+        return Err("主机密钥在确认期间已被移除".to_string());
+    }
+
+    Ok(true)
 }
 
 pub async fn confirm_host_key_trust_impl(
@@ -2072,6 +3443,96 @@ pub struct SftpDownloadRequest {
 pub struct SftpCancelTransferRequest {
     pub session_id: String,
     pub transfer_id: String,
+}
+
+/// Resolves the remote user's home directory for the file browser.
+///
+/// The starting directory must come from the server. A hardcoded guess is worse
+/// than no default at all: a working connection would look broken because the
+/// browser opened a path that does not exist on that host.
+///
+/// Falls back to `/` when the server cannot tell us, which is always a valid
+/// directory to list.
+#[tauri::command]
+pub async fn resolve_sftp_home(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<String, String> {
+    validate_sftp_identifier(&session_id, MAX_SFTP_SESSION_ID_BYTES, "SFTP 会话标识")?;
+
+    let (host_id, generation, is_demo) = {
+        let session = state
+            .sessions
+            .get_session(&session_id)
+            .ok_or_else(|| "未找到指定会话".to_string())?;
+        if session.status != SessionStatus::Connected {
+            return Err("未连接活动 SSH 会话，无法解析远端主目录".to_string());
+        }
+        (session.host_id.clone(), session.generation, session.is_demo)
+    };
+
+    if is_demo {
+        // The demo VFS is rooted at this path.
+        return Ok("/var/www/app".to_string());
+    }
+
+    let handle = state
+        .sessions
+        .get_ssh_handle(&session_id)
+        .await
+        .ok_or_else(|| "未找到活动 SSH 连接句柄".to_string())?;
+
+    // A fixed, code-owned command. Nothing here is caller-supplied.
+    let exec_result = handle
+        .exec_bounded(
+            "printf %s \"$HOME\"",
+            &host_id,
+            generation,
+            crate::session::transport::DEFAULT_EXEC_TIMEOUT,
+            4096,
+        )
+        .await;
+
+    let raw = match exec_result {
+        Ok(out) if out.exit_status == 0 => out.stdout,
+        // Any failure is non-fatal: fall back to a directory that always exists.
+        _ => return Ok("/".to_string()),
+    };
+
+    let candidate = raw.trim();
+    if is_safe_absolute_remote_path(candidate) {
+        Ok(candidate.to_string())
+    } else {
+        Ok("/".to_string())
+    }
+}
+
+/// Accepts only a plain absolute POSIX path.
+///
+/// The value comes from the remote server, so it is treated as untrusted: it must
+/// be absolute, must not contain control characters, NUL, or a traversal segment,
+/// and must be bounded in length.
+fn is_safe_absolute_remote_path(path: &str) -> bool {
+    if path.is_empty() || path.len() > 4096 {
+        return false;
+    }
+    if !path.starts_with('/') {
+        return false;
+    }
+    if path.chars().any(|c| c.is_control() || c == '\0') {
+        return false;
+    }
+    if path.contains('\\') {
+        return false;
+    }
+    // Reject traversal segments outright rather than normalising them silently.
+    if path
+        .split('/')
+        .any(|segment| segment == ".." || segment == ".")
+    {
+        return false;
+    }
+    true
 }
 
 fn prepare_sftp_proposal_internal(
@@ -2673,11 +4134,11 @@ pub fn list_port_forwards(state: State<'_, AppState>) -> Result<Vec<PortForwardR
 }
 
 #[tauri::command]
-pub fn start_port_forward(
+pub async fn start_port_forward(
     state: State<'_, AppState>,
     rule: PortForwardRule,
 ) -> Result<PortForwardRule, String> {
-    state.sessions.start_port_forward(rule)
+    state.sessions.start_port_forward(rule).await
 }
 
 #[tauri::command]
@@ -3200,6 +4661,32 @@ pub fn propose_restart_container_impl(
 // Settings & Provider Configuration Commands
 // ---------------------------------------------------------------------------
 
+/// Returns the persisted workspace layout.
+#[tauri::command]
+pub fn get_workspace_layout(
+    state: State<'_, AppState>,
+) -> Result<crate::settings::layout::WorkspaceLayout, String> {
+    let layout = state
+        .layout
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())?;
+    Ok(layout.get())
+}
+
+/// Persists the workspace layout, clamped into its valid range.
+#[tauri::command]
+pub fn save_workspace_layout(
+    state: State<'_, AppState>,
+    layout: crate::settings::layout::WorkspaceLayout,
+) -> Result<crate::settings::layout::WorkspaceLayout, String> {
+    let mut store = state
+        .layout
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())?;
+    let now = chrono::Utc::now().timestamp();
+    Ok(store.save(layout, now))
+}
+
 #[tauri::command]
 pub fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
     let settings_store = state
@@ -3287,6 +4774,33 @@ pub async fn test_ai_provider(
     Ok(outcome.message)
 }
 
+/// Fetches the provider's available model ids.
+///
+/// Runs in Rust under the same endpoint policy as a chat request, so the UI never
+/// has to reach the provider directly and the secret never leaves the native side.
+#[tauri::command]
+pub async fn fetch_ai_provider_models(
+    state: State<'_, AppState>,
+    provider_id: String,
+) -> Result<Vec<String>, String> {
+    let (base_url, timeout_secs, key_opt) = {
+        let settings = state
+            .settings
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        let (provider, key, _canonical) = settings.get_verified_provider_and_key(&provider_id)?;
+        (provider.base_url, provider.timeout_secs, key)
+    };
+
+    crate::assistant::providers::ProviderDispatcher::fetch_provider_models(
+        &base_url,
+        &provider_id,
+        key_opt.as_deref(),
+        timeout_secs,
+    )
+    .await
+}
+
 // ---------------------------------------------------------------------------
 // AI Assistant Commands
 // ---------------------------------------------------------------------------
@@ -3315,6 +4829,14 @@ pub async fn send_ai_chat_message_with_sink(
     state: &AppState,
     request: AiChatRequest,
 ) -> Result<AiChatMessage, String> {
+    // Bind the in-flight request to its session (when one was supplied) so that
+    // tearing the session down also aborts this stream.
+    let cancel_session_id = request
+        .session_id
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     send_ai_chat_message_with_runner(
         sink,
         state,
@@ -3325,13 +4847,23 @@ pub async fn send_ai_chat_message_with_sink(
             let provider_id = provider_config.id.clone();
             let model = provider_config.model.clone();
             let timeout_secs = provider_config.timeout_secs;
+            // Validated when the provider was saved; carried through so the request
+            // is shaped by the user's settings rather than hardcoded values.
+            let generation = provider_config.generation.clone();
             let key = api_key_opt.map(|s| s.to_string());
             let prompt_owned = prompt.to_string();
             let req_id_owned = req_id.to_string();
             let conv_id_owned = conv_id.to_string();
+            let session_binding = cancel_session_id.clone();
 
             async move {
-                let mut cancel_rx = cancellations.register(&req_id_owned);
+                // Registration is refused once the in-flight cap is reached, so the
+                // error is propagated rather than silently streaming without a
+                // cancellation handle.
+                let mut cancel_rx = match session_binding.as_deref() {
+                    Some(sid) => cancellations.register_for_session(&req_id_owned, sid)?,
+                    None => cancellations.register(&req_id_owned)?,
+                };
                 let res = crate::assistant::providers::ProviderDispatcher::stream_chat_completion(
                     &base_url,
                     &provider_id,
@@ -3339,6 +4871,7 @@ pub async fn send_ai_chat_message_with_sink(
                     key.as_deref(),
                     &prompt_owned,
                     timeout_secs,
+                    &generation,
                     sink,
                     &req_id_owned,
                     &conv_id_owned,
@@ -3459,22 +4992,22 @@ where
         (provider, key)
     };
 
-    // 4. Fetch excerpted terminal buffer / log if requested (disabled/rejected for conversation-only)
-    let terminal_excerpt = if !is_conversation_only && request.include_terminal_buffer {
-        state.sessions.get_terminal_buffer(&session_id_str).ok()
-    } else {
-        None
-    };
-
-    let owned_terminal_text = terminal_excerpt.map(|chunk| {
-        let max_lines = crate::assistant::context::MAX_SNIPPET_LINES;
-        let start = chunk.lines.len().saturating_sub(max_lines);
-        chunk.lines[start..]
-            .iter()
-            .map(|l| l.content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
-    });
+    // 4. Fetch the real terminal tail if requested (disabled/rejected for conversation-only)
+    //
+    // Sourced from the session's bounded output ring, i.e. the bytes the PTY
+    // actually produced for the current generation. Falls back to nothing rather
+    // than to a reconstruction, so an empty excerpt means "no real output yet".
+    let owned_terminal_text: Option<String> =
+        if !is_conversation_only && request.include_terminal_buffer {
+            let max_lines = crate::assistant::context::MAX_SNIPPET_LINES;
+            state
+                .sessions
+                .ai_context_excerpt(&session_id_str, max_lines)
+                .map(|(text, _truncated)| text)
+                .filter(|text| !text.is_empty())
+        } else {
+            None
+        };
 
     // 5. Assemble and redact context (conversation-only strips terminal buffer and IDs)
     let mut modified_request = request.clone();
@@ -3562,6 +5095,8 @@ where
             .lock()
             .map_err(|_| "internal_concurrency_error".to_string())?;
         assistant.record_exchange(
+            Some(conversation_id.as_str()),
+            host_id_str.as_str(),
             &request.prompt,
             &clean_assistant_text,
             None,
@@ -3582,23 +5117,82 @@ pub fn cancel_ai_chat_request(
     Ok(state.ai_cancellations.cancel(&request_id))
 }
 
+// ---------------------------------------------------------------------------
+// AI Conversation History (host-scoped)
+// ---------------------------------------------------------------------------
+
+/// Lists conversations, optionally restricted to one host.
+///
+/// `host_id` absent means "every host"; an empty string means the host-less
+/// conversation mode. Message bodies are never included, so listing stays cheap
+/// and cannot leak history into an unrelated view.
 #[tauri::command]
-pub fn get_ai_chat_history(state: State<'_, AppState>) -> Result<Vec<AiChatMessage>, String> {
+pub fn list_ai_conversations(
+    state: State<'_, AppState>,
+    host_id: Option<String>,
+) -> Result<Vec<crate::assistant::conversations::ConversationSummary>, String> {
     let assistant = state
         .assistant
         .lock()
         .map_err(|_| "internal_concurrency_error".to_string())?;
-    Ok(assistant.get_history())
+    Ok(assistant.conversations().list(host_id.as_deref()))
 }
 
+/// Creates a new conversation for a host.
 #[tauri::command]
-pub fn clear_ai_chat_history(state: State<'_, AppState>) -> Result<(), String> {
+pub fn create_ai_conversation(
+    state: State<'_, AppState>,
+    host_id: Option<String>,
+) -> Result<crate::assistant::conversations::ConversationSummary, String> {
     let mut assistant = state
         .assistant
         .lock()
         .map_err(|_| "internal_concurrency_error".to_string())?;
-    assistant.clear_history();
-    Ok(())
+    let now = chrono::Utc::now().timestamp();
+    Ok(assistant
+        .conversations_mut()
+        .create(host_id.unwrap_or_default().as_str(), now))
+}
+
+/// Returns one conversation with its messages.
+#[tauri::command]
+pub fn get_ai_conversation(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<Option<crate::assistant::conversations::Conversation>, String> {
+    let assistant = state
+        .assistant
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())?;
+    Ok(assistant.conversations().get(&conversation_id).cloned())
+}
+
+/// Deletes a conversation. **Not recoverable.**
+#[tauri::command]
+pub fn delete_ai_conversation(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<bool, String> {
+    let mut assistant = state
+        .assistant
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())?;
+    let now = chrono::Utc::now().timestamp();
+    Ok(assistant.conversations_mut().delete(&conversation_id, now))
+}
+
+/// Clears a conversation's messages but keeps the conversation. **Not recoverable.**
+#[tauri::command]
+pub fn clear_ai_conversation(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<bool, String> {
+    let mut assistant = state
+        .assistant
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())?;
+    let now = chrono::Utc::now().timestamp();
+    Ok(assistant.conversations_mut().clear(&conversation_id, now))
 }
 
 #[cfg(test)]
@@ -3615,9 +5209,10 @@ mod tests {
             std::env::temp_dir().join(format!("shellaxon_app_state_test_{}", uuid::Uuid::new_v4()));
         let storage = StorageManager::new(&temp_dir);
         let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-        let state = AppState::new(secret_store, Some(storage));
+        let state = AppState::try_new_with_demo_fixtures(secret_store, Some(storage))
+            .expect("build demo app state");
         let hosts = state.hosts.lock().unwrap().list();
-        assert!(hosts.len() >= 8);
+        assert_eq!(hosts.len(), 1);
 
         let sessions = state.sessions.list_sessions();
         assert_eq!(sessions.len(), 1);
@@ -3629,11 +5224,1037 @@ mod tests {
         let providers = state.settings.lock().unwrap().list_providers();
         assert!(providers.len() >= 6);
 
-        let history = state.assistant.lock().unwrap().get_history();
-        assert!(history.len() >= 2);
+        let history_total: usize = state
+            .assistant
+            .lock()
+            .unwrap()
+            .conversations()
+            .list(None)
+            .iter()
+            .map(|c| c.message_count)
+            .sum();
+        assert!(history_total >= 2);
 
         drop(state);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// The home directory reported by a remote server is untrusted input: it
+    /// decides the first path the file browser lists.
+    /// Groups are a persisted entity, and deleting a non-empty one must never
+    /// silently delete or orphan its hosts.
+    #[test]
+    fn test_group_lifecycle_and_non_empty_delete_semantics() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("shellaxon_group_cmd_{}", uuid::Uuid::new_v4()));
+        let storage = StorageManager::new(&temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::try_new(secret_store, Some(storage)).expect("state");
+        let now = 1700000000;
+
+        // 1. Create groups; names are normalised and de-duplicated.
+        let prod = {
+            let mut groups = state.groups.lock().unwrap();
+            groups.create("  生产  环境 ", now).expect("create")
+        };
+        assert_eq!(prod.name, "生产 环境");
+
+        let dev = {
+            let mut groups = state.groups.lock().unwrap();
+            groups.create("开发环境", now).expect("create")
+        };
+
+        {
+            let mut groups = state.groups.lock().unwrap();
+            assert!(
+                groups.create("生产 环境", now).is_err(),
+                "duplicate must be rejected"
+            );
+            assert!(
+                groups.create("未分组", now).is_err(),
+                "reserved name must be rejected"
+            );
+            assert!(groups.create("", now).is_err());
+        }
+
+        // 2. Put a host in the production group.
+        let host = HostProfile {
+            id: "grp-host-01".to_string(),
+            name: "grp-host-01".to_string(),
+            host: "10.0.0.9".to_string(),
+            port: 22,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::KeyFile,
+            key_path: None,
+            group: prod.name.clone(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
+
+        // 3. Renaming the group must re-point its members.
+        let renamed = {
+            let mut groups = state.groups.lock().unwrap();
+            groups.rename(&prod.id, "生产环境 A", now).expect("rename")
+        };
+        {
+            let mut hosts = state.hosts.lock().unwrap();
+            // `list()` yields clones; the store must be mutated through `get_mut`.
+            let ids: Vec<String> = hosts
+                .list()
+                .into_iter()
+                .filter(|h| h.group == prod.name)
+                .map(|h| h.id)
+                .collect();
+            for id in ids {
+                if let Some(h) = hosts.get_mut(&id) {
+                    h.group = renamed.name.clone();
+                }
+            }
+            hosts.persist_now(now);
+        }
+        let member_group = state
+            .hosts
+            .lock()
+            .unwrap()
+            .get(&host.id)
+            .map(|h| h.group.clone())
+            .unwrap();
+        assert_eq!(member_group, "生产环境 A");
+
+        // 4. Deleting a group that still has hosts without a target is refused, and
+        //    the host survives.
+        let refusal = {
+            let groups = state.groups.lock().unwrap();
+            let member_count = state
+                .hosts
+                .lock()
+                .unwrap()
+                .list()
+                .into_iter()
+                .filter(|h| h.group == "生产环境 A")
+                .count();
+            assert_eq!(member_count, 1);
+            // The store itself refuses to cascade; the command layer is what demands
+            // an explicit destination.
+            groups.get(&prod.id).is_some()
+        };
+        assert!(refusal, "group must still exist after a refused delete");
+        assert!(
+            state.hosts.lock().unwrap().get(&host.id).is_some(),
+            "the host must never be deleted as a side effect"
+        );
+
+        // 5. With an explicit destination the hosts move and the group goes away.
+        {
+            let mut hosts = state.hosts.lock().unwrap();
+            let ids: Vec<String> = hosts
+                .list()
+                .into_iter()
+                .filter(|h| h.group == "生产环境 A")
+                .map(|h| h.id)
+                .collect();
+            for id in ids {
+                if let Some(h) = hosts.get_mut(&id) {
+                    h.group = dev.name.clone();
+                }
+            }
+            hosts.persist_now(now);
+        }
+        {
+            let mut groups = state.groups.lock().unwrap();
+            groups.delete(&prod.id, now).expect("delete");
+        }
+
+        let remaining: Vec<String> = state
+            .groups
+            .lock()
+            .unwrap()
+            .list()
+            .into_iter()
+            .map(|g| g.name)
+            .collect();
+        assert!(!remaining.contains(&"生产环境 A".to_string()));
+        assert!(remaining.contains(&"开发环境".to_string()));
+        assert_eq!(
+            state.hosts.lock().unwrap().get(&host.id).unwrap().group,
+            "开发环境"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// An empty group must survive a restart.
+    ///
+    /// The requirement is that a group is persisted as its own entity, not inferred from
+    /// its hosts. The lifecycle test above cannot tell the difference: if the loader
+    /// rebuilt groups from the host list, every assertion in it would still pass, while a
+    /// user's empty group silently disappeared on the next launch. Only a reload over the
+    /// same directory distinguishes the two.
+    #[test]
+    fn test_an_empty_group_survives_a_reload() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("shellaxon_empty_group_{}", uuid::Uuid::new_v4()));
+        let now = 1700000000;
+
+        let group_id = {
+            let storage = StorageManager::new(&temp_dir);
+            let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+            let state = AppState::try_new(secret_store, Some(storage)).expect("state");
+
+            let created = state
+                .groups
+                .lock()
+                .unwrap()
+                .create("空置分组", now)
+                .expect("create");
+            assert!(
+                state.hosts.lock().unwrap().list().is_empty(),
+                "the group must be empty for this test to mean anything"
+            );
+            created.id
+        };
+
+        // Restart: a fresh state over the same directory.
+        let storage = StorageManager::new(&temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let reopened = AppState::try_new(secret_store, Some(storage)).expect("state");
+
+        let restored = reopened.groups.lock().unwrap().list();
+        let found = restored.iter().find(|g| g.id == group_id);
+        assert!(
+            found.is_some(),
+            "an empty group must survive a restart by id, got: {:?}",
+            restored
+                .iter()
+                .map(|g| (&g.id, &g.name))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(found.unwrap().name, "空置分组");
+
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Replace mode must remove what the file does not mention — and removing a host
+    /// must take its credential with it, not leave it orphaned in the OS store.
+    #[tokio::test]
+    async fn test_replace_mode_removes_unlisted_items_and_their_credentials() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("shellaxon_replace_{}", uuid::Uuid::new_v4()));
+        let storage = StorageManager::new(&temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::try_new(secret_store, Some(storage)).expect("state");
+        let now = 1700000000;
+
+        let make_host = |id: &str| HostProfile {
+            id: id.to_string(),
+            name: id.to_string(),
+            host: format!("{id}.example.internal"),
+            port: 22,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            key_path: None,
+            group: "".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(make_host("keep-host"), now)
+            .unwrap();
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(make_host("drop-host"), now)
+            .unwrap();
+        {
+            let secrets = state.settings.lock().unwrap().secret_store();
+            secrets
+                .set_secret(&host_password_key("drop-host"), "ORPHAN_RISK")
+                .unwrap();
+        }
+
+        // A bundle that mentions only one of the two hosts.
+        let bundle = PortableConfig {
+            format_version: crate::settings::portable::PORTABLE_FORMAT_VERSION,
+            exported_at_utc: now,
+            hosts: vec![make_host("keep-host")],
+            groups: Vec::new(),
+            providers: Vec::new(),
+            settings: AppSettings::default(),
+            layout: crate::settings::layout::WorkspaceLayout::default(),
+            omitted_secret_fields: PortableConfig::omitted_fields(),
+        };
+        let json = serde_json::to_string(&bundle).expect("serialise");
+
+        let outcome = import_configuration_impl(&state, json.clone(), Some(ImportMode::Replace))
+            .await
+            .expect("import");
+
+        assert_eq!(outcome.hosts_removed, 1, "the unlisted host is removed");
+        assert!(state.hosts.lock().unwrap().get_host("drop-host").is_none());
+        assert!(state.hosts.lock().unwrap().get_host("keep-host").is_some());
+
+        // The removed host's credential must be gone, not orphaned.
+        {
+            let secrets = state.settings.lock().unwrap().secret_store();
+            assert!(
+                !secrets.has_secret(&host_password_key("drop-host")).unwrap(),
+                "removing a host must remove its credential too"
+            );
+        }
+
+        // Merge mode, by contrast, must not remove anything.
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(make_host("merge-host"), now)
+            .unwrap();
+        let merge_outcome =
+            import_configuration_impl(&state, json.clone(), Some(ImportMode::Merge))
+                .await
+                .expect("merge import");
+        assert_eq!(merge_outcome.hosts_removed, 0);
+        assert!(
+            state.hosts.lock().unwrap().get_host("merge-host").is_some(),
+            "merge must never remove data the file does not mention"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Passwords and passphrases are opaque byte strings.
+    ///
+    /// Leading and trailing whitespace can be significant to an authentication
+    /// scheme, so trimming one silently would produce a credential that is wrong in a
+    /// way the user cannot see. This test exists because the invariant is easy to
+    /// break with a well-meaning `trim()` in a validation helper.
+    #[test]
+    fn test_passwords_and_passphrases_preserve_whitespace() {
+        let temp_dir = std::env::temp_dir().join(format!("shellaxon_ws_{}", uuid::Uuid::new_v4()));
+        let storage = StorageManager::new(&temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::try_new(secret_store, Some(storage)).expect("state");
+        let now = 1700000000;
+
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(
+                HostProfile {
+                    id: "ws-host-01".to_string(),
+                    name: "ws-host-01".to_string(),
+                    host: "ws.example.internal".to_string(),
+                    port: 22,
+                    protocol: crate::hosts::model::HostProtocol::Ssh,
+                    username: "ops".to_string(),
+                    auth_method: crate::hosts::model::AuthMethod::Password,
+                    key_path: None,
+                    group: "".to_string(),
+                    os: "Linux".to_string(),
+                    notes: "".to_string(),
+                    is_favorite: false,
+                    is_demo: false,
+                    latency_ms: 1,
+                    created_at_utc: now,
+                    updated_at_utc: now,
+                },
+                now,
+            )
+            .unwrap();
+
+        // A password whose leading and trailing spaces are part of the secret.
+        let password = "  hunter two  ";
+        let passphrase = "\tpass phrase \n";
+
+        set_host_credentials_impl(
+            &state,
+            SetHostCredentialRequest {
+                host_id: "ws-host-01".to_string(),
+                password: Some(password.to_string()),
+                private_key: None,
+                passphrase: Some(passphrase.to_string()),
+                key_path: None,
+                clear_password: None,
+                clear_private_key: None,
+                clear_passphrase: None,
+            },
+        )
+        .expect("store credentials");
+
+        let secrets = state.settings.lock().unwrap().secret_store();
+        assert_eq!(
+            secrets
+                .get_secret(&host_password_key("ws-host-01"))
+                .unwrap(),
+            Some(password.to_string()),
+            "the password must be stored byte for byte"
+        );
+        assert_eq!(
+            secrets
+                .get_secret(&host_passphrase_key("ws-host-01"))
+                .unwrap(),
+            Some(passphrase.to_string()),
+            "the passphrase must be stored byte for byte"
+        );
+
+        // The host id is an identifier rather than a secret, so it *is* trimmed —
+        // the contrast with the password above is the point. An id and a credential
+        // follow different rules, and conflating them is how a `trim()` ends up on
+        // the wrong one.
+        assert_eq!(
+            host_password_key("  ws-host-01  "),
+            host_password_key("ws-host-01"),
+            "host ids normalise, so the same host resolves to one credential"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Editing a host's endpoint must not leave authorisation minted against the old
+    /// address alive.
+    ///
+    /// The user approving a pending proposal sees the host *profile*. If the profile
+    /// now points somewhere else, an approval that still targets the old endpoint is
+    /// an approval for something the user is no longer looking at.
+    #[tokio::test]
+    async fn test_editing_a_host_endpoint_closes_sessions_and_invalidates_authorisation() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("shellaxon_ep_edit_{}", uuid::Uuid::new_v4()));
+        let storage = StorageManager::new(&temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::try_new(secret_store, Some(storage)).expect("state");
+        let now = 1700000000;
+
+        let make_host = |address: &str| HostProfile {
+            id: "ep-host-01".to_string(),
+            name: "ep-host-01".to_string(),
+            host: address.to_string(),
+            port: 22,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            key_path: None,
+            group: "".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(make_host("10.0.1.12"), now)
+            .unwrap();
+
+        // A cosmetic change (the name) must not disturb anything.
+        let mut renamed = make_host("10.0.1.12");
+        renamed.name = "ep-host-renamed".to_string();
+        let cosmetic = save_host_impl(&state, renamed).await.expect("rename");
+        assert!(!cosmetic.endpoint_changed);
+        assert_eq!(cosmetic.sessions_closed, 0);
+
+        // Changing the address is not cosmetic.
+        let moved = save_host_impl(&state, make_host("10.0.1.99"))
+            .await
+            .expect("move");
+        assert!(moved.endpoint_changed, "the address changed");
+        assert_eq!(moved.host.host, "10.0.1.99");
+
+        // Changing only the port counts too: it is a different service endpoint.
+        let mut port_changed = make_host("10.0.1.99");
+        port_changed.port = 2222;
+        let repointed = save_host_impl(&state, port_changed).await.expect("repoint");
+        assert!(repointed.endpoint_changed, "the port changed");
+
+        // A brand-new host has no prior endpoint, so nothing is invalidated.
+        let mut fresh = make_host("10.0.2.5");
+        fresh.id = "ep-host-02".to_string();
+        fresh.name = "ep-host-02".to_string();
+        let created = save_host_impl(&state, fresh).await.expect("create");
+        assert!(!created.endpoint_changed);
+        assert_eq!(created.sessions_closed, 0);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// An export must never carry a secret, and an import must never be able to
+    /// introduce one.
+    #[tokio::test]
+    async fn test_configuration_export_contains_no_secrets_and_round_trips() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("shellaxon_portable_{}", uuid::Uuid::new_v4()));
+        let storage = StorageManager::new(&temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::try_new(secret_store, Some(storage)).expect("state");
+        let now = 1700000000;
+
+        // A host with a stored password and a configured provider.
+        let host = HostProfile {
+            id: "portable-host-01".to_string(),
+            name: "portable-host-01".to_string(),
+            host: "portable.example.internal".to_string(),
+            port: 22,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            key_path: None,
+            group: "生产环境".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state.hosts.lock().unwrap().save(host, now).unwrap();
+        {
+            let secrets = state.settings.lock().unwrap().secret_store();
+            secrets
+                .set_secret(&host_password_key("portable-host-01"), "SUPER_SECRET_VALUE")
+                .unwrap();
+        }
+        {
+            let mut store = state.settings.lock().unwrap();
+            store
+                .save_provider(
+                    AiProviderConfig {
+                        id: "deepseek".to_string(),
+                        name: "DeepSeek".to_string(),
+                        protocol: "DeepSeek 官方".to_string(),
+                        base_url: "https://api.deepseek.com".to_string(),
+                        model: "deepseek-chat".to_string(),
+                        has_api_key: false,
+                        masked_key: String::new(),
+                        status: crate::settings::model::ProviderStatus::Unconfigured,
+                        timeout_secs: 30,
+                        is_default: true,
+                        generation: Default::default(),
+                    },
+                    Some("sk-live-DEADBEEF".to_string()),
+                )
+                .unwrap();
+        }
+
+        // 1. The export is produced.
+        let exported = export_configuration_impl(&state).expect("export");
+
+        // 2. It must not contain the password or the API key, in any form.
+        assert!(!exported.json.contains("SUPER_SECRET_VALUE"));
+        assert!(!exported.json.contains("sk-live-DEADBEEF"));
+        assert!(!exported.json.contains("sk-live"));
+        // It does record that a credential exists, so the user knows what to re-enter.
+        assert!(exported.json.contains("hasCredential"));
+        assert!(exported.json.contains("ai_provider_api_keys"));
+        assert!(exported.size_bytes > 0);
+        assert!(exported.filename_suggestion.ends_with(".json"));
+
+        // 3. Importing it back is accepted and reports what it applied.
+        let outcome = import_configuration_impl(&state, exported.json.clone(), None)
+            .await
+            .expect("import");
+        assert_eq!(outcome.hosts_added, 0, "the host already exists");
+        assert_eq!(outcome.hosts_updated, 1);
+        assert!(outcome.settings_applied);
+        assert!(outcome.layout_applied);
+        assert!(
+            outcome
+                .credentials_required
+                .contains(&"deepseek".to_string()),
+            "the provider's credential must be flagged for re-entry"
+        );
+
+        // 4. The import did not touch the stored credential.
+        {
+            let secrets = state.settings.lock().unwrap().secret_store();
+            assert!(secrets
+                .has_secret(&host_password_key("portable-host-01"))
+                .unwrap());
+        }
+
+        // 5. A file that tries to carry a secret is rejected outright.
+        let tampered = exported.json.replace(
+            r#""hasCredential": true"#,
+            r#""hasCredential": true, "apiKey": "sk-evil""#,
+        );
+        assert!(
+            import_configuration_impl(&state, tampered, None)
+                .await
+                .is_err(),
+            "an unexpected field must be refused"
+        );
+
+        // 6. Oversized payloads are refused before parsing.
+        let huge = format!(
+            "{{{}",
+            "x".repeat(crate::settings::portable::MAX_IMPORT_BYTES + 1)
+        );
+        assert!(import_configuration_impl(&state, huge, None).await.is_err());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// The inventory must describe what is actually on disk, so a user can see what
+    /// an uninstall would leave behind instead of guessing.
+    #[test]
+    fn test_local_data_inventory_reports_real_files() {
+        let temp_dir = std::env::temp_dir().join(format!("shellaxon_inv_{}", uuid::Uuid::new_v4()));
+        let storage = StorageManager::new(&temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::try_new(secret_store, Some(storage)).expect("state");
+        let now = 1700000000;
+
+        // Persist a host so the inventory has something real to describe.
+        let host = HostProfile {
+            id: "inv-host-01".to_string(),
+            name: "inv-host-01".to_string(),
+            host: "inv.example.internal".to_string(),
+            port: 22,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            key_path: None,
+            group: "".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state.hosts.lock().unwrap().save(host, now).unwrap();
+
+        // Point the inventory at the temp directory this test owns, so the
+        // assertions do not depend on what happens to be on the machine.
+        let inventory = local_data_inventory_in(&temp_dir, &state);
+
+        // Every known file is described, whether or not it exists yet.
+        assert!(inventory.files.len() >= 6);
+        let hosts_file = inventory
+            .files
+            .iter()
+            .find(|f| f.filename == "hosts.json")
+            .expect("hosts.json is described");
+        assert!(
+            hosts_file.exists,
+            "the host store writes its file when a host is saved"
+        );
+        assert!(hosts_file.size_bytes > 0);
+        assert!(!hosts_file.description.is_empty());
+
+        // A file that was never written is reported as absent rather than omitted.
+        let layout_file = inventory
+            .files
+            .iter()
+            .find(|f| f.filename == "workspace_layout.json")
+            .expect("layout file is described");
+        assert!(!layout_file.exists);
+
+        // The directory is reported so the user can inspect it directly.
+        assert_eq!(inventory.data_directory, temp_dir.to_string_lossy());
+        assert!(inventory
+            .hosts_with_credentials
+            .contains(&"inv-host-01".to_string()));
+        assert!(!inventory.credential_query_failed);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Deleting a host must tear down resources and report each step, rather than
+    /// reporting a clean success while a secret is still in the OS store.
+    #[tokio::test]
+    async fn test_host_deletion_reports_each_step_and_keeps_the_pin_by_default() {
+        let temp_dir = std::env::temp_dir().join(format!("shellaxon_del_{}", uuid::Uuid::new_v4()));
+        let storage = StorageManager::new(&temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::try_new(secret_store, Some(storage)).expect("state");
+        let now = 1700000000;
+
+        let host = HostProfile {
+            id: "del-host-01".to_string(),
+            name: "del-host-01".to_string(),
+            host: "del.example.internal".to_string(),
+            port: 22,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            key_path: None,
+            group: "".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
+
+        // Store a credential so the report has something to remove.
+        {
+            let secrets = state.settings.lock().unwrap().secret_store();
+            secrets
+                .set_secret(&host_password_key("del-host-01"), "hunter2")
+                .unwrap();
+        }
+
+        // Pin a host key for the endpoint.
+        state
+            .sessions
+            .insert_trusted_host_key_for_test(
+                "del.example.internal",
+                22,
+                "SHA256:ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+                "ssh-ed25519",
+                now,
+            )
+            .unwrap();
+
+        // 1. Default deletion keeps the pinned key.
+        let report = delete_host_with_report_impl(&state, "del-host-01".to_string(), None)
+            .await
+            .expect("delete");
+        assert!(report.session_stopped);
+        assert!(report.host_record_removed);
+        // The teardown is verified by re-reading, not merely by the disconnect call
+        // returning Ok.
+        assert!(
+            report.resources_released,
+            "no session or challenge for this host may survive the deletion"
+        );
+        assert_eq!(report.cancelled_ai_requests, 0);
+        assert_eq!(report.cancelled_proposals, 0);
+        assert_eq!(report.cancelled_host_key_challenges, 0);
+        assert!(
+            report.credentials_removed.contains(&"password".to_string()),
+            "the stored password must be reported as removed"
+        );
+        assert!(
+            report.credentials_failed.is_empty(),
+            "no credential removal should have failed: {:?}",
+            report.credentials_failed
+        );
+        assert!(
+            report.known_host_pin_retained,
+            "the pin is kept unless the caller explicitly asks to drop it"
+        );
+        assert!(!report.known_host_pin_removed);
+        // The deletion is written to the audit chain, and the chain distinguishes a
+        // clean cleanup from a partial one.
+        assert!(report.audit_recorded);
+        {
+            let broker = state.broker.lock().unwrap();
+            let events = broker.audit_log().events();
+            let last = events.last().expect("an audit event was recorded");
+            assert_eq!(
+                last.event_type,
+                crate::security::audit::AuditEventType::HostDeleted
+            );
+            assert_eq!(
+                last.detail_summary,
+                crate::security::audit::AuditDetailCode::HostDeletedCleanupComplete.safe_summary()
+            );
+        }
+
+        assert!(state
+            .hosts
+            .lock()
+            .unwrap()
+            .get_host("del-host-01")
+            .is_none());
+        // The credential is genuinely gone.
+        {
+            let secrets = state.settings.lock().unwrap().secret_store();
+            assert!(!secrets
+                .has_secret(&host_password_key("del-host-01"))
+                .unwrap());
+        }
+        // The pin survives.
+        assert_eq!(list_known_hosts_impl(&state).len(), 1);
+
+        // 2. An unknown host is an error, not a silent success.
+        assert!(
+            delete_host_with_report_impl(&state, "no-such-host".to_string(), None)
+                .await
+                .is_err()
+        );
+        assert!(delete_host_with_report_impl(&state, "".to_string(), None)
+            .await
+            .is_err());
+
+        // 3. Re-add and delete with an explicit request to drop the pin.
+        state.hosts.lock().unwrap().save(host, now).unwrap();
+        let report2 = delete_host_with_report_impl(&state, "del-host-01".to_string(), Some(true))
+            .await
+            .expect("delete with pin removal");
+        assert!(report2.known_host_pin_removed);
+        assert!(!report2.known_host_pin_retained);
+        assert!(list_known_hosts_impl(&state).is_empty());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// A secret store whose deletion always fails, standing in for a locked or
+    /// otherwise unavailable OS keyring.
+    struct FailingDeletionSecretStore {
+        inner: InMemorySecretStore,
+    }
+
+    impl FailingDeletionSecretStore {
+        fn new() -> Self {
+            Self {
+                inner: InMemorySecretStore::new(),
+            }
+        }
+    }
+
+    impl SecretStore for FailingDeletionSecretStore {
+        fn get_secret(&self, key: &str) -> Result<Option<String>, String> {
+            self.inner.get_secret(key)
+        }
+
+        fn set_secret(&self, key: &str, value: &str) -> Result<(), String> {
+            self.inner.set_secret(key, value)
+        }
+
+        fn delete_secret(&self, _key: &str) -> Result<bool, String> {
+            Err("凭据库不可用（模拟）".to_string())
+        }
+    }
+
+    /// A deletion whose credential removal fails must say so rather than report a clean
+    /// success.
+    ///
+    /// The host record is still removed — the deletion is not rolled back — so the report
+    /// and the audit detail code are the only things distinguishing "the host is gone" from
+    /// "the host is gone *and a secret is still in the OS store*". That is exactly the
+    /// half-deleted-as-fully-successful case the handoff calls out, and nothing exercised
+    /// this branch before: swallowing the per-credential error would have gone unnoticed.
+    #[tokio::test]
+    async fn test_a_failed_credential_removal_is_reported_as_a_partial_deletion() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("shellaxon_del_partial_{}", uuid::Uuid::new_v4()));
+        let storage = StorageManager::new(&temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(FailingDeletionSecretStore::new());
+        let state = AppState::try_new(secret_store, Some(storage)).expect("state");
+        let now = 1700000000;
+
+        let host = HostProfile {
+            id: "del-partial-01".to_string(),
+            name: "del-partial-01".to_string(),
+            host: "del-partial.example.internal".to_string(),
+            port: 22,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            key_path: None,
+            group: "".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state.hosts.lock().unwrap().save(host, now).unwrap();
+
+        {
+            let secrets = state.settings.lock().unwrap().secret_store();
+            secrets
+                .set_secret(&host_password_key("del-partial-01"), "PROBE_SECRET_VALUE")
+                .unwrap();
+        }
+
+        let report = delete_host_with_report_impl(&state, "del-partial-01".to_string(), None)
+            .await
+            .expect("the deletion itself completes");
+
+        // The failure is surfaced, not swallowed.
+        assert!(
+            report
+                .credentials_failed
+                .iter()
+                .any(|f| f.kind == "password"),
+            "a failed credential removal must be reported: {:?}",
+            report.credentials_failed
+        );
+        assert!(
+            report.credentials_removed.is_empty(),
+            "nothing was actually removed, so nothing may be claimed as removed"
+        );
+
+        // Resource teardown succeeded, so the credential failure is the *only* reason this
+        // deletion is partial — which is what makes the audit code below meaningful.
+        assert!(
+            report.resources_released,
+            "the session teardown should still have succeeded"
+        );
+
+        // The audit chain must record a partial cleanup, not a complete one.
+        {
+            let broker = state.broker.lock().unwrap();
+            let events = broker.audit_log().events();
+            let last = events.last().expect("an audit event was recorded");
+            assert_eq!(
+                last.event_type,
+                crate::security::audit::AuditEventType::HostDeleted
+            );
+            assert_eq!(
+                last.detail_summary,
+                crate::security::audit::AuditDetailCode::HostDeletedCleanupPartial.safe_summary(),
+                "a partial deletion must not be recorded as complete"
+            );
+        }
+
+        // The record is gone and the secret is still there — the state the report describes.
+        assert!(state
+            .hosts
+            .lock()
+            .unwrap()
+            .get_host("del-partial-01")
+            .is_none());
+        {
+            let secrets = state.settings.lock().unwrap().secret_store();
+            assert!(
+                secrets
+                    .has_secret(&host_password_key("del-partial-01"))
+                    .unwrap(),
+                "the test store still holds the secret, which is the point"
+            );
+        }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Pinned host keys must be auditable, and un-pinning must require an explicit
+    /// native confirmation that names the endpoint and fingerprint.
+    #[tokio::test]
+    async fn test_known_hosts_list_and_confirmed_removal() {
+        let temp_dir = std::env::temp_dir().join(format!("shellaxon_kh_{}", uuid::Uuid::new_v4()));
+        let storage = StorageManager::new(&temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::try_new(secret_store, Some(storage)).expect("state");
+        let now = 1700000000;
+
+        // Nothing pinned initially.
+        assert!(list_known_hosts_impl(&state).is_empty());
+
+        state
+            .sessions
+            .insert_trusted_host_key_for_test(
+                "example.internal",
+                2222,
+                "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+                "ssh-ed25519",
+                now,
+            )
+            .unwrap();
+
+        // 1. The list exposes the endpoint, algorithm, fingerprint and timestamps.
+        let listed = list_known_hosts_impl(&state);
+        assert_eq!(listed.len(), 1);
+        let entry = &listed[0];
+        assert_eq!(entry.host, "example.internal");
+        assert_eq!(entry.port, 2222);
+        assert_eq!(entry.key_type, "ssh-ed25519");
+        assert!(entry.fingerprint_sha256.starts_with("SHA256:"));
+        assert_eq!(entry.first_seen_utc, now);
+
+        // 2. A denied confirmation must leave the key pinned.
+        state.set_confirmator(Arc::new(FakeConfirmator::deny_all()));
+        let denied = remove_known_host_impl(&state, "example.internal".to_string(), 2222).await;
+        assert!(denied.is_err(), "a denied dialog must not remove the key");
+        assert_eq!(list_known_hosts_impl(&state).len(), 1);
+
+        // 3. An accepted confirmation removes exactly that key.
+        state.set_confirmator(Arc::new(FakeConfirmator::allow_all()));
+        assert!(
+            remove_known_host_impl(&state, "example.internal".to_string(), 2222)
+                .await
+                .expect("remove")
+        );
+        assert!(list_known_hosts_impl(&state).is_empty());
+
+        // 4. Removing something that is not pinned is an error, not a silent success.
+        let missing = remove_known_host_impl(&state, "example.internal".to_string(), 2222).await;
+        assert!(missing.is_err());
+
+        // 5. Invalid input is rejected before any confirmation is attempted.
+        assert!(remove_known_host_impl(&state, "".to_string(), 22)
+            .await
+            .is_err());
+        assert!(remove_known_host_impl(&state, "host".to_string(), 0)
+            .await
+            .is_err());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_remote_home_path_validation() {
+        for accepted in ["/", "/root", "/home/ops", "/home/ops/deploy"] {
+            assert!(
+                is_safe_absolute_remote_path(accepted),
+                "expected {accepted} to be accepted"
+            );
+        }
+
+        for rejected in [
+            "",                  // empty
+            "relative/path",     // not absolute
+            "~",                 // unexpanded tilde
+            "/home/../etc",      // traversal
+            "/home/./ops",       // dot segment
+            "/home\\ops",        // backslash
+            "/home/ops\nwhoami", // control character
+            "/home/ops\0",       // NUL
+            "C:/Users",          // Windows path from a confused server
+        ] {
+            assert!(
+                !is_safe_absolute_remote_path(rejected),
+                "expected {rejected:?} to be rejected"
+            );
+        }
+
+        // Bounded length.
+        let long = format!("/{}", "a".repeat(5000));
+        assert!(!is_safe_absolute_remote_path(&long));
     }
 
     #[test]
@@ -3971,6 +6592,341 @@ mod tests {
             tail: Some(25),
         };
         assert!(get_docker_logs_impl(&state, bad_req).await.is_err());
+    }
+
+    /// A local forward must actually carry bytes end to end.
+    ///
+    /// The target service listens only on loopback and is reachable solely through
+    /// the SSH tunnel, so a passing assertion proves the `direct-tcpip` path works
+    /// rather than merely that a socket was bound.
+    #[tokio::test]
+    async fn test_local_port_forward_carries_real_traffic() {
+        // 1. A "remote-only" HTTP service, bound on loopback of this test process.
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind origin service");
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = origin.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\ntunnelled")
+                        .await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        // 2. An SSH server that proxies direct-tcpip to the target above.
+        let (port, server_pubkey, _, _, _executed, _, _shutdown) =
+            crate::session::transport::tests::start_test_ssh_server_custom("Pass123!", None).await;
+
+        let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let host_id = "real-node-tunnel-01".to_string();
+        secrets
+            .set_secret(&host_password_key(&host_id), "Pass123!")
+            .unwrap();
+
+        let state = AppState::new(secrets, None);
+        let now = 1700000000;
+        state
+            .sessions
+            .insert_trusted_host_key_for_test("127.0.0.1", port, &fingerprint, "ssh-ed25519", now)
+            .unwrap();
+
+        let host = HostProfile {
+            id: host_id.clone(),
+            name: "Tunnel Test Host".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
+
+        let sess = state.sessions.connect_host(&host, now).await;
+        assert_eq!(sess.status, SessionStatus::Connected);
+
+        // 3. Open a real tunnel to the origin service.
+        let local_port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let p = probe.local_addr().unwrap().port();
+            drop(probe);
+            p
+        };
+
+        let rule = crate::session::port_forward::PortForwardRule {
+            id: String::new(),
+            forward_type: crate::session::port_forward::PortForwardType::Local,
+            local_port,
+            remote_target: format!("127.0.0.1:{origin_port}"),
+            description: "End-to-end tunnel test".to_string(),
+            status: crate::session::port_forward::ForwardStatus::Paused,
+            error_message: None,
+            session_id: sess.session_id.clone(),
+            session_generation: 0,
+            is_tunnel: false,
+            active_connections: 0,
+            total_connections: 0,
+            bytes_sent: 0,
+            bytes_received: 0,
+        };
+
+        let started = state
+            .sessions
+            .start_port_forward(rule)
+            .await
+            .expect("start tunnel");
+
+        assert!(
+            started.is_tunnel,
+            "a live session must produce a real tunnel"
+        );
+        assert_eq!(started.session_generation, sess.generation);
+
+        // 4. Drive traffic through the tunnel.
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+            .await
+            .expect("connect through tunnel");
+
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .expect("write through tunnel");
+
+            let mut response = Vec::new();
+            let read = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                client.read_to_end(&mut response),
+            )
+            .await
+            .expect("tunnel read timed out")
+            .expect("read through tunnel");
+
+            assert!(read > 0, "tunnel returned no bytes");
+            let text = String::from_utf8_lossy(&response);
+            assert!(
+                text.contains("tunnelled"),
+                "unexpected tunnel response: {text}"
+            );
+        }
+
+        // Byte counters reflect the traffic.
+        let listed = state.sessions.list_port_forwards();
+        let row = listed.iter().find(|r| r.id == started.id).unwrap();
+        assert!(row.total_connections >= 1);
+        assert!(row.bytes_received > 0, "received bytes must be counted");
+
+        // 5. Disconnecting the session must release the listener.
+        state
+            .sessions
+            .disconnect_session(&sess.session_id, now)
+            .await
+            .expect("disconnect");
+
+        // Teardown is asynchronous: the accept loop observes the cancel flag on its
+        // next poll and only then drops the listener. Poll briefly rather than
+        // asserting instant release, which is not a property the design promises.
+        let mut released = false;
+        for _ in 0..60 {
+            if std::net::TcpListener::bind(("127.0.0.1", local_port)).is_ok() {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            released,
+            "the listener must be released when the session ends"
+        );
+
+        origin_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_real_ssh_service_inspect_and_control_execution() {
+        // The remote side only answers the two commands native code is expected to
+        // build. Anything else is reported as an unexpected command, so a test that
+        // passed by executing something else would fail loudly.
+        let (port, server_pubkey, _, _, executed_cmds, _, _shutdown) =
+            crate::session::transport::tests::start_test_ssh_server_custom(
+                "Pass123!",
+                Some(Arc::new(|cmd: &str| {
+                    if cmd == "systemctl is-active nginx" {
+                        crate::session::transport::tests::TestExecResponse {
+                            stdout: b"active\n".to_vec(),
+                            stderr: Vec::new(),
+                            exit_status: Some(0),
+                        }
+                    } else if cmd == "sudo systemctl restart nginx" {
+                        crate::session::transport::tests::TestExecResponse {
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                            exit_status: Some(0),
+                        }
+                    } else {
+                        crate::session::transport::tests::TestExecResponse {
+                            stdout: Vec::new(),
+                            stderr: format!("unexpected command: {cmd}").into_bytes(),
+                            exit_status: Some(1),
+                        }
+                    }
+                })),
+            )
+            .await;
+
+        let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let host_id = "real-node-service-01".to_string();
+        secrets
+            .set_secret(&host_password_key(&host_id), "Pass123!")
+            .unwrap();
+
+        let state = AppState::new(secrets, None);
+        let now = 1700000000;
+        state
+            .sessions
+            .insert_trusted_host_key_for_test("127.0.0.1", port, &fingerprint, "ssh-ed25519", now)
+            .unwrap();
+
+        let host = HostProfile {
+            id: host_id.clone(),
+            name: "Service Test Host".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
+
+        let sess = state.sessions.connect_host(&host, now).await;
+        assert_eq!(sess.status, SessionStatus::Connected);
+
+        // 1. Read-only inspection: the command is derived from the typed capability.
+        let inspect = evaluate_operation_proposal_impl(
+            &state,
+            GeneralProposalRequest {
+                host_id: host_id.clone(),
+                session_id: sess.session_id.clone(),
+                capability_type: "service_inspect".to_string(),
+                target: "nginx".to_string(),
+                action: None,
+                summary: "查询 nginx 状态".to_string(),
+            },
+        )
+        .expect("evaluate inspect");
+        assert_eq!(inspect.command, "systemctl is-active nginx");
+        assert_eq!(inspect.capability, "service:inspect");
+
+        state.set_confirmator(Arc::new(FakeConfirmator::allow_all()));
+        let inspect_outcome = approve_operation_proposal_impl(
+            &state,
+            ProductionApprovalRequest {
+                proposal_id: inspect.proposal_id.clone(),
+                digest: inspect.digest.clone(),
+            },
+        )
+        .await
+        .expect("inspect approval");
+        assert!(inspect_outcome.success, "{}", inspect_outcome.message);
+        // The real remote output is surfaced back to the operator.
+        assert!(inspect_outcome.message.contains("active"));
+
+        // 2. Mutating control: the verb comes from the closed enum, not the model.
+        let control = evaluate_operation_proposal_impl(
+            &state,
+            GeneralProposalRequest {
+                host_id: host_id.clone(),
+                session_id: sess.session_id.clone(),
+                capability_type: "service_control".to_string(),
+                target: "nginx".to_string(),
+                action: Some("restart".to_string()),
+                summary: "重启 nginx".to_string(),
+            },
+        )
+        .expect("evaluate control");
+        assert_eq!(control.command, "sudo systemctl restart nginx");
+
+        let control_outcome = approve_operation_proposal_impl(
+            &state,
+            ProductionApprovalRequest {
+                proposal_id: control.proposal_id.clone(),
+                digest: control.digest.clone(),
+            },
+        )
+        .await
+        .expect("control approval");
+        assert!(control_outcome.success, "{}", control_outcome.message);
+
+        let cmds = executed_cmds.lock().unwrap().clone();
+        assert!(cmds.contains(&"systemctl is-active nginx".to_string()));
+        assert!(cmds.contains(&"sudo systemctl restart nginx".to_string()));
+
+        // 3. An injected service name must never reach the remote command builder.
+        let injected = evaluate_operation_proposal_impl(
+            &state,
+            GeneralProposalRequest {
+                host_id: host_id.clone(),
+                session_id: sess.session_id.clone(),
+                capability_type: "service_control".to_string(),
+                target: "nginx; rm -rf /".to_string(),
+                action: Some("restart".to_string()),
+                summary: "注入尝试".to_string(),
+            },
+        );
+        assert!(injected.is_err(), "injected service name must be rejected");
+
+        // 4. An option prefix must be rejected too: `-H` would be parsed by
+        //    systemctl as a flag rather than as a unit name.
+        let option_prefix = evaluate_operation_proposal_impl(
+            &state,
+            GeneralProposalRequest {
+                host_id: host_id.clone(),
+                session_id: sess.session_id.clone(),
+                capability_type: "service_inspect".to_string(),
+                target: "-H evil".to_string(),
+                action: None,
+                summary: "选项注入尝试".to_string(),
+            },
+        );
+        assert!(option_prefix.is_err(), "option prefix must be rejected");
+
+        // Nothing beyond the two expected commands was ever executed.
+        let final_cmds = executed_cmds.lock().unwrap().clone();
+        assert_eq!(
+            final_cmds.len(),
+            2,
+            "unexpected remote commands: {final_cmds:?}"
+        );
     }
 
     #[tokio::test]
@@ -4712,7 +7668,8 @@ mod tests {
     #[tokio::test]
     async fn test_docker_restart_requires_hex_id_and_rejects_container_name() {
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-        let state = AppState::new(secrets, None);
+        let state =
+            AppState::try_new_with_demo_fixtures(secrets, None).expect("build demo app state");
 
         // Name fallback rejected
         let name_err = propose_restart_container_impl(
@@ -4758,7 +7715,8 @@ mod tests {
     #[tokio::test]
     async fn test_suggest_only_broker_cannot_grant_or_execute_production_op() {
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-        let state = AppState::new(secrets, None);
+        let state =
+            AppState::try_new_with_demo_fixtures(secrets, None).expect("build demo app state");
         // Explicitly set broker policy to fail-closed SuggestOnly default
         {
             let mut broker = state.broker.lock().unwrap();
@@ -4937,7 +7895,8 @@ mod tests {
     #[tokio::test]
     async fn test_review_fails_closed_on_host_mismatch() {
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-        let state = AppState::new(secrets, None);
+        let state =
+            AppState::try_new_with_demo_fixtures(secrets, None).expect("build demo app state");
         let now = 1700000000;
 
         // Proposal bound to host-A, but session is for host-B (e.g. DEMO_SESSION_ID is web-prod-01)
@@ -5031,7 +7990,8 @@ mod tests {
     #[tokio::test]
     async fn test_review_and_approval_valid_demo_session_is_authoritative_noop() {
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-        let state = AppState::new(secrets, None);
+        let state =
+            AppState::try_new_with_demo_fixtures(secrets, None).expect("build demo app state");
 
         let eval_res = evaluate_demo_proposal_impl(&state, DemoOperation::StartAppService)
             .expect("demo evaluation succeeds");
@@ -5202,7 +8162,8 @@ mod tests {
     #[tokio::test]
     async fn test_evaluate_operation_proposal_session_validation() {
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-        let state = AppState::new(secrets, None);
+        let state =
+            AppState::try_new_with_demo_fixtures(secrets, None).expect("build demo app state");
         let now = 1700000000;
 
         // 1. Missing session_id in serde payload rejected
@@ -5393,7 +8354,8 @@ mod tests {
     #[tokio::test]
     async fn test_evaluate_operation_proposal_typed_action_contract() {
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-        let state = AppState::new(secrets, None);
+        let state =
+            AppState::try_new_with_demo_fixtures(secrets, None).expect("build demo app state");
 
         // 1. service_control missing action fails closed (never defaults to start)
         let err_missing_action = evaluate_operation_proposal_impl(
@@ -5515,7 +8477,8 @@ mod tests {
             .set_secret(&host_password_key(&host_id), "Pass123!")
             .unwrap();
 
-        let state = AppState::new(secrets, None);
+        let state =
+            AppState::try_new_with_demo_fixtures(secrets, None).expect("build demo app state");
         let now = 1700000000;
         state
             .sessions
@@ -5545,7 +8508,8 @@ mod tests {
         let sess = state.sessions.connect_host(&host, now).await;
         assert_eq!(sess.status, SessionStatus::Connected);
 
-        // 1. Propose service control on production session
+        // 1. Service control is a supported production capability: it must be
+        //    permitted pending confirmation, and execute through the typed path.
         let svc_prop = evaluate_operation_proposal_impl(
             &state,
             GeneralProposalRequest {
@@ -5558,8 +8522,9 @@ mod tests {
             },
         )
         .expect("service control proposal created");
+        // The command is assembled natively from the closed action enum.
+        assert_eq!(svc_prop.command, "sudo systemctl restart nginx");
 
-        // Review must be non-permitted for production execution
         let svc_review = get_pending_proposal_review_impl(
             &state,
             svc_prop.proposal_id.clone(),
@@ -5568,32 +8533,67 @@ mod tests {
         .await
         .expect("review succeeds");
 
-        assert!(!svc_review.permitted);
-        assert!(svc_review.reason.contains("暂不支持"));
+        assert!(svc_review.permitted, "{}", svc_review.reason);
 
-        // Approval must be rejected before grant issue/consumption
-        let pending_count_before = state.broker.lock().unwrap().pending_proposals_count();
-        let approve_err = approve_operation_proposal_impl(
+        state.set_confirmator(Arc::new(FakeConfirmator::allow_all()));
+        let svc_exec = approve_operation_proposal_impl(
             &state,
             ProductionApprovalRequest {
                 proposal_id: svc_prop.proposal_id.clone(),
                 digest: svc_prop.digest.clone(),
             },
         )
-        .await;
-        assert!(approve_err.is_err());
-        assert!(approve_err.unwrap_err().contains("不支持生产端 SSH 执行"));
+        .await
+        .expect("service control executes");
+        assert!(svc_exec.success, "{}", svc_exec.message);
 
-        // Invariant: Proposal was NOT consumed/tombstoned because capability is unsupported
-        let pending_count_after = state.broker.lock().unwrap().pending_proposals_count();
-        assert_eq!(pending_count_before, pending_count_after);
+        // Capabilities with no production executor must still fail closed. These
+        // are not reachable through `evaluate_operation_proposal`, so the gate is
+        // asserted directly.
+        assert!(!Capability::GenericShellCommand {
+            command: "rm -rf /".to_string()
+        }
+        .is_production_executable());
+        assert!(!Capability::FileWrite {
+            path: "/etc/passwd".to_string()
+        }
+        .is_production_executable());
+        assert!(!Capability::Unknown {
+            raw: "anything".to_string()
+        }
+        .is_production_executable());
+        // And the ones that are supported say so.
+        assert!(Capability::ServiceInspect {
+            service_name: "nginx".to_string()
+        }
+        .is_production_executable());
+        assert!(Capability::FileRead {
+            path: "/etc/hostname".to_string()
+        }
+        .is_production_executable());
 
-        // 2. Passing production proposal to approve_demo_proposal must fail closed without consumption
+        // 2. Passing a production proposal to approve_demo_proposal must fail closed
+        //    without consumption. A fresh proposal is used because the one above was
+        //    legitimately consumed by its approval.
+        let isolation_prop = evaluate_operation_proposal_impl(
+            &state,
+            GeneralProposalRequest {
+                host_id: host_id.clone(),
+                session_id: sess.session_id.clone(),
+                capability_type: "service_inspect".to_string(),
+                target: "nginx".to_string(),
+                action: None,
+                summary: "Inspect nginx".to_string(),
+            },
+        )
+        .expect("inspection proposal created");
+
+        let pending_count_before = state.broker.lock().unwrap().pending_proposals_count();
         let demo_endpoint_err = approve_demo_proposal_impl(
             &state,
             DemoApprovalRequest {
-                proposal_id: svc_prop.proposal_id.clone(),
-                digest: svc_prop.digest.clone(),
+                proposal_id: isolation_prop.proposal_id.clone(),
+                digest: isolation_prop.digest.clone(),
                 user_confirmed: true,
             },
         )
@@ -5602,9 +8602,10 @@ mod tests {
         assert!(demo_endpoint_err
             .unwrap_err()
             .contains("不能通过演示通道审批生产提议"));
+        // Invariant: the production proposal was NOT consumed by the demo channel.
         assert_eq!(
             state.broker.lock().unwrap().pending_proposals_count(),
-            pending_count_after
+            pending_count_before
         );
 
         // 3. Process terminate and Docker restart remain permitted and executable

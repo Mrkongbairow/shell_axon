@@ -40,7 +40,7 @@ export interface SetHostCredentialPayload {
   clearPassphrase?: boolean;
 }
 
-export type SessionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
+export type SessionStatus = 'disconnected' | 'connecting' | 'connected' | 'disconnecting' | 'error';
 
 export interface HostKeyChallengeSummary {
   challengeId: string;
@@ -62,6 +62,14 @@ export interface SessionInfo {
   errorMessage?: string | null;
   isDemo: boolean;
   pendingHostKeyChallenge?: HostKeyChallengeSummary | null;
+  /**
+   * Authoritative session generation reported by the Rust session manager.
+   *
+   * Advanced on every disconnect/reconnect. Treat the highest generation seen for
+   * a session id as the only live one: discard events, terminal output, transfer
+   * progress and approvals bound to a lower generation.
+   */
+  generation: number;
 }
 
 export type TerminalLineType = 'input' | 'output' | 'error' | 'system';
@@ -137,6 +145,19 @@ export interface PortForwardRule {
   type?: string;
   remoteTarget?: string;
   desc?: string;
+  /**
+   * True when this rule carries real traffic over SSH.
+   *
+   * False means the port is bound but nothing is forwarded. Such a rule must be
+   * labelled as a port reservation, never presented as an active tunnel.
+   */
+  isTunnel?: boolean;
+  /** Owning SSH session. Without it the native side can only reserve the port. */
+  sessionId?: string;
+  activeConnections?: number;
+  totalConnections?: number;
+  bytesSent?: number;
+  bytesReceived?: number;
 }
 
 export interface HostProcessItem {
@@ -230,6 +251,36 @@ export interface AiStateEvent {
 
 export type ProviderStatus = 'unconfigured' | 'ready' | 'testing' | 'error' | 'connected' | 'pending';
 
+/**
+ * How a request to a provider is shaped.
+ *
+ * The bounds are enforced in Rust; the form only mirrors them so the user is not
+ * offered a value that would be rejected on save.
+ */
+export interface GenerationParams {
+  temperature: number;
+  maxTokens: number;
+  /** Request a streaming response. */
+  stream: boolean;
+  /** Retries after a transport failure. Zero means a single attempt. */
+  maxRetries: number;
+}
+
+export const GENERATION_BOUNDS = {
+  temperatureMin: 0,
+  temperatureMax: 2,
+  maxTokensMin: 1,
+  maxTokensMax: 128000,
+  maxRetriesMax: 5,
+} as const;
+
+export const DEFAULT_GENERATION_PARAMS: GenerationParams = {
+  temperature: 0.3,
+  maxTokens: 2048,
+  stream: true,
+  maxRetries: 0,
+};
+
 export interface AiProviderConfig {
   id: string;
   name: string;
@@ -241,6 +292,7 @@ export interface AiProviderConfig {
   status: ProviderStatus;
   timeoutSecs?: number;
   isDefault: boolean;
+  generation?: GenerationParams;
 }
 
 export interface AppSettings {

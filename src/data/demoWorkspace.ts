@@ -1,5 +1,17 @@
-import type { HostItem, SftpFileItem, TransferQueueItem, AiChatMessage, AiProviderConfig } from '../types/workspace';
+/**
+ * Demo fixtures.
+ *
+ * These exist so the browser preview and an explicitly requested demo session have
+ * something to show. They are a **separate data domain**: nothing here may be
+ * injected into a real host, session or conversation.
+ *
+ * The demo dataset is deliberately minimal — a single host. A larger fixture fleet
+ * is actively harmful: it makes an empty workspace look populated, and it is
+ * impossible for the user to tell invented infrastructure from their own.
+ */
+import type { HostItem, SftpFileItem, AiChatMessage, AiProviderConfig } from '../types/workspace';
 
+/** The single demo host. */
 export const DEMO_HOSTS: HostItem[] = [
   {
     id: 'web-prod-01',
@@ -14,118 +26,25 @@ export const DEMO_HOSTS: HostItem[] = [
     status: 'online',
     isDemo: true,
   },
-  {
-    id: 'api-prod-01',
-    name: 'api-prod-01',
-    host: '10.0.1.13',
-    port: 22,
-    protocol: 'SSH',
-    os: 'Ubuntu 22.04',
-    latencyMs: 28,
-    group: '生产环境',
-    isFavorite: true,
-    status: 'online',
-    isDemo: true,
-  },
-  {
-    id: 'db-prod-01',
-    name: 'db-prod-01',
-    host: '10.0.1.14',
-    port: 22,
-    protocol: 'SSH',
-    os: 'Debian 12',
-    latencyMs: 22,
-    group: '生产环境',
-    isFavorite: true,
-    status: 'online',
-    isDemo: true,
-  },
-  {
-    id: 'win-prod-01',
-    name: 'win-prod-01',
-    host: '10.0.1.20',
-    port: 3389,
-    protocol: 'RDP',
-    os: 'Windows Server 2022',
-    latencyMs: 45,
-    group: '生产环境',
-    isFavorite: true,
-    status: 'online',
-    isDemo: true,
-  },
-  {
-    id: 'dev-server',
-    name: 'dev-server',
-    host: '192.168.1.10',
-    port: 22,
-    protocol: 'SSH',
-    os: 'Ubuntu 24.04',
-    latencyMs: 5,
-    group: '开发环境',
-    isFavorite: false,
-    status: 'online',
-    isDemo: true,
-  },
-  {
-    id: 'local-terminal',
-    name: '本地终端',
-    host: 'localhost',
-    port: 0,
-    protocol: 'TIL',
-    os: 'Localhost',
-    latencyMs: 1,
-    group: '开发环境',
-    isFavorite: false,
-    status: 'online',
-    isDemo: true,
-  },
-  {
-    id: 'serial-gateway',
-    name: '串口网关',
-    host: '192.168.1.50',
-    port: 23,
-    protocol: 'Serial',
-    os: 'OpenWrt',
-    latencyMs: 12,
-    group: '开发环境',
-    isFavorite: false,
-    status: 'online',
-    isDemo: true,
-  },
-  {
-    id: 'bastion-hk',
-    name: 'bastion-hk',
-    host: '203.0.113.10',
-    port: 22,
-    protocol: 'SSH',
-    os: 'Alpine Linux',
-    latencyMs: 52,
-    group: '跳板机',
-    isFavorite: false,
-    status: 'online',
-    isDemo: true,
-  },
 ];
 
+/** The single demo directory listing. */
 export const DEMO_SFTP_FILES: SftpFileItem[] = [
-  { name: 'logs', isDirectory: true, size: '-', permissions: 'drwxr-xr-x', modifiedAt: '2024-05-14 09:12' },
-  { name: 'config', isDirectory: true, size: '-', permissions: 'drwxr-xr-x', modifiedAt: '2024-05-12 16:08' },
-  { name: 'app.service', isDirectory: false, size: '1.2 KB', permissions: 'rw-r--r--', modifiedAt: '2024-05-10 11:21' },
-  { name: 'nginx.conf', isDirectory: false, size: '2.4 KB', permissions: 'rw-r--r--', modifiedAt: '2024-05-14 09:40' },
-  { name: '.env', isDirectory: false, size: '864 B', permissions: 'rw-------', modifiedAt: '2024-05-11 20:33' },
-  { name: 'deploy.sh', isDirectory: false, size: '3.8 KB', permissions: 'rwxr-xr-x', modifiedAt: '2024-05-12 14:18' },
-];
-
-export const DEMO_TRANSFERS: TransferQueueItem[] = [
   {
-    id: 'transfer-1',
-    filename: 'backup.tar.gz',
-    progressPercent: 68,
-    speed: '12.4 MB/s · 可暂停',
-    status: 'transferring',
+    name: 'readme.txt',
+    isDirectory: false,
+    size: '1.2 KB',
+    permissions: 'rw-r--r--',
+    modifiedAt: '2024-05-14 09:12',
   },
 ];
 
+/**
+ * One demo exchange, so the assistant has something to render in demo mode.
+ *
+ * Only a single exchange is kept: a demo conversation must not look like a real
+ * diagnostic history that the user might mistake for their own.
+ */
 export const DEMO_AI_MESSAGES: AiChatMessage[] = [
   {
     id: 'msg-1',
@@ -141,10 +60,7 @@ export const DEMO_AI_MESSAGES: AiChatMessage[] = [
       { text: '关联上游端口与应用服务', completed: true },
       { text: '等待确认修复', completed: false },
     ],
-    evidence: [
-      'nginx -> active',
-      'app -> inactive',
-    ],
+    evidence: ['nginx -> active', 'app -> inactive'],
     proposedOperation: {
       hostId: 'web-prod-01',
       capabilityType: 'service_control',
@@ -158,6 +74,13 @@ export const DEMO_AI_MESSAGES: AiChatMessage[] = [
   },
 ];
 
+/**
+ * Fixed provider catalog for the browser preview.
+ *
+ * This is not demo *data*: these are the providers the product actually supports,
+ * with their real official endpoints. A real build reads the same list from the
+ * native settings store; the browser preview needs a local copy.
+ */
 export const DEMO_AI_PROVIDERS: AiProviderConfig[] = [
   { id: 'deepseek', name: 'DeepSeek', protocol: 'DeepSeek 官方', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat', keyMasked: '', status: 'unconfigured', isDefault: true },
   { id: 'openai', name: 'OpenAI', protocol: 'OpenAI 官方', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o', keyMasked: '', status: 'unconfigured', isDefault: false },
@@ -168,4 +91,3 @@ export const DEMO_AI_PROVIDERS: AiProviderConfig[] = [
   { id: 'kimi', name: '月之暗面 Kimi', protocol: 'Moonshot', baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k', keyMasked: '', status: 'unconfigured', isDefault: false },
   { id: 'ollama', name: 'Ollama', protocol: 'Ollama 本地', baseUrl: 'http://localhost:11434', model: 'llama3', keyMasked: '本地无需密钥', status: 'ready', isDefault: false },
 ];
-
