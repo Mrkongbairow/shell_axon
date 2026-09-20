@@ -62,6 +62,17 @@ import type { ConversationSummary } from '../services/tauriClient';
   let activeConversationId = $state<string | null>(null);
   /** Surfaced when history could not be read, instead of showing an empty chat. */
   let conversationError = $state<string | null>(null);
+  /**
+   * True once the active conversation and its history have finished loading.
+   *
+   * A prompt handed in before this point (see `sendPrompt`) is held back rather
+   * than dispatched: sending while the history load is still in flight lets that
+   * load overwrite the optimistic user message, which reads to the user as "my
+   * message vanished".
+   */
+  let conversationReady = $state(false);
+  /** Prompt received before the panel was ready to dispatch it. */
+  let deferredPrompt = $state<string | null>(null);
 
   // Provider resolution
   let providers = $state<AiProviderConfig[]>([]);
@@ -159,10 +170,16 @@ import type { ConversationSummary } from '../services/tauriClient';
       if (!stillPresent) {
         activeConversationId = list[0]?.id ?? null;
       }
+      // Nothing to load (the store returned no conversation): the panel is still
+      // ready, so a deferred prompt is never stranded forever.
+      if (!activeConversationId) conversationReady = true;
     } catch (err) {
       conversationError = err instanceof Error ? err.message : String(err);
       conversations = [];
       activeConversationId = null;
+      // Ready even on failure: a deferred prompt must be dispatched (and its
+      // error surfaced) rather than silently held.
+      conversationReady = true;
     }
   }
 
@@ -178,6 +195,10 @@ import type { ConversationSummary } from '../services/tauriClient';
     } catch (err) {
       conversationError = err instanceof Error ? err.message : String(err);
       localMessages = [];
+    } finally {
+      // History is now authoritative for this conversation, so a queued prompt
+      // can be dispatched without being overwritten by this load.
+      conversationReady = true;
     }
   }
 
@@ -185,6 +206,9 @@ import type { ConversationSummary } from '../services/tauriClient';
     // Re-run when the host changes.
     const hostId = activeHost?.id ?? '';
     void hostId;
+    // The new host's conversation and history are not loaded yet: hold back any
+    // prompt until they are, so it is never bound to the previous host's chat.
+    conversationReady = false;
     void loadConversationsForHost();
   });
 
@@ -193,6 +217,17 @@ import type { ConversationSummary } from '../services/tauriClient';
     const conversationId = activeConversationId;
     void conversationId;
     void loadActiveConversationMessages();
+  });
+
+  $effect(() => {
+    // Deliver a prompt that arrived before the panel was ready. Re-runs when the
+    // queued prompt or the readiness flag changes, so the hand-off is
+    // deterministic with no polling or `await tick()`.
+    const queued = deferredPrompt;
+    if (queued === null || !conversationReady) return;
+    deferredPrompt = null;
+    inputMessage = queued;
+    void handleSend();
   });
 
   async function handleNewConversation() {
@@ -563,10 +598,23 @@ import type { ConversationSummary } from '../services/tauriClient';
     }
   }
 
-  // Allow parent to send diagnostic prompt into assistant
+  /**
+   * Parent entry point for handing the assistant a prompt.
+   *
+   * The prompt is queued until the panel's conversation and history have loaded,
+   * then dispatched by the effect above. Dispatching immediately could be
+   * overwritten by the in-flight history load, and the user would see their
+   * message disappear — the very silent failure this guards against.
+   */
   export function sendPrompt(text: string) {
-    inputMessage = text;
-    handleSend();
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    if (!conversationReady) {
+      deferredPrompt = trimmed;
+      return;
+    }
+    inputMessage = trimmed;
+    void handleSend();
   }
 </script>
 

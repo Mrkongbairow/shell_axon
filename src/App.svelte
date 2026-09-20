@@ -89,6 +89,17 @@
   let aiAssistantRef = $state<any>(null);
   let terminalPanelRef = $state<any>(null);
 
+  /**
+   * Prompt queued for the assistant until its panel is mounted.
+   *
+   * The assistant panel is unmounted while hidden, so `aiAssistantRef` is null
+   * then and a direct `sendPrompt` call would be dropped without a trace. Rather
+   * than race the mount (polling the ref, or `await tick()`), the prompt is stored
+   * here and delivered by the effect below once the panel has actually mounted —
+   * a state hand-off with no timing window.
+   */
+  let pendingAiPrompt = $state<string | null>(null);
+
   let unlistenSessionState: (() => void) | null = null;
   let sessionRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -505,17 +516,45 @@
     isSettingsOpen = false;
   }
 
+  /**
+   * Reveals the assistant and queues a prompt for it.
+   *
+   * This is the single entry point for every "ask the AI" affordance (the top
+   * search box, the terminal's "生成命令" box, and the "解释报错" shortcut). It
+   * never drops the request: if the panel is hidden it is expanded and the prompt
+   * is queued, then delivered on mount by the effect below.
+   */
+  function dispatchAiPrompt(prompt: string) {
+    const text = prompt.trim();
+    if (!text) return;
+    isAiPanelVisible = true;
+    pendingAiPrompt = text;
+  }
+
   function handleSendAiPrompt(prompt: string) {
-    if (aiAssistantRef?.sendPrompt) {
-      aiAssistantRef.sendPrompt(prompt);
-    }
+    dispatchAiPrompt(prompt);
   }
 
   function handleExplainError(snippet: string) {
-    if (aiAssistantRef?.sendPrompt) {
-      aiAssistantRef.sendPrompt(`请分析此错误日志并给出排障建议：\n${snippet}`);
-    }
+    dispatchAiPrompt(`请分析此错误日志并给出排障建议：\n${snippet}`);
   }
+
+  /**
+   * Delivers a queued prompt as soon as the assistant panel is mounted.
+   *
+   * `$effect` runs after the DOM update, so when `isAiPanelVisible` flips to true
+   * the panel is already mounted and `aiAssistantRef` is bound. The effect re-runs
+   * when either the queued prompt or the ref changes, so the delivery is
+   * deterministic without polling or `await tick()`.
+   */
+  $effect(() => {
+    const prompt = pendingAiPrompt;
+    if (prompt === null) return;
+    const panel = aiAssistantRef;
+    if (!panel?.sendPrompt) return;
+    pendingAiPrompt = null;
+    panel.sendPrompt(prompt);
+  });
 </script>
 
 <div class="app-root">
