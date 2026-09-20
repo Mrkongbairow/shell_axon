@@ -135,24 +135,45 @@ run_suite() {
 }
 
 # Emits the "test <name> ... <status>" lines of a run as a markdown table body.
+#
+# A test may print its own output (e.g. a `SHELLAXON_E2E_PF_BANNER=...` evidence
+# line) between the harness's `test <name> ... ` prefix and the final status, so
+# the status is not always on the same line as the name. This parser carries the
+# pending test name forward until it sees the status token, so such tests are
+# still listed with their real result instead of a blank cell.
 parse_results() {
     local file="$1"
-    tr -d '\r' <"$file" \
-        | grep -E '^test [^ ]+ \.\.\. ' \
-        | sed -E 's/^test ([^ ]+) \.\.\. (.*)$/| `\1` | \2 |/' \
-        || true
+    tr -d '\r' <"$file" | awk '
+        function emit(name, status) { printf "| `%s` | %s |\n", name, status }
+        /^test [^ ]+ \.\.\. / {
+            name = $2
+            status = $0
+            sub(/^test [^ ]+ \.\.\. /, "", status)
+            if (status != "") { emit(name, status); pending = 0 }
+            else { pending = 1 }
+            next
+        }
+        pending {
+            # The test printed its own output; the status arrives on a later line.
+            if ($0 == "ok" || $0 == "FAILED" || $0 == "ignored") { emit(name, $0); pending = 0 }
+            else if ($0 ~ /^SHELLAXON_E2E_/ || $0 == "") { }
+            else { emit(name, $0); pending = 0 }
+        }
+    '
 }
 
+# Counts rows of a given status from the parsed table, so a test that printed its
+# own output is counted too (a naive `grep "^test ... ok$"` would miss it).
 count_status() {
     local file="$1" status="$2" n
-    n="$(grep -cE "^test [^ ]+ \.\.\. ${status}$" "$file" 2>/dev/null)" || n=0
+    n="$(parse_results "$file" | grep -cE "\\| ${status} \\|$")" || n=0
     printf '%s' "${n:-0}"
 }
 
-# Counts tests that printed an explicit skip reason (a `[e2e] SKIP:` line).
+# Counts tests that reported an explicit skip reason.
 count_skips() {
     local file="$1" n
-    n="$(grep -cE '^test [^ ]+ \.\.\. .*SKIP' "$file" 2>/dev/null)" || n=0
+    n="$(parse_results "$file" | grep -cF '[e2e] SKIP')" || n=0
     printf '%s' "${n:-0}"
 }
 

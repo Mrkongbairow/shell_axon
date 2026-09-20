@@ -37,6 +37,9 @@ use shellaxon_lib::hosts::model::{AuthMethod, HostProfile, HostProtocol};
 use shellaxon_lib::security::ids::ProposalId;
 use shellaxon_lib::session::known_hosts::KnownHostsStore;
 use shellaxon_lib::session::output_ring::{TerminalOutputStore, MAX_CONTEXT_BYTES};
+use shellaxon_lib::session::port_forward::{
+    ForwardStatus, PortForwardManager, PortForwardRule, PortForwardType,
+};
 use shellaxon_lib::session::pty::{
     run_pty_actor, InMemoryEventSink, PtyOutputSinks, PtySessionHandle, TerminalEventSink,
     TerminalOutputEvent, TerminalStateEvent,
@@ -1517,4 +1520,343 @@ async fn sftp_disconnect_mid_download_cleans_partial_and_orphans() {
 
     let _ = std::fs::remove_file(&remote);
     let _ = std::fs::remove_dir_all(&dest_dir);
+}
+
+// ---------------------------------------------------------------------------
+// Port forwarding (real local tunnel over an SSH `direct-tcpip` channel)
+// ---------------------------------------------------------------------------
+//
+// The unit tests in `session::port_forward` and the in-process test in `api.rs`
+// exercise the relay against a stub SSH server. These tests drive the *real*
+// transport against the fixture's OpenSSH and prove that the bytes coming back
+// out of the forwarded port originate from the container's own sshd — i.e. they
+// actually crossed the `direct-tcpip` tunnel rather than merely reaching a bound
+// loopback socket.
+//
+// A rule is started against the container's own sshd (`127.0.0.1:22`, seen from
+// *inside* the container). Nothing else on the host is reachable that way, so a
+// correct SSH identification string is proof the traffic was relayed.
+
+/// Binds an ephemeral loopback port and returns it, releasing the socket again.
+fn free_local_port() -> u16 {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe a free port");
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    port
+}
+
+/// A local-forward rule whose target is the fixture's own sshd.
+fn forward_rule_to_sshd(session_id: &str, generation: u64, local_port: u16) -> PortForwardRule {
+    PortForwardRule {
+        id: String::new(),
+        forward_type: PortForwardType::Local,
+        local_port,
+        remote_target: "127.0.0.1:22".to_string(),
+        description: "e2e local forward".to_string(),
+        status: ForwardStatus::Paused,
+        error_message: None,
+        session_id: session_id.to_string(),
+        session_generation: generation,
+        is_tunnel: false,
+        active_connections: 0,
+        total_connections: 0,
+        bytes_sent: 0,
+        bytes_received: 0,
+    }
+}
+
+/// Connects to `127.0.0.1:port` and returns the first line the peer sends (the
+/// SSH identification string), or an empty string if the peer sends nothing or
+/// closes before the deadline.
+async fn read_ssh_banner(port: u16, timeout: Duration) -> String {
+    use tokio::io::AsyncReadExt;
+
+    let mut stream = match tokio::time::timeout(
+        timeout,
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        // Refused, unreachable, or nothing accepted in time: no banner.
+        Ok(Err(_)) | Err(_) => return String::new(),
+    };
+
+    let mut collected: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 256];
+    loop {
+        match tokio::time::timeout(timeout, stream.read(&mut buf)).await {
+            Ok(Ok(0)) => break, // EOF
+            Ok(Ok(n)) => {
+                collected.extend_from_slice(&buf[..n]);
+                // The identification string ends at the first LF; stop early once
+                // it (or a generous bound) has arrived.
+                if collected.contains(&b'\n') || collected.len() >= 200 {
+                    break;
+                }
+            }
+            Ok(Err(_)) => break,
+            // Timed out with nothing (more) to read.
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&collected).to_string()
+}
+
+/// Polls until the loopback port can be bound again.
+///
+/// Teardown is asynchronous — the accept loop observes cancellation on its next
+/// poll and only then drops the listener — so the port is not freed instantly.
+async fn wait_until_port_free(port: u16, timeout: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return true;
+        }
+        if start.elapsed() > timeout {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Polls until the rule's live counters show the traffic just driven through it.
+///
+/// The byte counters are updated by the copy task *after* it writes to the local
+/// socket, so reading the banner can briefly race ahead of the counter update.
+async fn wait_for_tunnel_traffic(
+    mgr: &PortForwardManager,
+    id: &str,
+    timeout: Duration,
+) -> Option<PortForwardRule> {
+    let start = Instant::now();
+    loop {
+        if let Some(row) = mgr.list_rules().into_iter().find(|r| r.id == id) {
+            if row.total_connections >= 1 && row.bytes_received > 0 {
+                return Some(row);
+            }
+        }
+        if start.elapsed() > timeout {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// The bytes read from the forwarded port must come from the fixture's OpenSSH,
+/// which is only reachable through the tunnel.
+#[tokio::test]
+async fn local_forward_relays_real_openssh_banner_through_the_tunnel() {
+    require_fixture!();
+
+    let conn = connect_password("sess-pf-banner").await;
+    let mgr = PortForwardManager::new();
+    let local_port = free_local_port();
+
+    let started = mgr
+        .start_forward(
+            forward_rule_to_sshd(&conn.handle.session_id, conn.handle.generation, local_port),
+            Some(conn.handle.clone()),
+        )
+        .await
+        .expect("start local forward");
+
+    assert!(started.is_tunnel, "a live session must yield a real tunnel");
+    assert_eq!(started.status, ForwardStatus::Active);
+    assert_eq!(started.session_generation, conn.handle.generation);
+
+    let banner = read_ssh_banner(local_port, Duration::from_secs(10)).await;
+    assert!(
+        banner.starts_with("SSH-2.0-"),
+        "expected an SSH identification string through the tunnel, got {banner:?}"
+    );
+    assert!(
+        banner.contains("OpenSSH"),
+        "the banner must be the fixture's OpenSSH greeting, got {banner:?}"
+    );
+    // Machine-readable evidence for the run report: the exact bytes that came out
+    // of the forwarded loopback port, relayed from the container's own sshd.
+    println!("\nSHELLAXON_E2E_PF_LOCAL_PORT={local_port}");
+    println!("SHELLAXON_E2E_PF_REMOTE_TARGET=127.0.0.1:22");
+    println!("SHELLAXON_E2E_PF_BANNER={}", banner.trim_end());
+
+    // The counters must reflect real traffic, not a bound-but-idle socket.
+    let row = wait_for_tunnel_traffic(&mgr, &started.id, Duration::from_secs(10))
+        .await
+        .expect("the tunnel must report an accepted, traffic-carrying connection");
+    assert_eq!(
+        row.status,
+        ForwardStatus::Active,
+        "a working tunnel stays active"
+    );
+
+    mgr.delete_forward(&started.id).expect("delete rule");
+    assert!(
+        wait_until_port_free(local_port, Duration::from_secs(5)).await,
+        "deleting the rule must release the loopback port"
+    );
+}
+
+/// A rule started with no live session binds the port but forwards nothing, and
+/// must never look like a working tunnel.
+#[tokio::test]
+async fn forward_without_a_session_is_a_reservation_not_a_tunnel() {
+    require_fixture!();
+
+    let mgr = PortForwardManager::new();
+    let local_port = free_local_port();
+
+    let started = mgr
+        .start_forward(
+            forward_rule_to_sshd("sess-pf-reservation", 1, local_port),
+            None,
+        )
+        .await
+        .expect("reserve the port");
+
+    assert!(!started.is_tunnel, "no session means no tunnel");
+    assert_eq!(started.status, ForwardStatus::Active);
+
+    // The port really is held...
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", local_port)).is_err(),
+        "the reservation must hold the loopback port"
+    );
+
+    // ...but a connection through it must NOT be presented as a working forward:
+    // nothing is relayed, so no SSH banner can come back.
+    let banner = read_ssh_banner(local_port, Duration::from_secs(3)).await;
+    assert!(
+        banner.is_empty(),
+        "a reservation must not forward traffic, but returned {banner:?}"
+    );
+    println!("\nSHELLAXON_E2E_PF_RESERVATION_PORT={local_port}");
+    println!("SHELLAXON_E2E_PF_RESERVATION_IS_TUNNEL=false");
+    println!("SHELLAXON_E2E_PF_RESERVATION_BANNER_BYTES={}", banner.len());
+
+    // And the counters stay at zero: no connection was ever forwarded.
+    let row = mgr
+        .list_rules()
+        .into_iter()
+        .find(|r| r.id == started.id)
+        .expect("rule listed");
+    assert_eq!(row.total_connections, 0, "nothing may be counted as forwarded");
+    assert_eq!(row.bytes_sent, 0);
+    assert_eq!(row.bytes_received, 0);
+
+    mgr.delete_forward(&started.id).expect("delete rule");
+    assert!(
+        wait_until_port_free(local_port, Duration::from_secs(5)).await,
+        "deleting the reservation must release the loopback port"
+    );
+}
+
+/// Ending the session must release every listener it owned — no orphaned port.
+#[tokio::test]
+async fn session_teardown_releases_the_forwarded_port() {
+    require_fixture!();
+
+    let conn = connect_password("sess-pf-teardown").await;
+    let mgr = PortForwardManager::new();
+    let local_port = free_local_port();
+    let session_id = conn.handle.session_id.clone();
+
+    let started = mgr
+        .start_forward(
+            forward_rule_to_sshd(&session_id, conn.handle.generation, local_port),
+            Some(conn.handle.clone()),
+        )
+        .await
+        .expect("start forward");
+
+    // Prove it is a working tunnel before teardown.
+    let banner = read_ssh_banner(local_port, Duration::from_secs(10)).await;
+    assert!(
+        banner.starts_with("SSH-2.0-"),
+        "the tunnel must carry traffic before teardown, got {banner:?}"
+    );
+
+    // Drop the session, then run the teardown the session manager runs when a
+    // session ends (`SessionManager` calls `port_forwards.stop_all_for_session`).
+    conn.handle.disconnect().await.expect("disconnect");
+    let torn_down = mgr.stop_all_for_session(&session_id);
+    assert_eq!(
+        torn_down,
+        vec![started.id.clone()],
+        "teardown must return the rule owned by the session"
+    );
+
+    // No orphaned listener: the loopback port is free again.
+    assert!(
+        wait_until_port_free(local_port, Duration::from_secs(10)).await,
+        "the loopback port must be released when the session ends"
+    );
+    assert!(
+        mgr.list_rules().is_empty(),
+        "no rule may survive its session teardown"
+    );
+}
+
+/// Several rules may run at once, and a port conflict is refused rather than
+/// silently accepted.
+#[tokio::test]
+async fn concurrent_forwards_and_port_conflict_are_handled() {
+    require_fixture!();
+
+    let conn = connect_password("sess-pf-multi").await;
+    let mgr = PortForwardManager::new();
+    let session_id = conn.handle.session_id.clone();
+    let generation = conn.handle.generation;
+
+    let port_a = free_local_port();
+    let port_b = free_local_port();
+
+    let a = mgr
+        .start_forward(
+            forward_rule_to_sshd(&session_id, generation, port_a),
+            Some(conn.handle.clone()),
+        )
+        .await
+        .expect("start rule A");
+    let b = mgr
+        .start_forward(
+            forward_rule_to_sshd(&session_id, generation, port_b),
+            Some(conn.handle.clone()),
+        )
+        .await
+        .expect("start rule B");
+
+    // Both tunnels carry traffic at the same time.
+    let (banner_a, banner_b) = tokio::join!(
+        read_ssh_banner(port_a, Duration::from_secs(10)),
+        read_ssh_banner(port_b, Duration::from_secs(10)),
+    );
+    assert!(
+        banner_a.starts_with("SSH-2.0-"),
+        "rule A must carry traffic, got {banner_a:?}"
+    );
+    assert!(
+        banner_b.starts_with("SSH-2.0-"),
+        "rule B must carry traffic, got {banner_b:?}"
+    );
+
+    // A second rule on an already-bound port is refused.
+    let conflict = mgr
+        .start_forward(
+            forward_rule_to_sshd(&session_id, generation, port_a),
+            Some(conn.handle.clone()),
+        )
+        .await;
+    assert!(
+        conflict.is_err(),
+        "a rule on an already-bound port must be rejected"
+    );
+
+    // The surviving rules are unaffected by the rejected one.
+    assert_eq!(mgr.list_rules().len(), 2);
+
+    mgr.delete_forward(&a.id).expect("delete A");
+    mgr.delete_forward(&b.id).expect("delete B");
+    assert!(wait_until_port_free(port_a, Duration::from_secs(5)).await);
+    assert!(wait_until_port_free(port_b, Duration::from_secs(5)).await);
 }
