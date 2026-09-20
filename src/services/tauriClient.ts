@@ -2323,10 +2323,19 @@ export interface WorkspaceLayout {
   sftpPanelHeight: number;
 }
 
+/**
+ * Frontend default layout.
+ *
+ * MUST match the native default in `src-tauri/src/settings/layout.rs`
+ * (`impl Default for WorkspaceLayout`): the host list and terminal are visible,
+ * the AI and SFTP panels start collapsed. This is the first-paint layout used
+ * before the native store answers, so a mismatch would expand then collapse the
+ * optional panels on startup. `layoutDefaultsParity.test.ts` guards the match.
+ */
 export const DEFAULT_WORKSPACE_LAYOUT: WorkspaceLayout = {
   hostPanelVisible: true,
-  sftpPanelVisible: true,
-  aiPanelVisible: true,
+  sftpPanelVisible: false,
+  aiPanelVisible: false,
   demoLogVisible: true,
   hostPanelWidth: 260,
   aiPanelWidth: 380,
@@ -2343,11 +2352,13 @@ function normalizeWorkspaceLayout(raw: any): WorkspaceLayout {
     const parsed = Number(value);
     return Number.isFinite(parsed) ? parsed : fallback;
   };
+  // A missing visibility field falls back to the same default as the native
+  // serde fallback: hosts visible, AI and SFTP collapsed.
   return {
-    hostPanelVisible: bool(raw?.hostPanelVisible, true),
-    sftpPanelVisible: bool(raw?.sftpPanelVisible, true),
-    aiPanelVisible: bool(raw?.aiPanelVisible, true),
-    demoLogVisible: bool(raw?.demoLogVisible, true),
+    hostPanelVisible: bool(raw?.hostPanelVisible, DEFAULT_WORKSPACE_LAYOUT.hostPanelVisible),
+    sftpPanelVisible: bool(raw?.sftpPanelVisible, DEFAULT_WORKSPACE_LAYOUT.sftpPanelVisible),
+    aiPanelVisible: bool(raw?.aiPanelVisible, DEFAULT_WORKSPACE_LAYOUT.aiPanelVisible),
+    demoLogVisible: bool(raw?.demoLogVisible, DEFAULT_WORKSPACE_LAYOUT.demoLogVisible),
     hostPanelWidth: num(raw?.hostPanelWidth, DEFAULT_WORKSPACE_LAYOUT.hostPanelWidth),
     aiPanelWidth: num(raw?.aiPanelWidth, DEFAULT_WORKSPACE_LAYOUT.aiPanelWidth),
     sftpPanelHeight: num(raw?.sftpPanelHeight, DEFAULT_WORKSPACE_LAYOUT.sftpPanelHeight),

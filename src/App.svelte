@@ -65,9 +65,18 @@
 
   let isSettingsOpen = $state(false);
   let isReviewOpen = $state(false);
+  /**
+   * Panel visibility.
+   *
+   * These initial values are the *first* paint, shown before `getWorkspaceLayout()`
+   * resolves. They must equal the native default (`src-tauri/src/settings/layout.rs`,
+   * `impl Default for WorkspaceLayout`) and `DEFAULT_WORKSPACE_LAYOUT`, otherwise the
+   * workspace would visibly expand then collapse on startup. The default workspace is
+   * the host list plus the terminal; AI and SFTP open on demand.
+   */
   let isHostPanelVisible = $state(true);
-  let isSftpPanelVisible = $state(true);
-  let isAiPanelVisible = $state(true);
+  let isSftpPanelVisible = $state(false);
+  let isAiPanelVisible = $state(false);
   let isDemoLogVisible = $state(true);
   /** True once the persisted layout has been applied, so the save effect does not
    *  write the defaults over the user's stored layout before it is read. */

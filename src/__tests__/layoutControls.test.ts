@@ -8,6 +8,24 @@ async function flushUi() {
   await tick();
 }
 
+/**
+ * Polls until `predicate` holds, flushing the UI each tick.
+ *
+ * Bounded so a genuine failure surfaces as a clear timeout rather than a hang,
+ * and used instead of a fixed sleep so the test does not race the App's
+ * debounced layout writes.
+ */
+async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error('waitFor timed out waiting for the expected condition');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await flushUi();
+  }
+}
+
 describe('TopBar workspace layout controls', () => {
   let target: HTMLElement;
 
@@ -104,23 +122,29 @@ describe('Workspace layout persistence', () => {
 
     const App = (await import('../App.svelte')).default;
     const component = mount(App, { target });
-    await flushUi();
-    await flushUi();
+
+    // Wait until the workspace has read its persisted layout and performed the
+    // first debounced write. Only then is a later toggle guaranteed to schedule
+    // the write this test observes — otherwise the initial load's write could
+    // land after the toggle and mask it.
+    await waitFor(() => saveSpy.mock.calls.length > 0);
+    saveSpy.mockClear();
 
     (target.querySelector('[data-testid="btn-layout-menu"]') as HTMLButtonElement).click();
     await flushUi();
 
     const aiToggle = target.querySelector('[data-testid="layout-toggle-ai"]') as HTMLButtonElement;
     expect(aiToggle).not.toBeNull();
+    // Capture the current state so the assertion does not encode the default
+    // (the AI panel now starts collapsed): the write must reflect the toggle.
+    const aiWasVisible = aiToggle.getAttribute('aria-checked') === 'true';
     aiToggle.click();
 
-    // The write is debounced, so let the timer fire.
-    await new Promise((resolve) => setTimeout(resolve, 350));
-    await flushUi();
+    // The write is debounced, so wait for it rather than sleeping a fixed time.
+    await waitFor(() => saveSpy.mock.calls.length > 0);
 
-    expect(saveSpy).toHaveBeenCalled();
     const written = saveSpy.mock.calls[saveSpy.mock.calls.length - 1]?.[0];
-    expect(written?.aiPanelVisible).toBe(false);
+    expect(written?.aiPanelVisible).toBe(!aiWasVisible);
 
     unmount(component);
   });
