@@ -7,29 +7,24 @@
 # `cargo audit` is a BLOCKING CI gate (see .github/workflows/ci.yml). It exits
 # non-zero when a *new* vulnerability is found in the dependency graph.
 #
-# The advisories listed below were found by a real `cargo audit` run on this
-# tree and are acknowledged here (each with a reason and a target) so the gate
-# stays green for known issues while still failing on anything new. They are
-# also tracked as dependency debt in docs/tech-debt.md §7 — this file does NOT
-# make them go away.
+# The advisory listed below was found by a real `cargo audit` run on this tree
+# and is acknowledged here (with a reason and a target) so the gate stays green
+# for known issues while still failing on anything new. It is also tracked as
+# dependency debt in docs/tech-debt.md §7 — this file does NOT make it go away.
 #
-# Resolved and therefore NOT listed any more:
-#   RUSTSEC-2026-0285 (rustls 0.23.44) — fixed for real by bumping rustls to
-#   0.23.45 (`cargo update -p rustls`). The advisory is gone from the tree, so
-#   keeping an ignore entry would only mask a future regression.
+# Resolved and therefore NOT listed any more (keeping an ignore for a fixed
+# advisory would only mask a future regression):
+#   RUSTSEC-2026-0285 (rustls 0.23.44) — fixed by bumping rustls to 0.23.45
+#     (`cargo update -p rustls`). rustls is pulled only by reqwest, not by russh.
+#   RUSTSEC-2026-0154 (russh 0.45.0) — fixed by upgrading russh to 0.60.3.
+#   RUSTSEC-2026-0153 (russh-cryptovec 0.7.3) — same fix vehicle as russh 0.60.3.
 [advisories]
 ignore = [
-    # rsa 0.9.10 — Marvin Attack (timing side channel). Transitive via the SSH
-    # stack (both russh-keys and this repo's own ssh-key 0.6 dependency pull it).
-    # Upstream: "No fixed upgrade is available". Medium (5.9).
+    # rsa 0.9.10 — Marvin Attack (timing side channel). Medium (5.9).
+    # Upstream: "No fixed upgrade is available".
+    # After the russh 0.60.3 upgrade this is pulled ONLY by this repo's own
+    # `ssh-key` 0.6 dependency (`cargo tree -i rsa@0.9.10` → ssh-key v0.6.7 →
+    # shellaxon); russh itself now uses the `rsa` 0.10.0-rc chain. So upgrading
+    # russh cannot clear it — only dropping/replacing `ssh-key` 0.6 could.
     "RUSTSEC-2023-0071",
-
-    # russh 0.45.0 — Unbounded 32-bit allocation (HIGH, 7.5).
-    # Fix requires russh >= 0.60.3 (major jump); tracked as a separate upgrade
-    # task, not part of the release-engineering change.
-    "RUSTSEC-2026-0154",
-
-    # russh-cryptovec 0.7.3 — Unchecked CryptoVec allocation/growth (HIGH, 7.5).
-    # Same fix vehicle as russh >= 0.60.3.
-    "RUSTSEC-2026-0153",
 ]
