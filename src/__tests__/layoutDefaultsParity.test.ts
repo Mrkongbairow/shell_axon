@@ -1,7 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mount, tick, unmount } from 'svelte';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+// Import the *real* Rust and App sources as raw strings through Vite's `?raw`
+// loader. This keeps the anti-drift guarantee (we parse the actual files, never a
+// copy of the numbers) while dropping the runtime dependency on `node:fs` /
+// `process.cwd()`, so the test reads the same bytes no matter which directory it
+// is launched from and `svelte-check` stays clean under the restricted
+// `types: ["svelte", "vite/client"]` list (`vite/client` declares `*?raw`).
+import layoutSrc from '../../src-tauri/src/settings/layout.rs?raw';
+import appSrc from '../App.svelte?raw';
 import { DEFAULT_WORKSPACE_LAYOUT } from '../services/tauriClient';
 
 /**
@@ -15,20 +21,13 @@ import { DEFAULT_WORKSPACE_LAYOUT } from '../services/tauriClient';
  *      shown before the native layout read resolves).
  *
  * If they disagree the workspace visibly expands then collapses on startup, so
- * these tests read the real Rust source and the real App source rather than a
- * copy of the numbers. When you change the default in one place, change the
- * others too.
+ * these tests import the real Rust source and the real App source through Vite's
+ * `?raw` loader rather than a copy of the numbers. When you change the default in
+ * one place, change the others too.
  */
-
-const RUST_LAYOUT_PATH = resolve(process.cwd(), 'src-tauri/src/settings/layout.rs');
-const APP_PATH = resolve(process.cwd(), 'src/App.svelte');
 
 /** The message every parity assertion carries, so a failure points at the fix. */
 const SYNC_HINT = '前端默认布局必须与 Rust layout.rs 的 impl Default 一致 —— 改这里时必须同步 layout.rs';
-
-function readSource(path: string): string {
-  return readFileSync(path, 'utf8');
-}
 
 /** Extracts the body of `impl Default for WorkspaceLayout { ... }` (brace-matched). */
 function extractImplDefaultBlock(src: string): string {
@@ -70,16 +69,15 @@ function parseAppStateDefault(src: string, name: string): boolean {
 
 /** The native default, parsed straight from the Rust source. */
 function rustDefaultLayout() {
-  const src = readSource(RUST_LAYOUT_PATH);
-  const block = extractImplDefaultBlock(src);
+  const block = extractImplDefaultBlock(layoutSrc);
   return {
     hostPanelVisible: parseBoolField(block, 'host_panel_visible'),
     sftpPanelVisible: parseBoolField(block, 'sftp_panel_visible'),
     aiPanelVisible: parseBoolField(block, 'ai_panel_visible'),
     demoLogVisible: parseBoolField(block, 'demo_log_visible'),
-    hostPanelWidth: parseSizeFn(src, 'default_host_panel_width'),
-    aiPanelWidth: parseSizeFn(src, 'default_ai_panel_width'),
-    sftpPanelHeight: parseSizeFn(src, 'default_sftp_panel_height'),
+    hostPanelWidth: parseSizeFn(layoutSrc, 'default_host_panel_width'),
+    aiPanelWidth: parseSizeFn(layoutSrc, 'default_ai_panel_width'),
+    sftpPanelHeight: parseSizeFn(layoutSrc, 'default_sftp_panel_height'),
   };
 }
 
@@ -89,13 +87,12 @@ describe('workspace layout default parity (anti-drift)', () => {
   });
 
   it('App.svelte first-paint $state defaults equal the Rust impl Default', () => {
-    const src = readSource(APP_PATH);
     expect(
       {
-        hostPanelVisible: parseAppStateDefault(src, 'isHostPanelVisible'),
-        sftpPanelVisible: parseAppStateDefault(src, 'isSftpPanelVisible'),
-        aiPanelVisible: parseAppStateDefault(src, 'isAiPanelVisible'),
-        demoLogVisible: parseAppStateDefault(src, 'isDemoLogVisible'),
+        hostPanelVisible: parseAppStateDefault(appSrc, 'isHostPanelVisible'),
+        sftpPanelVisible: parseAppStateDefault(appSrc, 'isSftpPanelVisible'),
+        aiPanelVisible: parseAppStateDefault(appSrc, 'isAiPanelVisible'),
+        demoLogVisible: parseAppStateDefault(appSrc, 'isDemoLogVisible'),
       },
       SYNC_HINT
     ).toEqual({
