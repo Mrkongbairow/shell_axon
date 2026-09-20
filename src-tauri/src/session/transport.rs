@@ -13,7 +13,7 @@ use crate::hosts::model::{AuthMethod, HostProfile, HostProtocol};
 use crate::settings::secrets::{
     host_passphrase_key, host_password_key, host_private_key_key, SecretStore,
 };
-use russh::keys::key::PublicKey;
+use russh::keys::PublicKey;
 use russh::keys::PublicKeyBase64;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -98,7 +98,6 @@ pub struct SshClientHandler {
     verification_outcome: Arc<Mutex<Option<HostKeyVerificationResult>>>,
 }
 
-#[async_trait::async_trait]
 impl russh::client::Handler for SshClientHandler {
     type Error = russh::Error;
 
@@ -106,7 +105,7 @@ impl russh::client::Handler for SshClientHandler {
         &mut self,
         server_public_key: &PublicKey,
     ) -> Result<bool, Self::Error> {
-        let key_type = server_public_key.name().to_string();
+        let key_type = server_public_key.algorithm().as_str().to_string();
         let fingerprint = compute_public_key_fingerprint(server_public_key);
 
         let result = self.known_hosts.verify_host_key(
@@ -902,12 +901,12 @@ impl SshTransportHandler {
         }
 
         // 6. Real SSH Authentication
-        let auth_success = if let Some(ref pwd) = password_opt {
+        let auth_result = if let Some(ref pwd) = password_opt {
             match client_handle
                 .authenticate_password(&host.username, pwd)
                 .await
             {
-                Ok(success) => success,
+                Ok(result) => result,
                 Err(e) => {
                     return ConnectionAttemptOutcome::Failed {
                         error: TransportError::AuthenticationFailed {
@@ -918,11 +917,21 @@ impl SshTransportHandler {
                 }
             }
         } else if let Some(ref priv_key) = private_key_opt {
+            // 0.60.3 起 `authenticate_publickey` 要求 `PrivateKeyWithHashAlg`；
+            // 对 RSA 密钥必须显式协商 sha2 哈希（0.45 的 `Arc<KeyPair>` 内部自动完成），
+            // 否则会退回已被现代服务端拒绝的 ssh-rsa(SHA-1)。非 RSA 密钥忽略该参数。
+            let hash_alg = client_handle
+                .best_supported_rsa_hash()
+                .await
+                .ok()
+                .flatten()
+                .flatten();
+            let key = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(priv_key.clone()), hash_alg);
             match client_handle
-                .authenticate_publickey(&host.username, Arc::new(priv_key.clone()))
+                .authenticate_publickey(&host.username, key)
                 .await
             {
-                Ok(success) => success,
+                Ok(result) => result,
                 Err(e) => {
                     return ConnectionAttemptOutcome::Failed {
                         error: TransportError::AuthenticationFailed {
@@ -933,10 +942,13 @@ impl SshTransportHandler {
                 }
             }
         } else {
-            false
+            russh::client::AuthResult::Failure {
+                remaining_methods: russh::MethodSet::empty(),
+                partial_success: false,
+            }
         };
 
-        if !auth_success {
+        if !auth_result.success() {
             let method_name = host.auth_method.as_str().to_string();
             let _ = client_handle
                 .disconnect(russh::Disconnect::ByApplication, "Auth failed", "en")
@@ -1118,7 +1130,6 @@ pub mod tests {
         pub exec_responder: Option<TestExecResponder>,
     }
 
-    #[async_trait::async_trait]
     impl russh::server::Handler for TestServerHandler {
         type Error = russh::Error;
 
@@ -1132,6 +1143,7 @@ pub mod tests {
             } else {
                 Ok(russh::server::Auth::Reject {
                     proceed_with_methods: None,
+                    partial_success: false,
                 })
             }
         }
@@ -1224,7 +1236,7 @@ pub mod tests {
             _modes: &[(russh::Pty, u32)],
             session: &mut russh::server::Session,
         ) -> Result<(), Self::Error> {
-            session.channel_success(channel);
+            session.channel_success(channel)?;
             Ok(())
         }
 
@@ -1233,11 +1245,8 @@ pub mod tests {
             channel: russh::ChannelId,
             session: &mut russh::server::Session,
         ) -> Result<(), Self::Error> {
-            session.channel_success(channel);
-            let _ = session.data(
-                channel,
-                russh::CryptoVec::from_slice(b"Welcome to Test SSH Shell\r\n"),
-            );
+            session.channel_success(channel)?;
+            let _ = session.data(channel, b"Welcome to Test SSH Shell\r\n".to_vec());
             Ok(())
         }
 
@@ -1266,7 +1275,7 @@ pub mod tests {
                 let mut list = self.executed_commands.lock().unwrap();
                 list.push(cmd_str.clone());
             }
-            session.channel_success(channel);
+            session.channel_success(channel)?;
 
             let resp = if let Some(ref responder) = self.exec_responder {
                 responder(&cmd_str)
@@ -1275,11 +1284,10 @@ pub mod tests {
             };
 
             if !resp.stdout.is_empty() {
-                let _ = session.data(channel, russh::CryptoVec::from_slice(&resp.stdout));
+                let _ = session.data(channel, resp.stdout.clone());
             }
             if !resp.stderr.is_empty() {
-                let _ =
-                    session.extended_data(channel, 1, russh::CryptoVec::from_slice(&resp.stderr));
+                let _ = session.extended_data(channel, 1, resp.stderr.clone());
             }
             if let Some(code) = resp.exit_status {
                 let _ = session.exit_status_request(channel, code);
@@ -1298,7 +1306,7 @@ pub mod tests {
                 let mut list = self.input_bytes.lock().unwrap();
                 list.push(data.to_vec());
             }
-            let _ = session.data(channel, russh::CryptoVec::from_slice(data));
+            let _ = session.data(channel, data.to_vec());
             Ok(())
         }
     }
@@ -1335,7 +1343,7 @@ pub mod tests {
         let sk_priv = ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).unwrap();
         let openssh_str = sk_priv.to_openssh(ssh_key::LineEnding::LF).unwrap();
         let keypair = russh::keys::decode_secret_key(openssh_str.as_str(), None).unwrap();
-        let public_key = keypair.clone_public_key().unwrap();
+        let public_key = keypair.public_key().clone();
 
         let server_config = russh::server::Config {
             auth_rejection_time: Duration::from_millis(10),
@@ -1368,7 +1376,13 @@ pub mod tests {
                                 exec_responder: resp_clone.clone(),
                             };
                             tokio::spawn(async move {
-                                let _ = russh::server::run_stream(cfg, stream, handler).await;
+                                // 0.60.3: `run_stream` 返回 `RunningSession`（实现 `Future`），
+                                // 必须被 await 驱动，否则会话不会被推进。
+                                if let Ok(session) =
+                                    russh::server::run_stream(cfg, stream, handler).await
+                                {
+                                    let _ = session.await;
+                                }
                             });
                         }
                     }
@@ -1549,7 +1563,7 @@ pub mod tests {
         let sk_priv = ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).unwrap();
         let openssh_str = sk_priv.to_openssh(ssh_key::LineEnding::LF).unwrap();
         let keypair = russh::keys::decode_secret_key(openssh_str.as_str(), None).unwrap();
-        let pub_key = keypair.clone_public_key().unwrap();
+        let pub_key = keypair.public_key().clone();
 
         let fp1 = compute_public_key_fingerprint(&pub_key);
         let fp2 = compute_public_key_fingerprint(&pub_key);
