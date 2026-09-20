@@ -277,7 +277,7 @@ describe('SettingsModal Security Policies, Provider Management & Audit Chain', (
     providersTab.click();
     await flushUi();
 
-    expect(target.querySelector('[data-testid="btn-add-provider"]')).not.toBeNull();
+    expect(target.querySelector('[data-testid="provider-card-deepseek"]')).not.toBeNull();
     expect(target.textContent).toContain('DeepSeek 官方');
 
     // Tab 3: Preferences & Redaction Sandbox
@@ -357,13 +357,8 @@ describe('SettingsModal Security Policies, Provider Management & Audit Chain', (
     providersTab.click();
     await flushUi();
 
-    // Click add provider button
-    const addBtn = target.querySelector('[data-testid="btn-add-provider"]') as HTMLButtonElement;
-    expect(addBtn).not.toBeNull();
-    addBtn.click();
-    await flushUi();
-
-    // Verify provider type selector exists and contains only authoritative providers
+    // The provider selector is the detail form's real control: it lists only the
+    // authoritative providers and switches which one is edited.
     const typeSelect = target.querySelector('[data-testid="select-provider-type"]') as HTMLSelectElement;
     expect(typeSelect).not.toBeNull();
     const optionValues = Array.from(typeSelect.options).map((o) => o.value);
@@ -457,10 +452,6 @@ describe('SettingsModal Security Policies, Provider Management & Audit Chain', (
     providersTab.click();
     await flushUi();
 
-    const addBtn = target.querySelector('[data-testid="btn-add-provider"]') as HTMLButtonElement;
-    addBtn.click();
-    await flushUi();
-
     const typeSelect = target.querySelector('[data-testid="select-provider-type"]') as HTMLSelectElement;
     typeSelect.value = 'openai';
     typeSelect.dispatchEvent(new Event('change', { bubbles: true }));
@@ -508,10 +499,6 @@ describe('SettingsModal Security Policies, Provider Management & Audit Chain', (
     providersTab.click();
     await flushUi();
 
-    const addBtn = target.querySelector('[data-testid="btn-add-provider"]') as HTMLButtonElement;
-    addBtn.click();
-    await flushUi();
-
     const typeSelect = target.querySelector('[data-testid="select-provider-type"]') as HTMLSelectElement;
     typeSelect.value = 'openai';
     typeSelect.dispatchEvent(new Event('change', { bubbles: true }));
@@ -544,10 +531,6 @@ describe('SettingsModal Security Policies, Provider Management & Audit Chain', (
 
     const providersTab = target.querySelector('[data-testid="tab-providers"]') as HTMLButtonElement;
     providersTab.click();
-    await flushUi();
-
-    const addBtn = target.querySelector('[data-testid="btn-add-provider"]') as HTMLButtonElement;
-    addBtn.click();
     await flushUi();
 
     const typeSelect = target.querySelector('[data-testid="select-provider-type"]') as HTMLSelectElement;

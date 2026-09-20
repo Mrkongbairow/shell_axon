@@ -127,7 +127,6 @@
   ];
 
   let isEditingProvider = $state(false);
-  let isEditingExisting = $state(false);
   let providerFormId = $state<string | null>(null);
   let providerFormName = $state('');
   let providerFormProtocol = $state('DeepSeek 官方');
@@ -182,28 +181,20 @@
     }
   }
 
-  function openAddProvider() {
-    isEditingExisting = false;
-    const firstDef = AUTHORITATIVE_PROVIDERS[0];
-    if (firstDef) {
-      providerFormId = firstDef.id;
-      providerFormName = firstDef.name;
-      providerFormProtocol = firstDef.protocol;
-      providerFormUrl = firstDef.baseUrl;
-      providerFormModel = firstDef.defaultModel;
-    }
-    providerFormKey = '';
-    providerFormTimeout = 30;
-    providerFormTemperature = 0.3;
-    providerFormMaxTokens = 2048;
-    providerFormStream = true;
-    providerFormMaxRetries = 0;
-    providerFormDefault = false;
-    providerFormError = null;
-    isEditingProvider = true;
-  }
-
+  /**
+   * Switches which provider the detail form edits.
+   *
+   * The workspace ships a fixed set of eight authoritative providers, so there is no
+   * "add" flow: selecting a provider means loading the configuration that already
+   * exists for it. The provider list is the source of truth; the authoritative
+   * defaults are only a fallback for a provider the backend has not returned.
+   */
   function handleProviderSelectChange(newId: string) {
+    const existing = providers.find((p) => p.id === newId);
+    if (existing) {
+      openEditProvider(existing);
+      return;
+    }
     const def = AUTHORITATIVE_PROVIDERS.find((p) => p.id === newId);
     if (!def) return;
     providerFormId = def.id;
@@ -213,10 +204,10 @@
     providerFormModel = def.defaultModel;
     providerFormKey = '';
     providerFormError = null;
+    isEditingProvider = true;
   }
 
   function openEditProvider(p: AiProviderConfig) {
-    isEditingExisting = true;
     providerFormId = p.id;
     providerFormName = p.name;
     providerFormProtocol = p.protocol;
@@ -233,7 +224,11 @@
     isEditingProvider = true;
   }
 
-  /** The provider the detail form currently describes. */
+  /**
+   * The provider the detail form currently describes.
+   *
+   * Used to show its real status in the header instead of a fixed "已启用" label.
+   */
   const activeProviderConfig = $derived(
     providers.find((p) => p.id === providerFormId) ?? null
   );
@@ -842,9 +837,7 @@
                   <h3>服务商</h3>
                   <span>{providers.length} 个内置适配器</span>
                 </div>
-                <button class="btn-add-provider" onclick={openAddProvider} data-testid="btn-add-provider">＋</button>
               </div>
-              <div class="provider-search">⌕ 搜索服务商</div>
               <div class="provider-list">
                 {#each providers as provider (provider.id)}
                   <button
@@ -887,25 +880,32 @@
                     <h3>{providerFormName || '选择服务商'}</h3>
                     <span>{providerFormProtocol}</span>
                   </div>
-                  <span class="enabled-pill">已启用</span>
+                  {#if providerFormId}
+                    {@const detailStatus = activeProviderConfig?.status ?? 'unconfigured'}
+                    <span
+                      class="status-pill"
+                      class:connected={detailStatus === 'connected'}
+                      class:error={detailStatus === 'error'}
+                      class:testing={detailStatus === 'testing'}
+                      data-testid="provider-detail-status"
+                    >{providerStatusLabel(detailStatus)}</span>
+                  {/if}
                 </div>
 
-                <div class="config-tabs"><span class="active">连接配置</span><span>模型参数</span><span>高级参数</span></div>
+                <h4 class="form-section-title">连接配置</h4>
 
                 {#if providerFormError}<div class="form-error">{providerFormError}</div>{/if}
 
                 <div class="form-row">
                   <label for="p-type">服务商类型</label>
-                  {#if isEditingExisting}
-                    <input id="p-type" type="text" value={providerFormName} disabled class="input-disabled" />
-                    <select class="visually-hidden" data-testid="select-provider-type" value={providerFormId || 'deepseek'} aria-hidden="true" tabindex="-1">
-                      {#each AUTHORITATIVE_PROVIDERS as auth}<option value={auth.id}>{auth.name}</option>{/each}
-                    </select>
-                  {:else}
-                    <select id="p-type" data-testid="select-provider-type" value={providerFormId || 'deepseek'} onchange={(e) => handleProviderSelectChange((e.target as HTMLSelectElement).value)}>
-                      {#each AUTHORITATIVE_PROVIDERS as auth}<option value={auth.id}>{auth.name} ({auth.protocol})</option>{/each}
-                    </select>
-                  {/if}
+                  <select
+                    id="p-type"
+                    data-testid="select-provider-type"
+                    value={providerFormId || 'deepseek'}
+                    onchange={(e) => handleProviderSelectChange((e.target as HTMLSelectElement).value)}
+                  >
+                    {#each AUTHORITATIVE_PROVIDERS as auth}<option value={auth.id}>{auth.name} ({auth.protocol})</option>{/each}
+                  </select>
                 </div>
 
                 <div class="form-row"><label for="p-name">配置名称</label><input id="p-name" type="text" bind:value={providerFormName} required /></div>
@@ -915,6 +915,8 @@
                   <label for="p-key">API Key <small>{providerFormId === 'ollama' ? '本地模型无需密钥' : '留空保留现有密钥'}</small></label>
                   <input id="p-key" type="password" bind:value={providerFormKey} placeholder={providerFormId === 'ollama' ? '本地无需密钥' : '••••••••••••••••'} disabled={providerFormId === 'ollama'} />
                 </div>
+
+                <h4 class="form-section-title">模型参数</h4>
 
                 <div class="model-params-grid">
                   <div class="form-row"><label for="p-model">默认模型</label><input id="p-model" type="text" bind:value={providerFormModel} required /></div>
@@ -966,7 +968,7 @@
                 {/if}
 
                 <div class="provider-form-actions">
-                  {#if isEditingExisting && providerFormId}
+                  {#if providerFormId}
                     <button type="button" class="action-link danger" onclick={() => handleDeleteProvider(providerFormId!)}>删除配置</button>
                   {/if}
                   <span></span>
@@ -1444,16 +1446,6 @@
     justify-content: space-between;
     gap: 16px;
     margin-bottom: 10px;
-  }
-
-  .btn-add-provider {
-    padding: 4px 12px;
-    background: var(--accent-teal);
-    color: #000;
-    font-weight: 600;
-    font-size: 11px;
-    border-radius: var(--radius-sm);
-    white-space: nowrap;
   }
 
   .alert-box {
@@ -2104,16 +2096,6 @@
     font-size: 10px;
   }
 
-  .provider-search {
-    margin: 12px 0 10px;
-    padding: 7px 9px;
-    color: var(--text-muted);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-md);
-    font-size: 11px;
-  }
-
   .provider-list {
     display: flex;
     flex-direction: column;
@@ -2238,14 +2220,42 @@
     margin: 4px 0 0;
   }
 
-  .security-chip,
-  .enabled-pill {
+  .security-chip {
     padding: 3px 8px;
     border: 1px solid rgba(45, 212, 191, 0.35);
     border-radius: 999px;
     color: var(--accent-teal);
     background: rgba(45, 212, 191, 0.07);
     font-size: 9px;
+  }
+
+  /* Detail-header status pill. Neutral by default (untested / unconfigured) so an
+     untested provider never borrows the "connected" green. */
+  .status-pill {
+    padding: 3px 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: 999px;
+    color: var(--text-secondary);
+    background: var(--bg-surface);
+    font-size: 9px;
+  }
+
+  .status-pill.connected {
+    border-color: rgba(45, 212, 191, 0.35);
+    color: var(--accent-teal);
+    background: rgba(45, 212, 191, 0.07);
+  }
+
+  .status-pill.testing {
+    border-color: rgba(245, 158, 11, 0.35);
+    color: var(--status-amber);
+    background: rgba(245, 158, 11, 0.07);
+  }
+
+  .status-pill.error {
+    border-color: rgba(239, 68, 68, 0.35);
+    color: var(--status-red);
+    background: rgba(239, 68, 68, 0.07);
   }
 
   .provider-config-form {
@@ -2257,25 +2267,16 @@
     gap: 11px;
   }
 
-  .provider-title-row .enabled-pill {
+  .provider-title-row .status-pill {
     margin-left: auto;
   }
 
-  .config-tabs {
-    display: flex;
-    gap: 26px;
-    border-bottom: 1px solid var(--border-subtle);
-  }
-
-  .config-tabs span {
-    padding: 8px 0;
-    color: var(--text-muted);
+  /* Plain section label — deliberately not styled as a clickable tab. */
+  .form-section-title {
+    margin: 4px 0 0;
+    color: var(--text-secondary);
     font-size: 11px;
-  }
-
-  .config-tabs span.active {
-    color: var(--accent-teal);
-    border-bottom: 2px solid var(--accent-teal);
+    font-weight: 600;
   }
 
   .provider-config-form .form-row input,
@@ -2410,14 +2411,6 @@
 
   .permission-row b.enabled {
     color: var(--accent-teal);
-  }
-
-  .visually-hidden {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
   }
 
   @media (max-width: 1120px) {
