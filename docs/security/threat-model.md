@@ -73,7 +73,7 @@ execution primitives. Protected assets:
   - Bounded file size, line count and record count
 ───────────────────────────────── [ Boundary 7: Execution Boundary ]
 [ Operating System & Remote Target ]
-  - PTY channels; SFTP subsystem; port forwards; gated remote exec
+  - PTY channels; SFTP subsystem; local port forwards; gated remote exec
 ```
 
 ---
@@ -316,33 +316,46 @@ Any change must preserve these:
 
 Stated plainly, because the distinction matters for release.
 
-**Verified by automated tests** (backend 400, frontend 137 as of the last run): the broker
+**Verified by automated tests** (backend: 411 unit tests passed + 1 ignored, plus 29 integration/E2E tests; frontend: 148 passed across 15 files — as of the 2026-09-20 run): the broker
 invariants (single-use grants, replay tombstones, expiry, bounded stores), typed
 capability and digest binding, endpoint-change authorization revocation, host-deletion
 ordering including the partial-failure path, storage protection and upgrade behaviour,
 queue bounds, credential redaction and error sanitisation, provider endpoint policy and
 redirect/proxy behaviour, and runtime validation of native event payloads.
 
+**Verified against a real transport** — the Docker-backed suite
+(`src-tauri/tests/e2e_docker.rs`, run via `tests/e2e/run.sh`) drives the real transport
+against a **disposable containerized OpenSSH server**: SSH connect and authentication
+(password and key file), host-key verification including pin capture and changed-key
+refusal, PTY channels (echo, resize, Ctrl-C, exit, unicode, client disconnect), SFTP
+transfers and guarded mutations, and local (L) port forwarding carrying real bytes through
+the tunnel. This exercises a *disposable* server only; no operator-owned server has been
+used.
+
 **Verified by code inspection only** — the guarantee is enforced in the code path but has
 not been exercised against real infrastructure:
 
-- **Real SSH**: host key verification, PTY allocation, remote exec and SFTP transfers have
-  never been run against a real SSH server in this environment. Session teardown is
-  exercised against in-process fakes, so the cascade (AI cancellation, proposal
-  invalidation, PTY/SFTP/port-forward teardown) is verified as *call sequencing*, not as
-  observed release of real sockets and processes.
+- **Session-teardown cascade**: the cascade from a session ending into AI-request
+  cancellation, proposal invalidation and PTY/SFTP/port-forward teardown is exercised
+  against in-process fakes as *call sequencing*. The real-transport suite above observes
+  the release of the sockets and PTY/SFTP/port-forward resources themselves, but the
+  AI-cancellation and proposal-invalidation arms remain fake-only, and none of it has run
+  against an operator-owned server.
 - **Windows Credential Manager**: the keyring path is implemented and failure to delete is
   reported, but it has not been tested against a real locked or unavailable store.
 - **Hardware-backed keys**: not implemented.
 - **Code signing and installer behaviour**: not implemented.
 
+**Performed — dependency vulnerability scan:** `cargo audit` (RustSec) and `npm audit`
+run in CI (`.github/workflows/ci.yml`) and locally. The latest run reports no known
+vulnerabilities and a single documented exemption (`RUSTSEC-2023-0071`, `rsa`, no upstream
+fix). The scan date is recorded with each run.
+
 **Not performed:**
 
-- A dependency vulnerability scan with current advisories (requires network access; the
-  result must record its scan date).
 - Fuzzing / property tests for the proposal parser, path grammar, provider URL policy and
   the ANSI/event decoders.
-- An end-to-end acceptance run against a real server.
+- An end-to-end acceptance run against an operator-owned, non-disposable server.
 
 This section should be revised as each of those is completed, and the revision dated.
 
@@ -350,9 +363,11 @@ This section should be revised as each of those is completed, and the revision d
 
 ## 7. Residual Risks
 
-1. **Real-transport guarantees are unproven.** Every SSH, PTY and SFTP claim above rests on
-   unit tests over fakes plus code inspection. A real server is the only thing that
-   settles it.
+1. **Real-transport guarantees are only partly proven.** SSH, PTY, SFTP and local port
+   forwarding are now exercised against a disposable containerized OpenSSH server
+   (`tests/e2e/run.sh`). What remains unproven is behaviour against an operator-owned,
+   non-disposable server, and the AI-cancellation / proposal-invalidation arms of the
+   teardown cascade.
 2. **Local audit immutability is not guaranteed.** The hash chain is tamper-evident against
    in-chain modification but cannot prevent tail truncation or full-log replacement on
    local storage without an authenticated external checkpoint.

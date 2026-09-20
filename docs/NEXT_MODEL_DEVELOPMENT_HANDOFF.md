@@ -4,6 +4,10 @@
 > 项目目录：`D:\irain\shell_axon`  
 > 当前定位：Windows 桌面端 AI SSH 客户端，技术栈为 Tauri 2 + Rust + Svelte 5 + TypeScript + xterm.js。
 
+> ⚠️ **历史文档（point-in-time）**：本文档是 2026-09-16 的交接快照。其中 P0/P1 任务多已完成，测试基线（§2.4）与功能状态已过时——例如 P0-09「建立真实端到端测试环境」与 P1-04「实现真正的 SSH 本地端口转发」均已交付。**当前状态以 `README.md`、`docs/DEVELOPMENT_PLAN.md`、`docs/security/threat-model.md` 为准。** 保留本文仅作开发过程记录，正文不再随代码更新。
+
+---
+
 ## 1. 给下一位模型的直接任务说明
 
 你接手的是一个已经有较多界面和后端基础能力、但仍处于试用阶段的 AI SSH 客户端。不要根据页面上出现了某个按钮就假定对应业务已经可用，也不要用假数据、Demo 输出或仅前端状态伪装功能完成。

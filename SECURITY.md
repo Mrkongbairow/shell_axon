@@ -12,7 +12,7 @@ which of these are backed by automated tests and which rest on code inspection o
 | Domain | Guarantee | Non-Guarantee / Open Item |
 |---|---|---|
 | **AI Suggestions** | Treated as untrusted input. Materialized as typed, digest-bound proposals that a human must approve. Real providers are supported through a closed provider enum with fixed official endpoints. | Prompt-injection defence is bounded by policy denial and by typed capabilities, not by filtering model output. |
-| **Execution Surface** | Real SSH: host-key verification, PTY channels, bounded remote exec, SFTP with atomic no-replace commits, and port forwards. Execution consumes typed capability data assembled natively; a model-supplied string is never executed. | Real-server acceptance has not been performed. Hardware-backed keys and code signing are not implemented. |
+| **Execution Surface** | Real SSH: host-key verification, PTY channels, bounded remote exec, SFTP with atomic no-replace commits, and local (L) port forwards. Remote (R) and dynamic/SOCKS (D) forwarding are intentionally not implemented. Execution consumes typed capability data assembled natively; a model-supplied string is never executed. | Real-server acceptance has not been performed. Hardware-backed keys and code signing are not implemented. |
 | **Security Policy** | `ConfirmPerOperation` with mandatory human confirmation; deny-by-default. `shell:execute` is a prohibited capability that cannot be opted into, and arbitrary shell strings are classified High or Critical. | — |
 | **Approval Grants** | Bound to canonical digest, host, session, generation, endpoint and policy revision; single-use with an OS-random nonce; auto-expiring; removed on every exit path. | Grants are in-memory only and are not persisted across restarts, by design. |
 | **Host Identity** | First trust is an explicit user act showing the endpoint and fingerprint in a native dialog. A changed key is refused by default. Challenges are one-shot, time-limited and endpoint-bound. Pins survive restarts and are retained when a host is deleted unless explicitly dropped. | Trust on first use is only as strong as the user's out-of-band verification. |
@@ -42,7 +42,7 @@ All contributors and implementation workers must adhere to these non-negotiable 
 We welcome responsible security disclosures. If you identify a vulnerability or security defect:
 
 1. **Do not create a public GitHub issue.**
-2. Send a detailed report to the security team via email at `security@shellaxon.local` (or designated private security advisory channel).
+2. Send a detailed report to the security team via the private channel published in this repository (or a GitHub private security advisory). The contact address is a placeholder to be provided by the project owner before public release — `security@shellaxon.local` is not a live mailbox.
 3. Include:
    - Component affected (e.g. Security Broker, Context Redactor, Tauri IPC, Frontend)
    - Step-by-step reproduction instructions or proof-of-concept

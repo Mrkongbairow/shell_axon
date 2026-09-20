@@ -13,7 +13,7 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
 7. Secrets remain in the Rust/native trust boundary and system credential store. They are never persisted in frontend state, ordinary configuration, prompts, telemetry, or logs.
 8. Host-key verification is mandatory. Changed keys fail closed; first-use trust must be an explicit user action with a visible fingerprint.
 9. Audit records are append-only and tamper-evident, and contain no plaintext secrets.
-10. `SuggestOnly` policy mode is enforced in the initial product. The security broker is proven in isolation before transports are attached.
+10. `ConfirmPerOperation` policy mode is enforced: every real execution requires explicit, per-operation human confirmation, with deny-by-default as the fail-closed fallback.
 
 "Automatic execution" is not part of the initial product. It may only be considered later for narrowly typed, reversible, read-only operations after a separate security review.
 
@@ -43,9 +43,9 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
   - Native command loop with privileged command interception (`[Shellaxon 安全 Broker 拦截]`).
   - Split terminal view with error log monitoring and "解释报错" integration.
 
-- **Settings, Native Secret Vault & Redaction Sandbox (`src-tauri/src/settings/`, `src/components/SettingsModal.svelte`)**:
+- **Settings, OS Secret Store & Redaction Sandbox (`src-tauri/src/settings/`, `src/components/SettingsModal.svelte`)**:
   - User workspace preferences (font size, history lines, max context bytes).
-  - Native-only in-memory `key_vault` keeping provider API keys out of frontend state and disk serialization.
+  - Provider API keys are held only in the OS credential store (Windows Credential Manager / macOS Keychain / Linux Secret Service), never in frontend state or on-disk config/JSON.
   - Key masking (`sk-••••`) and honest provider connectivity testing (no fake success without external network/keys).
   - Interactive context redaction sandbox for validating scrubbing rules against sensitive patterns.
   - Live audit chain viewer and integrity verification.
@@ -58,7 +58,7 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
 
 - **Auxiliary Tools (`src/components/SftpPanel.svelte`)**:
   - Native SFTP explorer with bounded navigation, preview, guarded mutations, upload/download tickets, and transfer progress.
-  - Experimental local-loopback listener management. This is not an SSH traffic relay and remote/dynamic forwarding is unavailable.
+  - Local (L) port forwarding: a loopback listener relays each accepted connection over an SSH `direct-tcpip` channel. Remote (R) and dynamic/SOCKS (D) forwarding are intentionally not implemented.
   - Process inspector with live search and security review termination triggers.
   - Docker container monitoring with log inspection and restart review triggers.
   - Quick snippet library with terminal insertion and high-risk review modal triggers.
@@ -85,7 +85,7 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
   - Remote SSH-2.0 banner negotiation and protocol identification.
   - Strict known-host verification (`src-tauri/src/session/known_hosts.rs`) with persistent fingerprint pinning in `known_hosts.json`.
   - Fail-closed security on host-key mismatch (`HostKeyMismatch`); explicit user confirmation for first-seen hosts (`FirstTrustRequired`).
-  - Multi-method authentication validation (password via native vault, key file verification, SSH agent socket check).
+  - Multi-method authentication validation (password via the OS credential store, key file verification, SSH agent socket check).
   - Explicit separation between demo sandbox fixtures and real native host transports.
 
 - **Native SFTP Operations & Mutation Review Gating (`src-tauri/src/session/sftp.rs`)**:
@@ -95,7 +95,7 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
   - Production text overwrite remains disabled until atomic replacement and rollback can be proven for the target server.
 
 - **Port Forwarding Lifecycle (`src-tauri/src/session/port_forward.rs`)**:
-  - Native loopback TCP listener validation and binding only; there is no SSH channel relay yet.
+  - Local (L) forwarding over a real SSH `direct-tcpip` channel, bound to loopback only; remote (R) and dynamic (D) forwarding are intentionally not implemented.
   - Status management (`active`, `paused`), byte counter accounting, and graceful shutdown.
 
 - **Remote Host Tools & Container Operations (`src-tauri/src/session/tools.rs`)**:
@@ -109,7 +109,7 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
 - External AI provider connectivity requires outbound internet access and valid user API keys.
 - Hardware-backed FIDO2/TouchID presence confirmations for critical production mutation grants.
 - A disposable real-server end-to-end campaign and the final security scan are required before production-server approval.
-- Real SSH port relay and RDP/Serial/TIL transports remain future work.
+- Remote (R) and dynamic/SOCKS (D) SSH port forwarding, and RDP/Serial/TIL transports, remain future work.
 
 ## Quality gates
 
@@ -120,5 +120,5 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
   - Security broker denial, approval, replay, and expiry.
   - Host CRUD and form validation.
   - Session lifecycle and ANSI escape stripping.
-  - Native secret vault key masking and honest provider diagnostics.
+  - Native secret-store key masking and honest provider diagnostics.
   - AI chat prompt generation and operation review dialog invariants.
