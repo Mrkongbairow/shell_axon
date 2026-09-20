@@ -1,0 +1,94 @@
+name: CI
+
+# Runs on every push and pull request. There is currently no remote configured,
+# so this pipeline is validated locally (see docs/tech-debt.md and the delivery
+# notes) — the individual commands are the same ones a developer runs by hand.
+on:
+  push:
+  pull_request:
+
+# One run per ref; a new push cancels the previous in-flight run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Least privilege: CI only reads the repository.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  frontend:
+    name: Frontend (vitest · svelte-check · npm audit)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Unit tests (vitest)
+        run: npm test
+
+      # Gate: `svelte-check` exits non-zero when it finds any error. It is run
+      # directly (never piped into `tail`/`head`) so the step observes
+      # svelte-check's own exit code; a pipe would mask it with the pipe's code.
+      - name: Type & Svelte check (must be 0 errors)
+        run: npm run check
+
+      # Gate: `npm audit` exits non-zero when advisories are found.
+      - name: Dependency audit (npm)
+        run: npm audit
+
+  rust:
+    name: Rust (fmt · clippy · test · cargo audit)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Formatting (cargo fmt --check)
+        run: cargo fmt --check
+        working-directory: src-tauri
+
+      - name: Lints (clippy, deny warnings)
+        run: cargo clippy --all-targets -- -D warnings
+        working-directory: src-tauri
+
+      # `--locked` fails if Cargo.lock is out of date, so the lockfile is part of
+      # the contract. The Docker-backed E2E suite (`tests/e2e/run.sh`) is NOT run
+      # here: it needs a Docker daemon plus the fixture, so it stays a separate,
+      # explicitly-invoked suite rather than a per-push gate.
+      - name: Tests (cargo test --locked)
+        run: cargo test --locked
+        working-directory: src-tauri
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      # Gate: `cargo audit` exits non-zero when a vulnerable dependency is found.
+      # It auto-reads `src-tauri/.cargo/audit.toml`, which acknowledges four
+      # known advisories on the SSH/TLS dependency chain (see docs/tech-debt.md
+      # §7). Any *new* advisory still fails this step.
+      - name: Dependency audit (cargo audit)
+        run: cargo audit
+        working-directory: src-tauri
