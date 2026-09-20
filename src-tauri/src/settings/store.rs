@@ -99,10 +99,20 @@ impl SettingsStore {
                             let is_valid =
                                 validate_and_canonicalize_endpoint(&p.id, &p.protocol, &p.base_url)
                                     .is_ok();
-                            p.status = if is_valid {
-                                ProviderStatus::Ready
-                            } else {
+                            // A real connection-test verdict must survive a restart: only
+                            // fall back to "configured, untested" (`Ready`) when no verdict
+                            // was ever recorded. An endpoint that no longer validates is
+                            // always an error.
+                            let has_tested_verdict = matches!(
+                                p.status,
+                                ProviderStatus::Connected | ProviderStatus::Error
+                            );
+                            p.status = if !is_valid {
                                 ProviderStatus::Error
+                            } else if has_tested_verdict {
+                                p.status
+                            } else {
+                                ProviderStatus::Ready
                             };
                             self.provider_order.push(p.id.clone());
                             self.providers.insert(p.id.clone(), p);
@@ -288,6 +298,19 @@ impl SettingsStore {
         if let Some(p) = self.providers.get_mut(id) {
             p.status = status;
             self.persist_providers();
+        }
+    }
+
+    /// Records that a connection test is in flight for this provider.
+    ///
+    /// Deliberately **not** persisted. "Testing" is a transient state owned by the
+    /// in-flight request; writing it to disk would leave a provider stuck on
+    /// "testing" if the process exits mid-test, which is less honest than the last
+    /// real verdict. Only the terminal outcomes (`Connected` / `Error`) are written,
+    /// by `update_provider_status`.
+    pub fn mark_provider_testing(&mut self, id: &str) {
+        if let Some(p) = self.providers.get_mut(id) {
+            p.status = ProviderStatus::Testing;
         }
     }
 
@@ -1102,6 +1125,114 @@ mod tests {
 
         let store2 = SettingsStore::new(secrets, Some(storage));
         assert_eq!(store2.get_settings().terminal_font_size, 18);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    /// CORE INVARIANT: no provider is reported `Connected` until a real connection
+    /// test has succeeded. A fresh install has *configured but untested* providers
+    /// (Ollama) and *unconfigured* ones — never a verified connection. The UI reads
+    /// `Connected` as "已连接", so this is the state that must not be faked.
+    #[test]
+    fn no_provider_is_connected_before_a_successful_test() {
+        let mut store = SettingsStore::default();
+
+        for p in store.list_providers() {
+            assert_ne!(
+                p.status,
+                ProviderStatus::Connected,
+                "provider '{}' must not be Connected before any successful test",
+                p.id
+            );
+        }
+
+        // Ollama has a valid default loopback endpoint, but a valid endpoint is not
+        // a verdict: it is "configured, not yet tested".
+        let ollama = store.get_provider("ollama").expect("ollama").clone();
+        assert_eq!(ollama.status, ProviderStatus::Ready);
+        assert_ne!(ollama.status, ProviderStatus::Connected);
+
+        // Saving a provider config (even with a key) yields "configured, untested",
+        // never a verified connection.
+        let keyed = store.get_provider("deepseek").expect("deepseek").clone();
+        let saved = store
+            .save_provider(keyed, Some("sk-test-key-1234567890".to_string()))
+            .expect("save keyed provider");
+        assert_eq!(saved.status, ProviderStatus::Ready);
+        assert_ne!(saved.status, ProviderStatus::Connected);
+
+        let saved_ollama = store.save_provider(ollama, None).expect("save ollama");
+        assert_eq!(saved_ollama.status, ProviderStatus::Ready);
+    }
+
+    /// A connection-test verdict survives a store restart, so reopening settings
+    /// shows the same result. Both terminal outcomes are covered, including the
+    /// keyless provider whose status the loader otherwise recomputes.
+    #[test]
+    fn a_connection_test_verdict_is_persisted_across_a_restart() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "shellaxon_provider_status_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let storage = StorageManager::new(&temp_dir);
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        {
+            let mut store = SettingsStore::new(secrets.clone(), Some(storage.clone()));
+            store.update_provider_status("deepseek", ProviderStatus::Connected);
+            store.update_provider_status("openai", ProviderStatus::Error);
+            // A keyless provider's real verdict must not be recomputed away on load.
+            store.update_provider_status("ollama", ProviderStatus::Connected);
+        }
+
+        let reopened = SettingsStore::new(secrets, Some(storage));
+        assert_eq!(
+            reopened.get_provider("deepseek").unwrap().status,
+            ProviderStatus::Connected
+        );
+        assert_eq!(
+            reopened.get_provider("openai").unwrap().status,
+            ProviderStatus::Error
+        );
+        assert_eq!(
+            reopened.get_provider("ollama").unwrap().status,
+            ProviderStatus::Connected,
+            "a keyless provider's recorded verdict must survive a restart"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    /// The in-flight "testing" marker is not persisted: a provider is never left
+    /// reporting "testing" after the process restarts, and it never clobbers a
+    /// previously recorded verdict on disk.
+    #[test]
+    fn the_in_flight_testing_marker_is_not_persisted() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "shellaxon_provider_testing_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let storage = StorageManager::new(&temp_dir);
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        {
+            let mut store = SettingsStore::new(secrets.clone(), Some(storage.clone()));
+            store.update_provider_status("deepseek", ProviderStatus::Connected);
+            store.mark_provider_testing("deepseek");
+            // In memory the provider is now "testing"...
+            assert_eq!(
+                store.get_provider("deepseek").unwrap().status,
+                ProviderStatus::Testing
+            );
+        }
+
+        // ...but the persisted verdict is unchanged.
+        let reopened = SettingsStore::new(secrets, Some(storage));
+        assert_eq!(
+            reopened.get_provider("deepseek").unwrap().status,
+            ProviderStatus::Connected,
+            "a transient 'testing' marker must never be persisted"
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

@@ -22,7 +22,7 @@
     previewContextRedaction,
   } from '../services/tauriClient';
   import type { SecurityPolicySummary, RedactionResult } from '../types/security';
-  import type { AiProviderConfig, AppSettings, AuditEventItem } from '../types/workspace';
+  import type { AiProviderConfig, AppSettings, AuditEventItem, ProviderStatus } from '../types/workspace';
 
   interface Props {
     isOpen: boolean;
@@ -233,6 +233,37 @@
     isEditingProvider = true;
   }
 
+  /** The provider the detail form currently describes. */
+  const activeProviderConfig = $derived(
+    providers.find((p) => p.id === providerFormId) ?? null
+  );
+
+  /**
+   * Human-readable label for each provider status.
+   *
+   * Every status gets its own wording. In particular `ready` ("configured, not yet
+   * tested") and `connected` ("a test passed") must never render as the same text:
+   * collapsing them is what let an untested provider look connected.
+   */
+  function providerStatusLabel(status: ProviderStatus | undefined): string {
+    switch (status) {
+      case 'connected':
+        return '连接测试通过';
+      case 'ready':
+        return '已配置 · 未测试';
+      case 'testing':
+        return '正在测试…';
+      case 'error':
+        return '测试失败';
+      case 'unconfigured':
+        return '未配置';
+      case 'pending':
+        return '待确认';
+      default:
+        return '未配置';
+    }
+  }
+
   async function handleSaveProvider(e: Event) {
     e.preventDefault();
     providerFormError = null;
@@ -354,6 +385,14 @@
       testResultMessage = { id, success: false, text: msg };
     } finally {
       testingProviderId = null;
+      // The native side persists the verdict (Connected / Error). Re-read it so the
+      // list shows the same status as the detail, and so a failed test is still
+      // visible the next time settings is opened.
+      try {
+        providers = await listAiProviders();
+      } catch {
+        // A failed refresh must not hide the banner that was just shown.
+      }
     }
   }
 
@@ -812,13 +851,20 @@
                     class="provider-card"
                     class:active={providerFormId === provider.id}
                     onclick={() => openEditProvider(provider)}
+                    data-testid={`provider-card-${provider.id}`}
                   >
                     <span class="provider-avatar">{provider.name.slice(0, 1).toUpperCase()}</span>
                     <span class="provider-card-copy">
                       <strong>{provider.name}</strong>
-                      <small>{provider.isDefault ? '默认 · ' : ''}{provider.status === 'ready' || provider.status === 'connected' ? '已连接' : '待配置'}</small>
+                      <small>{provider.isDefault ? '默认 · ' : ''}{providerStatusLabel(provider.status)}</small>
                     </span>
-                    <span class="provider-dot" class:ready={provider.status === 'ready' || provider.status === 'connected'}></span>
+                    <span
+                      class="provider-dot"
+                      class:connected={provider.status === 'connected'}
+                      class:ready={provider.status === 'ready'}
+                      class:testing={provider.status === 'testing'}
+                      class:error={provider.status === 'error'}
+                    ></span>
                   </button>
                 {/each}
               </div>
@@ -2145,9 +2191,23 @@
     background: #64748b;
   }
 
+  /* "Configured, untested" is a dimmer marker than a verified connection. */
   .provider-dot.ready {
+    background: #2dd4bf;
+    opacity: 0.55;
+  }
+
+  .provider-dot.connected {
     background: var(--accent-teal);
     box-shadow: 0 0 6px rgba(45, 212, 191, 0.55);
+  }
+
+  .provider-dot.testing {
+    background: var(--status-amber);
+  }
+
+  .provider-dot.error {
+    background: var(--status-red);
   }
 
   .provider-boundary {

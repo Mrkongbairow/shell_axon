@@ -4753,25 +4753,41 @@ pub async fn test_ai_provider(
         (provider.base_url, provider.timeout_secs, key)
     };
 
+    // Record the in-flight state. Not persisted (see `mark_provider_testing`): a
+    // process that dies mid-test must not come back reporting "testing".
+    {
+        let mut settings = state
+            .settings
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        settings.mark_provider_testing(&provider_id);
+    }
+
     let outcome = crate::assistant::providers::ProviderDispatcher::test_provider_connection(
         &base_url,
         &provider_id,
         key_opt.as_deref(),
         timeout_secs,
     )
-    .await?;
+    .await;
 
-    // On success, update status in settings
+    // Persist the terminal verdict either way, so reopening settings shows the same
+    // result. INVARIANT: only a genuinely successful test may mark a provider
+    // `Connected`; a failure must be recorded as `Error`, never left as "connected".
     {
         let mut settings = state
             .settings
             .lock()
             .map_err(|_| "internal_concurrency_error".to_string())?;
-        settings
-            .update_provider_status(&provider_id, crate::settings::model::ProviderStatus::Ready);
+        let status = if outcome.is_ok() {
+            crate::settings::model::ProviderStatus::Connected
+        } else {
+            crate::settings::model::ProviderStatus::Error
+        };
+        settings.update_provider_status(&provider_id, status);
     }
 
-    Ok(outcome.message)
+    outcome.map(|outcome| outcome.message)
 }
 
 /// Fetches the provider's available model ids.

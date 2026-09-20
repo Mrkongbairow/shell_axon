@@ -2513,6 +2513,9 @@ export async function saveAiProvider(
 
   const id = config.id && config.id.trim() !== '' ? config.id : `provider-${Date.now()}`;
   const hasKey = Boolean(config.hasApiKey || (newKey && newKey.trim() !== ''));
+  // A keyless local provider (Ollama) is usable without a key, so a saved config is
+  // "configured, untested" — not "unconfigured". Only a real test may mark it connected.
+  const isKeylessLocal = (config.protocol ?? '').includes('Ollama');
   const saved: AiProviderConfig = {
     id,
     name: config.name.trim(),
@@ -2520,8 +2523,8 @@ export async function saveAiProvider(
     baseUrl: config.baseUrl.trim(),
     model: config.model ?? 'default',
     hasApiKey: hasKey,
-    keyMasked: hasKey ? 'sk-••••••••••••••••••••••••••••' : '',
-    status: hasKey ? 'ready' : 'unconfigured',
+    keyMasked: hasKey ? 'sk-••••••••••••••••••••••••••••' : isKeylessLocal ? '本地无需密钥' : '',
+    status: hasKey || isKeylessLocal ? 'ready' : 'unconfigured',
     timeoutSecs: config.timeoutSecs ?? 30,
     isDefault: Boolean(config.isDefault),
   };
@@ -2578,17 +2581,16 @@ export async function testAiProvider(providerId: string): Promise<ProviderTestRe
     };
   }
 
-  if (!p.hasApiKey && !p.protocol.includes('Ollama')) {
-    return {
-      success: false,
-      message: `测试失败: 提供商「${p.name}」未配置 API 访问密钥。需要配置真实 API 密钥与外部网络。`,
-    };
-  }
-
-  return {
-    success: false,
-    message: `连接受限: 无法建立与「${p.name}」端点 (${p.baseUrl}) 的网络连接（未连接至外部网络）。需要配置真实 API 密钥与外部网络。本地排障规则引擎将继续提供建议。`,
-  };
+  // The preview has no network path to a provider, so the test always fails here.
+  // Record that verdict on the provider — `browserProviders` is this mode's durable
+  // store — so the status persists exactly as the native store does it. A failed
+  // test must never leave a provider looking connected.
+  const message =
+    !p.hasApiKey && !p.protocol.includes('Ollama')
+      ? `测试失败: 提供商「${p.name}」未配置 API 访问密钥。需要配置真实 API 密钥与外部网络。`
+      : `连接受限: 无法建立与「${p.name}」端点 (${p.baseUrl}) 的网络连接（未连接至外部网络）。需要配置真实 API 密钥与外部网络。本地排障规则引擎将继续提供建议。`;
+  p.status = 'error';
+  return { success: false, message };
 }
 
 /**
