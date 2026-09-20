@@ -1571,16 +1571,14 @@ fn forward_rule_to_sshd(session_id: &str, generation: u64, local_port: u16) -> P
 async fn read_ssh_banner(port: u16, timeout: Duration) -> String {
     use tokio::io::AsyncReadExt;
 
-    let mut stream = match tokio::time::timeout(
-        timeout,
-        tokio::net::TcpStream::connect(("127.0.0.1", port)),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => stream,
-        // Refused, unreachable, or nothing accepted in time: no banner.
-        Ok(Err(_)) | Err(_) => return String::new(),
-    };
+    let mut stream =
+        match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(("127.0.0.1", port)))
+            .await
+        {
+            Ok(Ok(stream)) => stream,
+            // Refused, unreachable, or nothing accepted in time: no banner.
+            Ok(Err(_)) | Err(_) => return String::new(),
+        };
 
     let mut collected: Vec<u8> = Vec::new();
     let mut buf = [0u8; 256];
@@ -1740,7 +1738,10 @@ async fn forward_without_a_session_is_a_reservation_not_a_tunnel() {
         .into_iter()
         .find(|r| r.id == started.id)
         .expect("rule listed");
-    assert_eq!(row.total_connections, 0, "nothing may be counted as forwarded");
+    assert_eq!(
+        row.total_connections, 0,
+        "nothing may be counted as forwarded"
+    );
     assert_eq!(row.bytes_sent, 0);
     assert_eq!(row.bytes_received, 0);
 
