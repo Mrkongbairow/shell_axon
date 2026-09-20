@@ -86,8 +86,8 @@ jobs:
         run: cargo install cargo-audit --locked
 
       # Gate: `cargo audit` exits non-zero when a vulnerable dependency is found.
-      # It auto-reads `src-tauri/.cargo/audit.toml`, which acknowledges four
-      # known advisories on the SSH/TLS dependency chain (see docs/tech-debt.md
+      # It auto-reads `src-tauri/.cargo/audit.toml`, which acknowledges three
+      # known advisories on the SSH dependency chain (see docs/tech-debt.md
       # §7). Any *new* advisory still fails this step.
       - name: Dependency audit (cargo audit)
         run: cargo audit

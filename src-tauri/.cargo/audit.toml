@@ -12,11 +12,16 @@
 # stays green for known issues while still failing on anything new. They are
 # also tracked as dependency debt in docs/tech-debt.md §7 — this file does NOT
 # make them go away.
+#
+# Resolved and therefore NOT listed any more:
+#   RUSTSEC-2026-0285 (rustls 0.23.44) — fixed for real by bumping rustls to
+#   0.23.45 (`cargo update -p rustls`). The advisory is gone from the tree, so
+#   keeping an ignore entry would only mask a future regression.
 [advisories]
 ignore = [
     # rsa 0.9.10 — Marvin Attack (timing side channel). Transitive via the SSH
-    # stack. Upstream: "No fixed upgrade is available". Medium (5.9).
-    # Revisit when russh no longer pulls rsa 0.9 / when a fixed rsa ships.
+    # stack (both russh-keys and this repo's own ssh-key 0.6 dependency pull it).
+    # Upstream: "No fixed upgrade is available". Medium (5.9).
     "RUSTSEC-2023-0071",
 
     # russh 0.45.0 — Unbounded 32-bit allocation (HIGH, 7.5).
@@ -27,9 +32,4 @@ ignore = [
     # russh-cryptovec 0.7.3 — Unchecked CryptoVec allocation/growth (HIGH, 7.5).
     # Same fix vehicle as russh >= 0.60.3.
     "RUSTSEC-2026-0153",
-
-    # rustls 0.23.44 — TLS 1.3 handshake messages accepted across encryption
-    # level boundaries. Medium (5.3). Fix: rustls >= 0.23.45 (patch bump,
-    # currently constrained by the pinned russh 0.45 dependency range).
-    "RUSTSEC-2026-0285",
 ]

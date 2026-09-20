@@ -111,7 +111,7 @@ Sessions & Terminal、SFTP、Port Forwarding、AI 等），因此前后端可按
 - **前端测试**：`vitest run`（15 文件 / 148 用例）。
 - **门禁**：`svelte-check` 0 errors、`cargo fmt --check`、`cargo clippy -- -D warnings`、
   `cargo test --locked`、`npm audit`、`cargo audit` 已接入 CI（见 `.github/workflows/ci.yml`）。
-  其中 `cargo audit` 对 4 条已知公告显式登记豁免（见 `src-tauri/.cargo/audit.toml` 与 §7），
+  其中 `cargo audit` 对 3 条已知公告显式登记豁免（见 `src-tauri/.cargo/audit.toml` 与 §7），
   新公告仍会使门禁失败。
 
 **仍缺（拆分前应补）：**
@@ -133,27 +133,29 @@ Sessions & Terminal、SFTP、Port Forwarding、AI 等），因此前后端可按
 ## 7. 依赖审计债务（RustSec）
 
 `cargo audit` 已作为**阻断式**门禁接入 CI。首次真实运行发现 **4 条漏洞公告**（另有 7 条
-"allowed warnings"：unmaintained / unsound，不阻断）。它们位于 SSH / TLS 依赖链上，
-本阶段**不升级**（`russh` 0.45 → 0.60 是跨大版本迁移，属独立任务），而是显式登记豁免：
+"allowed warnings"：unmaintained / unsound，不阻断）。其中 **1 条已真正修复**，其余 3 条
+位于 SSH 依赖链上、本阶段**不升级**（`russh` 0.45 → 0.60 是跨大版本迁移，属独立任务），
+而是显式登记豁免：
 
 | 公告 | crate / 版本 | 严重度 | 现状与处置 |
 | --- | --- | --- | --- |
+| RUSTSEC-2026-0285 | `rustls` 0.23.44 | 中 5.3 | ✅ **已修复**：`cargo update -p rustls` → 0.23.45（仅锁 1 个包）。与 `russh` 无关（`rustls` 只由 `reqwest` 引入），已从豁免名单移除 |
 | RUSTSEC-2026-0154 | `russh` 0.45.0 | **高 7.5** | 无界 32 位分配；需升级 `russh >= 0.60.3`（跨大版本） |
 | RUSTSEC-2026-0153 | `russh-cryptovec` 0.7.3 | **高 7.5** | `CryptoVec` 分配未校验；同上，随 `russh >= 0.60.3` |
 | RUSTSEC-2023-0071 | `rsa` 0.9.10 | 中 5.9 | Marvin 时序侧信道；上游「No fixed upgrade is available」 |
-| RUSTSEC-2026-0285 | `rustls` 0.23.44 | 中 5.3 | TLS 1.3 握手跨加密层接受；需 `rustls >= 0.23.45`（受 `russh` 0.45 约束） |
 
 豁免登记位置：`src-tauri/.cargo/audit.toml`（`cargo-audit` 从 `<cwd>/.cargo/audit.toml`
-自动读取；CI 的 `working-directory` 为 `src-tauri`）。**这不是"消除"漏洞** —— 任何**新增**
-公告仍会让 `cargo audit` 退出码非 0，从而挡住 CI。
+自动读取；CI 的 `working-directory` 为 `src-tauri`）。当前豁免 **3 条**。**这不是"消除"漏洞**
+—— 任何**新增**公告仍会让 `cargo audit` 退出码非 0，从而挡住 CI。
 
 后续处置（建议单独立项）：
 
-1. **升级 `russh` 到 `>= 0.60.3`**（连带 `russh-cryptovec`、`rustls`），可一次清掉 3 条；
+1. **升级 `russh` 到 `>= 0.60.3`**（连带 `russh-cryptovec`），可一次清掉剩下的 2 条 HIGH；
    需先确认 SSH 传输层（`session/transport.rs`、`session/port_forward.rs`）与 Docker E2E
-   在新版本下的行为，属于有回归风险的迁移。
-2. `rsa` 0.9 目前无修复版本；若升级后 `russh` 仍间接引入 `rsa` 0.9，则只能继续豁免并跟踪
-   上游，或评估是否可彻底移除该依赖路径。
+   在新版本下的行为，属于有回归风险的迁移（迁移成本评估见 spike 结论）。
+2. `rsa` 0.9 目前无修复版本，且**不由 `russh` 单独引入**：本仓库自己的 `ssh-key 0.6`
+   （带 `rsa` feature）也拉 `rsa 0.9.10`。因此**升级 `russh` 也无法消除它**（`cargo update -p rsa`
+   实测 0 个包可动）。只能继续豁免并跟踪上游，或评估是否可移除该依赖路径。
 
 ## 8. 复核方式
 
