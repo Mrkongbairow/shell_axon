@@ -215,8 +215,9 @@ impl ConversationStore {
 
     /// Appends a completed user/assistant exchange to a conversation.
     ///
-    /// Creates the conversation on demand so a caller that lost its id cannot
-    /// write into another host's history.
+    /// Creates the conversation on demand when `conversation_id` is None.
+    /// If an explicit conversation id is provided but does not exist, returns
+    /// an explicit error without mutating history.
     #[allow(clippy::too_many_arguments)]
     pub fn record_exchange(
         &mut self,
@@ -228,10 +229,22 @@ impl ConversationStore {
         evidence: Option<Vec<String>>,
         proposed_operation: Option<crate::assistant::model::ProposedOperationCard>,
         now_utc: i64,
-    ) -> AiChatMessage {
+    ) -> Result<AiChatMessage, String> {
         let target_id = match conversation_id {
-            Some(id) if self.conversations.iter().any(|c| c.id == id) => id.to_string(),
-            _ => self.create(host_id, now_utc).id,
+            Some(id) => {
+                if let Some(existing) = self.conversations.iter().find(|c| c.id == id) {
+                    if existing.host_id != host_id {
+                        return Err(format!(
+                            "对话所属主机 ({}) 与目标主机 ({}) 不匹配",
+                            existing.host_id, host_id
+                        ));
+                    }
+                    id.to_string()
+                } else {
+                    return Err(format!("未找到指定会话: {}", id));
+                }
+            }
+            None => self.create(host_id, now_utc).id,
         };
 
         let user_msg = AiChatMessage {
@@ -274,7 +287,7 @@ impl ConversationStore {
 
         self.enforce_conversation_cap();
         self.persist(now_utc);
-        assistant_msg
+        Ok(assistant_msg)
     }
 
     /// Drops the oldest-updated conversations once the cap is exceeded.
@@ -303,7 +316,31 @@ mod tests {
         text: &str,
         now: i64,
     ) -> AiChatMessage {
-        store.record_exchange(conv, host, text, "ok", None, None, None, now)
+        store
+            .record_exchange(conv, host, text, "ok", None, None, None, now)
+            .expect("record_exchange succeeded")
+    }
+
+    #[test]
+    fn test_record_exchange_refuses_foreign_host() {
+        let mut store = ConversationStore::new(None);
+        let a = store.create("host-a", 100).id;
+        let res = store.record_exchange(
+            Some(&a),
+            "host-b",
+            "cross-host message",
+            "cross-host reply",
+            None,
+            None,
+            None,
+            101,
+        );
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("不匹配"));
+        // Foreign host conversation must remain unmutated
+        assert_eq!(store.get(&a).unwrap().messages.len(), 0);
+        // And target host must not have had any conversation created or mutated
+        assert_eq!(store.list(Some("host-b")).len(), 0);
     }
 
     #[test]
@@ -336,21 +373,55 @@ mod tests {
     #[test]
     fn recording_without_a_known_conversation_creates_one_for_that_host() {
         let mut store = ConversationStore::new(None);
+        // None creates a conversation on demand for the target host
         record(&mut store, None, "host-a", "first", 100);
 
         let list = store.list(Some("host-a"));
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].title, "first");
-        // A bogus id must not write into another host's conversation.
-        record(
-            &mut store,
+
+        // An unknown explicit conversation ID must return an explicit error and NOT create or mutate history.
+        let res = store.record_exchange(
             Some("conv-does-not-exist"),
             "host-a",
             "second",
+            "ok",
+            None,
+            None,
+            None,
             101,
         );
-        assert_eq!(store.list(Some("host-a")).len(), 2);
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("未找到指定会话"));
+        assert_eq!(store.list(Some("host-a")).len(), 1);
         assert_eq!(store.list(Some("host-b")).len(), 0);
+    }
+
+    #[test]
+    fn test_record_exchange_rejects_deleted_conversation_during_inflight() {
+        let mut store = ConversationStore::new(None);
+        let conv = store.create("host-a", 100).id;
+        assert_eq!(store.list(Some("host-a")).len(), 1);
+
+        // Simulate conversation deletion or eviction while provider await was in flight
+        assert!(store.delete(&conv, 101));
+        assert_eq!(store.list(Some("host-a")).len(), 0);
+
+        // Recording to the deleted conversation must fail explicitly without creating a phantom conversation
+        let res = store.record_exchange(
+            Some(&conv),
+            "host-a",
+            "prompt sent before deletion",
+            "response arrived after deletion",
+            None,
+            None,
+            None,
+            102,
+        );
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("未找到指定会话"));
+        // History remains clean: no new conversation created
+        assert_eq!(store.list(Some("host-a")).len(), 0);
     }
 
     #[test]

@@ -9,6 +9,7 @@ import {
 } from '../services/tauriClient';
 import * as tauriClient from '../services/tauriClient';
 import type { SecurityPolicySummary } from '../types/security';
+import type { AppSettings, AiProviderConfig } from '../types/workspace';
 
 async function flushUi() {
   await Promise.resolve();
@@ -45,6 +46,10 @@ describe('SettingsModal Security Policies, Provider Management & Audit Chain', (
       },
     });
 
+    await flushUi();
+
+    const secTab = target.querySelector('[data-testid="tab-security-policy"]') as HTMLButtonElement;
+    secTab.click();
     await flushUi();
 
     // Security policy tab content in unverified browser mode
@@ -99,6 +104,10 @@ describe('SettingsModal Security Policies, Provider Management & Audit Chain', (
       },
     });
 
+    await flushUi();
+
+    const secTab = target.querySelector('[data-testid="tab-security-policy"]') as HTMLButtonElement;
+    secTab.click();
     await flushUi();
 
     const fullText = target.textContent ?? '';
@@ -163,6 +172,10 @@ describe('SettingsModal Security Policies, Provider Management & Audit Chain', (
 
     await flushUi();
 
+    const secTab = target.querySelector('[data-testid="tab-security-policy"]') as HTMLButtonElement;
+    secTab.click();
+    await flushUi();
+
     const cards = target.querySelectorAll('.mode-card');
     const suggestCard = cards[1];
     expect(suggestCard?.classList.contains('selected')).toBe(true);
@@ -201,6 +214,10 @@ describe('SettingsModal Security Policies, Provider Management & Audit Chain', (
       },
     });
 
+    await flushUi();
+
+    const secTab = target.querySelector('[data-testid="tab-security-policy"]') as HTMLButtonElement;
+    secTab.click();
     await flushUi();
 
     const cards = target.querySelectorAll('.mode-card');
@@ -538,6 +555,17 @@ describe('SettingsModal Security Policies, Provider Management & Audit Chain', (
     typeSelect.dispatchEvent(new Event('change', { bubbles: true }));
     await flushUi();
 
+    // The details disclosure starts collapsed; require real summary interaction and details.open before editing
+    const details = target.querySelector('[data-testid="advanced-model-settings"]') as HTMLDetailsElement;
+    const summary = target.querySelector('[data-testid="advanced-settings-summary"]') as HTMLElement;
+    expect(details).not.toBeNull();
+    expect(summary).not.toBeNull();
+    expect(details.open).toBe(false);
+
+    summary.click();
+    await flushUi();
+    expect(details.open).toBe(true);
+
     // The form must actually offer the parameters; without them the backend values
     // can never be changed by a user.
     const tempInput = target.querySelector('[data-testid="input-temperature"]') as HTMLInputElement;
@@ -574,7 +602,7 @@ describe('SettingsModal Security Policies, Provider Management & Audit Chain', (
     expect(payload?.generation?.stream).toBe(true);
 
     saveSpy.mockRestore();
-    unmount(component);
+    await unmount(component);
   });
 
   it('exports a configuration bundle and shows it without any credential', async () => {
@@ -757,6 +785,250 @@ describe('SettingsModal Security Policies, Provider Management & Audit Chain', (
     const backdrop = target.querySelector('.modal-backdrop') as HTMLButtonElement;
     backdrop.click();
     expect(handleClose).toHaveBeenCalledTimes(2);
+
+    unmount(component);
+  });
+
+  it('refreshes appSettings after saving a provider so preferences cannot overwrite new default', async () => {
+    let mockSettings: AppSettings = {
+      executionMode: 'SuggestOnly',
+      defaultAiProviderId: 'deepseek',
+      terminalFontSize: 13,
+      terminalScrollbackLines: 1000,
+      autoRedactContext: true,
+      maxContextBytes: 32768,
+    };
+
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    const getSettingsSpy = vi.spyOn(tauriClient, 'getAppSettings').mockImplementation(async () => ({ ...mockSettings }));
+    const saveSettingsSpy = vi.spyOn(tauriClient, 'saveAppSettings').mockImplementation(async (s) => {
+      mockSettings = { ...s };
+      return { ...mockSettings };
+    });
+
+    const saveProviderSpy = vi.spyOn(tauriClient, 'saveAiProvider').mockImplementation(async (cfg) => {
+      const providerId = cfg.id && cfg.id.trim() !== '' ? cfg.id : 'openai';
+      const isDefault = Boolean(cfg.isDefault);
+      if (isDefault) {
+        mockSettings.defaultAiProviderId = providerId;
+      }
+      const savedConfig: AiProviderConfig = {
+        id: providerId,
+        name: cfg.name,
+        protocol: cfg.protocol ?? 'OpenAI 官方',
+        baseUrl: cfg.baseUrl,
+        model: cfg.model ?? 'gpt-4o',
+        hasApiKey: false,
+        keyMasked: '',
+        status: 'ready',
+        timeoutSecs: cfg.timeoutSecs ?? 30,
+        isDefault,
+        generation: cfg.generation,
+      };
+      return savedConfig;
+    });
+
+    const component = mount(SettingsModal, {
+      target,
+      props: { isOpen: true, onClose: vi.fn() },
+    });
+    await flushUi();
+
+    // Initial getAppSettings call
+    expect(getSettingsSpy).toHaveBeenCalledTimes(1);
+
+    // Switch to providers tab
+    const providersTab = target.querySelector('[data-testid="tab-providers"]') as HTMLButtonElement;
+    providersTab.click();
+    await flushUi();
+
+    // Select OpenAI and check "设为当前工作区默认服务商"
+    const typeSelect = target.querySelector('[data-testid="select-provider-type"]') as HTMLSelectElement;
+    typeSelect.value = 'openai';
+    typeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    const defaultCheck = target.querySelector('[data-testid="checkbox-is-default"]') as HTMLInputElement;
+    if (defaultCheck && !defaultCheck.checked) {
+      defaultCheck.checked = true;
+      defaultCheck.dispatchEvent(new Event('change'));
+    }
+
+    const form = target.querySelector('.modal-form') as HTMLFormElement;
+    form.dispatchEvent(new Event('submit'));
+    await flushUi();
+
+    // getAppSettings must be refreshed after saveAiProvider
+    expect(saveProviderSpy).toHaveBeenCalled();
+    expect(getSettingsSpy).toHaveBeenCalledTimes(2);
+
+    // Switch to preferences tab and save preferences
+    const prefTab = target.querySelector('[data-testid="tab-preferences"]') as HTMLButtonElement;
+    prefTab.click();
+    await flushUi();
+
+    const savePrefBtn = target.querySelector('.btn-save-pref') as HTMLButtonElement;
+    savePrefBtn.click();
+    await flushUi();
+
+    // Ensure saveAppSettings was called with the refreshed defaultAiProviderId ('openai'), not the stale 'deepseek'
+    expect(saveSettingsSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        defaultAiProviderId: 'openai',
+      })
+    );
+
+    alertSpy.mockRestore();
+    getSettingsSpy.mockRestore();
+    saveSettingsSpy.mockRestore();
+    saveProviderSpy.mockRestore();
+    unmount(component);
+  });
+
+  it('renders actionable error and does not notify when deleteAiProvider rejects', async () => {
+    const sampleProvider: AiProviderConfig = {
+      id: 'deepseek',
+      name: 'DeepSeek',
+      protocol: 'DeepSeek 官方',
+      baseUrl: 'https://api.deepseek.com',
+      status: 'ready',
+      keyMasked: '',
+      isDefault: true,
+    };
+    const sampleSettings: AppSettings = {
+      executionMode: 'ConfirmPerOperation',
+      defaultAiProviderId: 'deepseek',
+      terminalFontSize: 13,
+      terminalScrollbackLines: 1000,
+      autoRedactContext: true,
+      maxContextBytes: 32768,
+    };
+
+    const onMutated = vi.fn();
+    vi.spyOn(tauriClient, 'listAiProviders').mockResolvedValue([sampleProvider]);
+    vi.spyOn(tauriClient, 'getAppSettings').mockResolvedValue(sampleSettings);
+    vi.spyOn(tauriClient, 'deleteAiProvider').mockRejectedValue(new Error('系统级存储错误：无法删除'));
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    const component = mount(SettingsModal, {
+      target,
+      props: {
+        isOpen: true,
+        onClose: vi.fn(),
+        onAiConfigMutated: onMutated,
+      },
+    });
+    await flushUi();
+
+    const tab = target.querySelector('[data-testid="tab-providers"]') as HTMLButtonElement;
+    tab.click();
+    await flushUi();
+
+    const deleteBtn = target.querySelector('.provider-form-actions .danger') as HTMLButtonElement;
+    deleteBtn.click();
+    await flushUi();
+
+    expect(onMutated).not.toHaveBeenCalled();
+    const errEl = target.querySelector('.form-error');
+    expect(errEl).not.toBeNull();
+    expect(errEl?.textContent).toContain('系统级存储错误：无法删除');
+
+    unmount(component);
+  });
+
+  it('renders actionable feedback, does not notify, and preserves form when deleteAiProvider returns false', async () => {
+    const sampleProvider: AiProviderConfig = {
+      id: 'deepseek',
+      name: 'DeepSeek',
+      protocol: 'DeepSeek 官方',
+      baseUrl: 'https://api.deepseek.com',
+      status: 'ready',
+      keyMasked: '',
+      isDefault: true,
+    };
+    const sampleSettings: AppSettings = {
+      executionMode: 'ConfirmPerOperation',
+      defaultAiProviderId: 'deepseek',
+      terminalFontSize: 13,
+      terminalScrollbackLines: 1000,
+      autoRedactContext: true,
+      maxContextBytes: 32768,
+    };
+
+    const onMutated = vi.fn();
+    vi.spyOn(tauriClient, 'listAiProviders').mockResolvedValue([sampleProvider]);
+    vi.spyOn(tauriClient, 'getAppSettings').mockResolvedValue(sampleSettings);
+    const deleteSpy = vi.spyOn(tauriClient, 'deleteAiProvider').mockResolvedValue(false);
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    const component = mount(SettingsModal, {
+      target,
+      props: {
+        isOpen: true,
+        onClose: vi.fn(),
+        onAiConfigMutated: onMutated,
+      },
+    });
+    await flushUi();
+
+    const tab = target.querySelector('[data-testid="tab-providers"]') as HTMLButtonElement;
+    tab.click();
+    await flushUi();
+
+    const deleteBtn = target.querySelector('.provider-form-actions .danger') as HTMLButtonElement;
+    expect(deleteBtn).not.toBeNull();
+    deleteBtn.click();
+    await flushUi();
+
+    expect(deleteSpy).toHaveBeenCalledWith('deepseek');
+    expect(onMutated).not.toHaveBeenCalled();
+    const errEl = target.querySelector('.form-error');
+    expect(errEl).not.toBeNull();
+    expect(errEl?.textContent).toContain('未找到该 AI 提供商配置或未执行删除，请刷新列表重试');
+    // Ensure form is preserved
+    expect(target.querySelector('.provider-config-form')).not.toBeNull();
+    const nameInput = target.querySelector('#p-name') as HTMLInputElement;
+    expect(nameInput?.value).toBe('DeepSeek');
+
+    unmount(component);
+  });
+
+  it('renders actionable error and does not notify when saveAppSettings rejects', async () => {
+    const sampleSettings: AppSettings = {
+      executionMode: 'ConfirmPerOperation',
+      defaultAiProviderId: 'deepseek',
+      terminalFontSize: 13,
+      terminalScrollbackLines: 1000,
+      autoRedactContext: true,
+      maxContextBytes: 32768,
+    };
+
+    const onMutated = vi.fn();
+    vi.spyOn(tauriClient, 'getAppSettings').mockResolvedValue(sampleSettings);
+    vi.spyOn(tauriClient, 'saveAppSettings').mockRejectedValue(new Error('配置写入受限：权限拒绝'));
+
+    const component = mount(SettingsModal, {
+      target,
+      props: {
+        isOpen: true,
+        onClose: vi.fn(),
+        onAiConfigMutated: onMutated,
+      },
+    });
+    await flushUi();
+
+    const tab = target.querySelector('[data-testid="tab-preferences"]') as HTMLButtonElement;
+    tab.click();
+    await flushUi();
+
+    const savePrefBtn = target.querySelector('.btn-save-pref') as HTMLButtonElement;
+    savePrefBtn.click();
+    await flushUi();
+
+    expect(onMutated).not.toHaveBeenCalled();
+    const errEl = target.querySelector('[data-testid="preferences-save-error"]');
+    expect(errEl).not.toBeNull();
+    expect(errEl?.textContent).toContain('配置写入受限：权限拒绝');
 
     unmount(component);
   });

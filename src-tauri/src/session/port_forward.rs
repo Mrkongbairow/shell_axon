@@ -195,7 +195,7 @@ impl PortForwardManager {
     }
 
     /// Validates a rule without binding anything.
-    fn validate_rule(rule: &PortForwardRule) -> Result<(String, u16), String> {
+    pub(crate) fn validate_rule(rule: &PortForwardRule) -> Result<(String, u16), String> {
         if rule.forward_type != PortForwardType::Local {
             return Err("当前版本仅支持本地 (Local) 转发；远程与动态转发尚未实现".to_string());
         }
@@ -246,29 +246,31 @@ impl PortForwardManager {
     /// `is_tunnel` stays false so the UI reports it truthfully.
     pub async fn start_forward(
         &self,
+        rule: PortForwardRule,
+        handle: Option<Arc<SshSessionHandle>>,
+    ) -> Result<PortForwardRule, String> {
+        self.start_forward_sync(rule, handle)
+    }
+
+    /// Synchronously binds a loopback listener and publishes the active tunnel or reservation.
+    pub(crate) fn start_forward_sync(
+        &self,
         mut rule: PortForwardRule,
         handle: Option<Arc<SshSessionHandle>>,
     ) -> Result<PortForwardRule, String> {
         let (remote_host, remote_port) = Self::validate_rule(&rule)?;
 
-        if !rule.id.is_empty()
-            && self
-                .tunnels
-                .lock()
-                .map_err(|_| "端口规则状态不可用".to_string())?
-                .contains_key(&rule.id)
-        {
+        let mut tunnels = self
+            .tunnels
+            .lock()
+            .map_err(|_| "端口规则状态不可用".to_string())?;
+
+        if !rule.id.is_empty() && tunnels.contains_key(&rule.id) {
             return Err("端口规则 ID 已存在".to_string());
         }
 
         // Each active rule holds a listener, so the count is bounded.
-        if self
-            .tunnels
-            .lock()
-            .map_err(|_| "端口规则状态不可用".to_string())?
-            .len()
-            >= MAX_PORT_FORWARDS
-        {
+        if tunnels.len() >= MAX_PORT_FORWARDS {
             return Err(format!("端口转发规则数量已达上限 ({})", MAX_PORT_FORWARDS));
         }
 
@@ -304,13 +306,21 @@ impl PortForwardManager {
                 cancel.clone(),
                 stats.clone(),
             );
+            tunnels.insert(
+                id,
+                ActiveTunnel {
+                    rule: rule.clone(),
+                    cancel,
+                    stats,
+                    listener: None,
+                },
+            );
         } else {
             // Reservation only: keep the port bound so availability is real, but
             // never claim traffic is flowing.
             std::mem::drop(listener);
             let reservation = StdTcpListener::bind(("127.0.0.1", rule.local_port))
                 .map_err(|e| format!("本地端口 {} 已被占用: {}", rule.local_port, e))?;
-            let mut tunnels = self.tunnels.lock().expect("lock tunnels");
             tunnels.insert(
                 id,
                 ActiveTunnel {
@@ -320,19 +330,7 @@ impl PortForwardManager {
                     listener: Some(reservation),
                 },
             );
-            return Ok(rule);
         }
-
-        let mut tunnels = self.tunnels.lock().expect("lock tunnels");
-        tunnels.insert(
-            id,
-            ActiveTunnel {
-                rule: rule.clone(),
-                cancel,
-                stats,
-                listener: None,
-            },
-        );
 
         Ok(rule)
     }

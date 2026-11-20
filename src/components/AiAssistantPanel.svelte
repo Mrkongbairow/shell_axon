@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, untrack } from 'svelte';
   import type {
     AiChatMessage,
     HostItem,
@@ -9,10 +9,11 @@
     AiTokenEvent,
     AiStateEvent,
     SessionInfo,
+    RemoteLogContextAttachment,
   } from '../types/workspace';
   import type { DemoEvaluationResult, SecurityPolicySummary } from '../types/security';
-import type { AiContextPreview } from '../services/tauriClient';
-import type { ConversationSummary } from '../services/tauriClient';
+  import type { AiContextPreview } from '../services/tauriClient';
+  import type { ConversationSummary } from '../services/tauriClient';
   import {
     sendAiChatMessage,
     clearAiConversation,
@@ -30,21 +31,32 @@ import type { ConversationSummary } from '../services/tauriClient';
     evaluateDemoProposal,
     evaluateOperationProposal,
   } from '../services/tauriClient';
+  import {
+    type AiConfigMutationEvent,
+    type InflightConfigSnapshot,
+    resolveEffectiveAiProvider,
+    captureEffectiveConfigSnapshot,
+    hasEffectiveConfigChanged,
+  } from '../services/aiConfigSync';
 
   interface Props {
     messages?: AiChatMessage[];
     activeHost?: HostItem | null;
     activeSession?: SessionInfo | null;
+    lastConfigMutation?: AiConfigMutationEvent | null;
     onReviewOperation?: (operation: ProposedOperation) => void;
     onCollapse?: () => void;
+    width?: number;
   }
 
   let {
     messages = [],
     activeHost = null,
     activeSession = null,
+    lastConfigMutation = null,
     onReviewOperation,
     onCollapse,
+    width = undefined,
   }: Props = $props();
 
   let inputMessage = $state('');
@@ -54,7 +66,43 @@ import type { ConversationSummary } from '../services/tauriClient';
   let activeError = $state<string | null>(null);
   let lastPrompt = $state('');
   let activeRequestId = $state<string | null>(null);
+  interface InflightRequestInfo {
+    requestId: string;
+    hostId: string;
+    conversationId: string | null;
+    sessionId: string | null;
+    sessionGeneration: number | null;
+    configSnapshot: InflightConfigSnapshot | null;
+  }
+  let activeRequestInfo = $state<InflightRequestInfo | null>(null);
+  let hostSwitchEpoch = 0;
+  let messageLoadEpoch = 0;
+  let requestInvalidationEpoch = 0;
+  let isDestroyed = false;
   let policySummary = $state<SecurityPolicySummary | null>(null);
+
+  // Configuration refresh and epoch tracking
+  let configReloadEpoch = 0;
+  let isConfigRefreshing = $state(false);
+  let isConfigStale = $state(false);
+  let pendingExplicitRefresh = false;
+  let configRefreshError = $state<string | null>(null);
+  let processedMutationRevision = 0;
+
+  // Safe tracking of credential revisions per provider id:
+  // Maps providerId -> monotonic revision number.
+  // Contains NO secret values, keys, or hashes.
+  const providerCredentialRevisions = new Map<string, number>();
+
+  function getProviderCredentialRevision(providerId: string): number {
+    return providerCredentialRevisions.get(providerId) ?? 0;
+  }
+
+  function bumpProviderCredentialRevision(providerId: string): number {
+    const next = (providerCredentialRevisions.get(providerId) ?? 0) + 1;
+    providerCredentialRevisions.set(providerId, next);
+    return next;
+  }
 
   /** Conversations belonging to the selected host. */
   let conversations = $state<ConversationSummary[]>([]);
@@ -74,26 +122,25 @@ import type { ConversationSummary } from '../services/tauriClient';
   /** Prompt received before the panel was ready to dispatch it. */
   let deferredPrompt = $state<string | null>(null);
 
-  // Provider resolution
+  // Provider resolution using authoritative backend rules
   let providers = $state<AiProviderConfig[]>([]);
   let appSettings = $state<AppSettings | null>(null);
   let activeProvider = $derived.by(() => {
-    const defaultId = appSettings?.defaultAiProviderId;
-    const found =
-      (defaultId ? providers.find((p) => p.id === defaultId) : null) ??
-      providers.find((p) => p.isDefault) ??
-      (providers.length > 0 ? providers[0] : null);
-
-    if (found) {
-      const modelVal = found.model?.trim();
+    const effective = resolveEffectiveAiProvider(providers, appSettings);
+    if (effective) {
+      const modelVal = effective.model?.trim();
       return {
-        name: found.name || 'AI 助手',
+        id: effective.id,
+        name: effective.name || 'AI 助手',
         model: modelVal ? modelVal : 'default',
+        raw: effective,
       };
     }
     return {
+      id: '',
       name: 'AI 助手',
       model: 'default',
+      raw: null,
     };
   });
 
@@ -104,6 +151,86 @@ import type { ConversationSummary } from '../services/tauriClient';
   let aiContextPreview = $state<AiContextPreview | null>(null);
   let contextPreviewError = $state<string | null>(null);
   let isPreviewingContext = $state(false);
+  let contextPreviewEpoch = 0;
+  let stagedLogContext = $state<RemoteLogContextAttachment | null>(null);
+  let logSelectionRevision = $state(0);
+  let draftRevision = $state(0);
+  let logApprovalConfirmed = $state(false);
+  let logApprovalToken = $state<string | null>(null);
+  let logApprovalSnapshotId = $state<string | null>(null);
+
+  function formatTime(timestampUtc?: number | null): string {
+    if (!timestampUtc) return '';
+    const ms = timestampUtc < 1e11 ? timestampUtc * 1000 : timestampUtc;
+    const d = new Date(ms);
+    return d.toTimeString().split(' ')[0] || '';
+  }
+
+  interface ConfirmedApprovalState {
+    token: string;
+    snapshotId: string;
+    prompt: string;
+    hostId: string;
+    sessionId: string;
+    generation: number;
+    includeTerminal: boolean;
+    conversationId: string | null;
+    providerId: string;
+    providerConfigFingerprint: string;
+    configSnapshot: InflightConfigSnapshot | null;
+    credentialRevision: number;
+    expiresAtUtc: number;
+    previewEpoch?: number;
+  }
+  let confirmedApprovalState = $state<ConfirmedApprovalState | null>(null);
+  let previewDispatchedConfig = $state<InflightConfigSnapshot | null>(null);
+  let previewDispatchedCredRev = $state(0);
+  let previewDispatchedLogSelRev = $state(0);
+  let nowEpochSeconds = $state(Math.floor(Date.now() / 1000));
+  let expiryTimer: ReturnType<typeof setInterval> | null = null;
+
+  function revokeApproval() {
+    confirmedApprovalState = null;
+    logApprovalConfirmed = false;
+    logApprovalToken = null;
+    logApprovalSnapshotId = null;
+  }
+
+  let isLogApprovedAndConfirmed = $derived.by(() => {
+    if (!stagedLogContext || !confirmedApprovalState) return false;
+    if (!logApprovalConfirmed || !logApprovalToken) return false;
+    if (confirmedApprovalState.token !== logApprovalToken) return false;
+    const nowSec = nowEpochSeconds;
+    if (stagedLogContext.expiresAtUtc != null && stagedLogContext.expiresAtUtc <= nowSec) return false;
+    if (confirmedApprovalState.expiresAtUtc <= nowSec) return false;
+    if (confirmedApprovalState.snapshotId !== stagedLogContext.snapshotId) return false;
+    if (confirmedApprovalState.prompt !== inputMessage.trim()) return false;
+    if (confirmedApprovalState.hostId !== (activeHost?.id ?? '')) return false;
+    if (confirmedApprovalState.sessionId !== (activeSession?.sessionId ?? '')) return false;
+    if (confirmedApprovalState.generation !== (activeSession?.generation ?? 0)) return false;
+    if (confirmedApprovalState.includeTerminal !== includeTerminal) return false;
+    if (confirmedApprovalState.conversationId !== activeConversationId) return false;
+    if (confirmedApprovalState.providerId !== activeProvider.id) return false;
+    if (!activeSession || activeSession.status !== 'connected') return false;
+    if (activeHost?.isDemo || activeSession?.isDemo) return false;
+    if (confirmedApprovalState.configSnapshot) {
+      const curEffective = resolveEffectiveAiProvider(providers, appSettings);
+      const credRev = curEffective ? getProviderCredentialRevision(curEffective.id) : 0;
+      if (hasEffectiveConfigChanged(confirmedApprovalState.configSnapshot, curEffective, credRev)) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  function getConnectedSession(): SessionInfo | null {
+    if (!activeHost || !activeSession || activeSession.hostId !== activeHost.id ||
+        activeSession.status !== 'connected' || !Number.isSafeInteger(activeSession.generation) ||
+        activeSession.generation <= 0 ||
+        activeSession.isDemo !== Boolean(activeHost.isDemo)) return null;
+    return activeSession;
+  }
+  let connectedSession = $derived(getConnectedSession());
 
   // Sequence tracking per request
   const requestSeqs = new Map<string, number>();
@@ -111,24 +238,213 @@ import type { ConversationSummary } from '../services/tauriClient';
   let unlistenToken: (() => void) | null = null;
   let unlistenState: (() => void) | null = null;
 
-  onMount(async () => {
-    try {
-      providers = await listAiProviders();
-      appSettings = await getAppSettings();
-      policySummary = await getSecurityPolicySummary();
-    } catch {
-      // Non-critical fallback
+  async function performAiConfigurationLoad(isExplicitRefresh: boolean): Promise<void> {
+    const thisEpoch = ++configReloadEpoch;
+    if (isExplicitRefresh) {
+      isConfigRefreshing = true;
+      pendingExplicitRefresh = true;
     }
+    configRefreshError = null;
 
     try {
-      unlistenToken = await listenAiToken(handleAiToken);
-      unlistenState = await listenAiState(handleAiState);
-    } catch (e) {
-      console.error('Failed to attach AI streaming event listeners', e);
+      const [loadedProviders, loadedSettings] = await Promise.all([
+        listAiProviders(),
+        getAppSettings(),
+      ]);
+
+      let loadedPolicy: SecurityPolicySummary | null = null;
+      try {
+        loadedPolicy = await getSecurityPolicySummary();
+      } catch {
+        // Native security policy unavailable in browser preview; leave unverified
+        loadedPolicy = null;
+      }
+
+      if (isDestroyed || thisEpoch !== configReloadEpoch) {
+        return;
+      }
+
+      // If an explicit refresh, check whether the in-flight request configuration was invalidated
+      if ((isExplicitRefresh || pendingExplicitRefresh) && activeRequestInfo) {
+        if (!activeRequestInfo.configSnapshot) {
+          cancelActiveRequest(true, 'AI 服务配置已更新，已中止当前生成。');
+        } else {
+          const nextEffective = resolveEffectiveAiProvider(loadedProviders, loadedSettings);
+          const credRev = nextEffective ? getProviderCredentialRevision(nextEffective.id) : 0;
+          const changed = hasEffectiveConfigChanged(
+            activeRequestInfo.configSnapshot,
+            nextEffective,
+            credRev
+          );
+
+          if (changed) {
+            cancelActiveRequest(true, 'AI 服务配置已更新，已中止当前生成。');
+          }
+        }
+      }
+
+      // Atomically apply reloaded state
+      providers = loadedProviders;
+      appSettings = loadedSettings;
+      policySummary = loadedPolicy;
+      configRefreshError = null;
+      isConfigStale = false;
+      pendingExplicitRefresh = false;
+
+      // Invalidate confirmed log approval if effective config mutated
+      if (confirmedApprovalState?.configSnapshot) {
+        const nextEffective = resolveEffectiveAiProvider(loadedProviders, loadedSettings);
+        const credRev = nextEffective ? getProviderCredentialRevision(nextEffective.id) : 0;
+        if (hasEffectiveConfigChanged(confirmedApprovalState.configSnapshot, nextEffective, credRev)) {
+          revokeApproval();
+        }
+      }
+    } catch (err) {
+      if (isDestroyed || thisEpoch !== configReloadEpoch) {
+        return;
+      }
+      if (isExplicitRefresh || pendingExplicitRefresh) {
+        isConfigStale = true;
+        configRefreshError = err instanceof Error ? err.message : String(err);
+      }
+      pendingExplicitRefresh = false;
+    } finally {
+      if (!isDestroyed && thisEpoch === configReloadEpoch) {
+        isConfigRefreshing = false;
+      }
+    }
+  }
+
+  export async function reloadAiConfiguration(mutation?: AiConfigMutationEvent | null): Promise<void> {
+    isConfigStale = true;
+    if (mutation?.credentialUpdated && mutation.providerId) {
+      bumpProviderCredentialRevision(mutation.providerId);
+    }
+
+    if (confirmedApprovalState?.configSnapshot) {
+      const activeProvId = confirmedApprovalState.configSnapshot.providerId;
+      const isCredentialUpdate = Boolean(mutation?.credentialUpdated && mutation?.providerId === activeProvId);
+      const isProviderDeletion = mutation?.type === 'provider_deleted' && mutation?.providerId === activeProvId;
+      if (isCredentialUpdate || isProviderDeletion) {
+        revokeApproval();
+      }
+    }
+
+    if (previewDispatchedConfig) {
+      const activeProvId = previewDispatchedConfig.providerId;
+      const isCredentialUpdate = Boolean(mutation?.credentialUpdated && mutation?.providerId === activeProvId);
+      const isProviderDeletion = mutation?.type === 'provider_deleted' && mutation?.providerId === activeProvId;
+      if (isCredentialUpdate || isProviderDeletion) {
+        contextPreviewEpoch++;
+        aiContextPreview = null;
+        previewDispatchedConfig = null;
+        revokeApproval();
+      }
+    }
+
+    if (activeRequestInfo) {
+      if (!activeRequestInfo.configSnapshot) {
+        // Dispatched before initial provider configuration resolved:
+        // Configuration is unknown, handle conservatively with visible feedback immediately.
+        cancelActiveRequest(true, 'AI 服务配置已更新，已中止当前生成。');
+      } else if (mutation) {
+        const activeProvId = activeRequestInfo.configSnapshot.providerId;
+        const isCredentialUpdate = Boolean(mutation.credentialUpdated && mutation.providerId === activeProvId);
+        const isProviderDeletion = mutation.type === 'provider_deleted' && mutation.providerId === activeProvId;
+        if (isCredentialUpdate || isProviderDeletion) {
+          // Known active credential or provider removal invalidation immediately
+          cancelActiveRequest(true, 'AI 服务配置已更新，已中止当前生成。');
+        }
+      }
+    }
+
+    await performAiConfigurationLoad(true);
+
+    const reloadedEffective = resolveEffectiveAiProvider(providers, appSettings);
+    const reloadedCredRev = reloadedEffective ? getProviderCredentialRevision(reloadedEffective.id) : 0;
+    if (confirmedApprovalState?.configSnapshot) {
+      if (!reloadedEffective || hasEffectiveConfigChanged(confirmedApprovalState.configSnapshot, reloadedEffective, reloadedCredRev)) {
+        revokeApproval();
+      }
+    }
+    if (previewDispatchedConfig) {
+      if (!reloadedEffective || hasEffectiveConfigChanged(previewDispatchedConfig, reloadedEffective, reloadedCredRev)) {
+        contextPreviewEpoch++;
+        aiContextPreview = null;
+        previewDispatchedConfig = null;
+        revokeApproval();
+        if (isContextModalOpen && stagedLogContext) {
+          void refreshAiContextPreview();
+        }
+      }
+    }
+  }
+
+  async function retryReloadConfig(): Promise<void> {
+    await performAiConfigurationLoad(true);
+  }
+
+  export async function notifyConfigMutation(mutation: AiConfigMutationEvent): Promise<void> {
+    if (isDestroyed) return;
+    if (mutation.revision <= processedMutationRevision) return;
+    processedMutationRevision = mutation.revision;
+    await reloadAiConfiguration(mutation);
+  }
+
+  let initialLoadStarted = false;
+
+  $effect(() => {
+    const mutation = lastConfigMutation;
+    if (mutation && mutation.revision > processedMutationRevision) {
+      untrack(() => {
+        initialLoadStarted = true;
+        processedMutationRevision = mutation.revision;
+        void reloadAiConfiguration(mutation);
+      });
     }
   });
 
+  async function attachStreamingListeners() {
+    try {
+      const stopToken = await listenAiToken(handleAiToken);
+      if (isDestroyed) { stopToken(); return; }
+      unlistenToken = stopToken;
+      const stopState = await listenAiState(handleAiState);
+      if (isDestroyed) { stopState(); return; }
+      unlistenState = stopState;
+    } catch (e) {
+      if (!isDestroyed) console.error('Failed to attach AI streaming event listeners', e);
+    }
+  }
+
+  onMount(() => {
+    // Streaming subscriptions must not wait for slower settings/provider reads.
+    void attachStreamingListeners();
+
+    // Avoid racing initial mount load with pending lastConfigMutation
+    if (!initialLoadStarted && !lastConfigMutation) {
+      initialLoadStarted = true;
+      void performAiConfigurationLoad(false);
+    }
+
+    expiryTimer = setInterval(() => {
+      nowEpochSeconds = Math.floor(Date.now() / 1000);
+    }, 1000);
+  });
+
   onDestroy(() => {
+    isDestroyed = true;
+    configReloadEpoch++;
+    hostSwitchEpoch++;
+    messageLoadEpoch++;
+    contextPreviewEpoch++;
+    requestInvalidationEpoch++;
+    revokeApproval();
+    if (expiryTimer) {
+      clearInterval(expiryTimer);
+      expiryTimer = null;
+    }
+    cancelActiveRequest();
     if (unlistenToken) {
       unlistenToken();
       unlistenToken = null;
@@ -156,16 +472,29 @@ import type { ConversationSummary } from '../services/tauriClient';
    * than sharing one global list. With no conversation for the host yet, one is
    * created so the user can start typing immediately.
    */
-  async function loadConversationsForHost() {
-    const hostId = activeHost?.id ?? '';
+  async function loadConversationsForHost(preferredConversationId?: string) {
+    const targetHostId = activeHost?.id ?? '';
+    const thisEpoch = ++hostSwitchEpoch;
     conversationError = null;
     try {
-      let list = await listAiConversations(hostId);
+      let list = await listAiConversations(targetHostId);
+      if (thisEpoch !== hostSwitchEpoch || (activeHost?.id ?? '') !== targetHostId) {
+        return;
+      }
       if (list.length === 0) {
-        await createAiConversation(hostId);
-        list = await listAiConversations(hostId);
+        await createAiConversation(targetHostId);
+        if (thisEpoch !== hostSwitchEpoch || (activeHost?.id ?? '') !== targetHostId) {
+          return;
+        }
+        list = await listAiConversations(targetHostId);
+        if (thisEpoch !== hostSwitchEpoch || (activeHost?.id ?? '') !== targetHostId) {
+          return;
+        }
       }
       conversations = list;
+      if (preferredConversationId && list.some((c) => c.id === preferredConversationId)) {
+        activeConversationId = preferredConversationId;
+      }
       const stillPresent = list.some((c) => c.id === activeConversationId);
       if (!stillPresent) {
         activeConversationId = list[0]?.id ?? null;
@@ -174,6 +503,9 @@ import type { ConversationSummary } from '../services/tauriClient';
       // ready, so a deferred prompt is never stranded forever.
       if (!activeConversationId) conversationReady = true;
     } catch (err) {
+      if (thisEpoch !== hostSwitchEpoch || (activeHost?.id ?? '') !== targetHostId) {
+        return;
+      }
       conversationError = err instanceof Error ? err.message : String(err);
       conversations = [];
       activeConversationId = null;
@@ -185,72 +517,190 @@ import type { ConversationSummary } from '../services/tauriClient';
 
   /** Loads the messages of the active conversation. */
   async function loadActiveConversationMessages() {
-    if (!activeConversationId) {
+    const targetConvId = activeConversationId;
+    const targetHostId = activeHost?.id ?? '';
+    const thisEpoch = ++messageLoadEpoch;
+
+    if (!targetConvId) {
       localMessages = [];
       return;
     }
     try {
-      const conversation = await getAiConversation(activeConversationId);
+      const conversation = await getAiConversation(targetConvId);
+      if (
+        thisEpoch !== messageLoadEpoch ||
+        activeConversationId !== targetConvId ||
+        (activeHost?.id ?? '') !== targetHostId
+      ) {
+        return;
+      }
       localMessages = conversation ? [...conversation.messages] : [];
     } catch (err) {
+      if (
+        thisEpoch !== messageLoadEpoch ||
+        activeConversationId !== targetConvId ||
+        (activeHost?.id ?? '') !== targetHostId
+      ) {
+        return;
+      }
       conversationError = err instanceof Error ? err.message : String(err);
       localMessages = [];
     } finally {
-      // History is now authoritative for this conversation, so a queued prompt
-      // can be dispatched without being overwritten by this load.
-      conversationReady = true;
+      if (
+        thisEpoch === messageLoadEpoch &&
+        activeConversationId === targetConvId &&
+        (activeHost?.id ?? '') === targetHostId
+      ) {
+        // History is now authoritative for this conversation, so a queued prompt
+        // can be dispatched without being overwritten by this load.
+        conversationReady = true;
+      }
     }
   }
 
+  let previousHostId: string | null = null;
   $effect(() => {
     // Re-run when the host changes.
     const hostId = activeHost?.id ?? '';
-    void hostId;
-    // The new host's conversation and history are not loaded yet: hold back any
-    // prompt until they are, so it is never bound to the previous host's chat.
-    conversationReady = false;
-    void loadConversationsForHost();
+    untrack(() => {
+      if (previousHostId !== null && previousHostId !== hostId) {
+        // Host switched: immediately invalidate/reset old chat view and pending loads
+        requestInvalidationEpoch++;
+        conversations = [];
+        activeConversationId = null;
+        localMessages = [];
+        conversationError = null;
+        activeError = null;
+        inputMessage = '';
+        lastPrompt = '';
+        // Do not replay a queued prompt against an outdated host/conversation
+        deferredPrompt = null;
+        stagedLogContext = null;
+        logSelectionRevision++;
+        draftRevision++;
+        revokeApproval();
+        // Cancel in-flight request on host switch if supported
+        if (activeRequestId) {
+          const reqToCancel = activeRequestId;
+          void cancelAiRequest(reqToCancel).catch(() => {});
+          requestSeqs.delete(reqToCancel);
+          activeRequestId = null;
+          activeRequestInfo = null;
+          isSending = false;
+        }
+      }
+      previousHostId = hostId;
+      // The new host's conversation and history are not loaded yet: hold back any
+      // prompt until they are, so it is never bound to the previous host's chat.
+      conversationReady = false;
+      void loadConversationsForHost();
+    });
   });
 
+  let previousConvId: string | null = null;
   $effect(() => {
     // Re-run when the selected conversation changes.
     const conversationId = activeConversationId;
-    void conversationId;
-    void loadActiveConversationMessages();
+    untrack(() => {
+      if (previousConvId !== null && previousConvId !== conversationId) {
+        requestInvalidationEpoch++;
+        localMessages = [];
+        conversationReady = false;
+        activeError = null;
+        inputMessage = '';
+        lastPrompt = '';
+        deferredPrompt = null;
+        stagedLogContext = null;
+        logSelectionRevision++;
+        draftRevision++;
+        revokeApproval();
+        // Cancel in-flight request if bound to different conversation
+        if (activeRequestId && activeRequestInfo && activeRequestInfo.conversationId !== conversationId) {
+          const reqToCancel = activeRequestId;
+          void cancelAiRequest(reqToCancel).catch(() => {});
+          requestSeqs.delete(reqToCancel);
+          activeRequestId = null;
+          activeRequestInfo = null;
+          isSending = false;
+        }
+      }
+      previousConvId = conversationId;
+      void loadActiveConversationMessages();
+    });
   });
 
   $effect(() => {
-    // Deliver a prompt that arrived before the panel was ready. Re-runs when the
-    // queued prompt or the readiness flag changes, so the hand-off is
-    // deterministic with no polling or `await tick()`.
-    const queued = deferredPrompt;
-    if (queued === null || !conversationReady) return;
-    deferredPrompt = null;
-    inputMessage = queued;
-    void handleSend();
+    const sessionId = connectedSession?.sessionId ?? null;
+    const generation = connectedSession?.generation ?? null;
+    untrack(() => {
+      const request = activeRequestInfo;
+      // A pure-chat request is deliberately not tied to SSH connectivity.
+      if (request?.sessionId &&
+          (request.sessionId !== sessionId || request.sessionGeneration !== generation)) {
+        cancelActiveRequest(true, 'SSH 会话已断开或重连，请在当前会话重新提问。');
+      }
+    });
   });
 
-  async function handleNewConversation() {
+  $effect(() => {
+    // Deliver a prompt that arrived before the panel was ready or while configuration
+    // was refreshing. Re-runs when the queued prompt, the readiness flag, or the refresh
+    // state changes, so the hand-off is deterministic with no polling or `await tick()`.
+    const queued = deferredPrompt;
+    if (queued === null || !conversationReady || isConfigRefreshing || isConfigStale) return;
+    if (stagedLogContext) {
+      // Must not auto-dispatch attached logs or overwrite draft
+      activeError = '当前已有待审查的日志快照，请先完成审查或移除日志快照后再发送外部提问。';
+      deferredPrompt = null;
+      return;
+    }
+    untrack(() => {
+      deferredPrompt = null;
+      inputMessage = queued;
+      void handleSend();
+    });
+  });
+
+  /** Guards toolbar acknowledgements, including an A -> B -> A switch. */
+  function captureConversationView() {
     const hostId = activeHost?.id ?? '';
+    const conversationId = activeConversationId;
+    const epoch = requestInvalidationEpoch;
+    return {
+      hostId,
+      conversationId,
+      isCurrent: () => !isDestroyed && (activeHost?.id ?? '') === hostId &&
+        activeConversationId === conversationId && requestInvalidationEpoch === epoch,
+    };
+  }
+
+  async function handleNewConversation() {
+    const view = captureConversationView();
     try {
-      const created = await createAiConversation(hostId);
-      await loadConversationsForHost();
-      activeConversationId = created.id;
+      const created = await createAiConversation(view.hostId);
+      if (!view.isCurrent()) return;
+      // Select only through the host-scoped loader, not after its guarded await.
+      await loadConversationsForHost(created.id);
     } catch (err) {
-      conversationError = err instanceof Error ? err.message : String(err);
+      if (view.isCurrent()) {
+        conversationError = err instanceof Error ? err.message : String(err);
+      }
     }
   }
 
   /** Deletes the active conversation. Not recoverable. */
   async function handleDeleteConversation() {
-    if (!activeConversationId) return;
-    const target = activeConversationId;
+    const view = captureConversationView();
+    if (!view.conversationId) return;
     try {
-      await deleteAiConversation(target);
+      await deleteAiConversation(view.conversationId);
+      if (!view.isCurrent()) return;
       activeConversationId = null;
       await loadConversationsForHost();
     } catch (err) {
-      conversationError = err instanceof Error ? err.message : String(err);
+      if (view.isCurrent()) {
+        conversationError = err instanceof Error ? err.message : String(err);
+      }
     }
   }
 
@@ -269,8 +719,42 @@ import type { ConversationSummary } from '../services/tauriClient';
     return true;
   }
 
+  function markRequestInterrupted(requestId: string, reason = '') {
+    const notice = reason ? `[已中断生成] ${reason}` : '[已中断生成]';
+    const streamId = `msg-stream-${requestId}`;
+    const updated = updateMessageById(streamId, (existing) => ({
+      ...existing,
+      content: existing.content.includes('[已中断生成]')
+        ? existing.content
+        : existing.content
+          ? `${existing.content}\n${notice}`
+          : notice,
+    }));
+    if (!updated) {
+      localMessages = [...localMessages, {
+        id: streamId,
+        role: 'assistant',
+        content: notice,
+        createdAtUtc: Math.floor(Date.now() / 1000),
+      }];
+    }
+  }
+
+  function requestMatchesCurrentView(request: InflightRequestInfo): boolean {
+    if (isDestroyed || (activeHost?.id ?? '') !== request.hostId ||
+        activeConversationId !== request.conversationId) return false;
+    if (!request.sessionId) return true;
+    const session = getConnectedSession();
+    return session?.sessionId === request.sessionId && session.generation === request.sessionGeneration;
+  }
+
   function handleAiToken(event: AiTokenEvent) {
-    if (activeRequestId && event.requestId !== activeRequestId) {
+    if (!activeRequestInfo || event.requestId !== activeRequestInfo.requestId ||
+        !requestMatchesCurrentView(activeRequestInfo)) {
+      return;
+    }
+
+    if (event.conversationId && activeConversationId && event.conversationId !== activeConversationId) {
       return;
     }
 
@@ -305,9 +789,12 @@ import type { ConversationSummary } from '../services/tauriClient';
   }
 
   function handleAiState(event: AiStateEvent) {
-    if (activeRequestId && event.requestId !== activeRequestId) {
+    if (!activeRequestInfo || event.requestId !== activeRequestInfo.requestId ||
+        !requestMatchesCurrentView(activeRequestInfo)) {
       return;
     }
+
+    if (event.conversationId && activeConversationId && event.conversationId !== activeConversationId) return;
 
     if (event.state === 'started' || event.state === 'streaming') {
       isSending = true;
@@ -322,25 +809,21 @@ import type { ConversationSummary } from '../services/tauriClient';
         }));
       }
       activeRequestId = null;
+      activeRequestInfo = null;
+      requestSeqs.delete(event.requestId);
     } else if (event.state === 'cancelled') {
+      requestInvalidationEpoch++;
       isSending = false;
-      const streamId = `msg-stream-${event.requestId}`;
-      updateMessageById(streamId, (existing) => {
-        if (existing.content.includes('[已中断生成]')) {
-          return existing;
-        }
-        return {
-          ...existing,
-          content: existing.content
-            ? `${existing.content}\n[已中断生成]`
-            : '[已中断生成]',
-        };
-      });
+      markRequestInterrupted(event.requestId);
       activeRequestId = null;
+      activeRequestInfo = null;
+      requestSeqs.delete(event.requestId);
     } else if (event.state === 'error') {
       isSending = false;
       activeError = event.error || 'AI 诊断请求失败';
       activeRequestId = null;
+      activeRequestInfo = null;
+      requestSeqs.delete(event.requestId);
     }
   }
 
@@ -352,51 +835,136 @@ import type { ConversationSummary } from '../services/tauriClient';
     }, 1500);
   }
 
-  async function handleStop() {
+  function cancelActiveRequest(showNotice = false, reason = '') {
+    const request = activeRequestInfo;
     const reqId = activeRequestId;
-    if (reqId) {
-      try {
-        await cancelAiRequest(reqId);
-      } catch {
-        // Fallback
-      }
-      const streamId = `msg-stream-${reqId}`;
-      updateMessageById(streamId, (existing) => {
-        if (existing.content.includes('[已中断生成]')) {
-          return existing;
-        }
-        return {
-          ...existing,
-          content: existing.content
-            ? `${existing.content}\n[已中断生成]`
-            : '[已中断生成]',
-        };
-      });
+    if (!reqId || !request || request.requestId !== reqId) return;
+
+    requestInvalidationEpoch++;
+    if (showNotice && !isDestroyed && (activeHost?.id ?? '') === request.hostId &&
+        activeConversationId === request.conversationId) {
+      markRequestInterrupted(reqId, reason);
     }
+    // Release the local request before awaiting cancellation. A late response,
+    // token or cancel acknowledgement must not affect a newly selected chat.
     isSending = false;
     activeRequestId = null;
+    activeRequestInfo = null;
+    requestSeqs.delete(reqId);
+    // Local invalidation is immediate, even if the native acknowledgement fails.
+    void cancelAiRequest(reqId).catch(() => {});
+  }
+
+  function handleStop() {
+    cancelActiveRequest(true);
   }
 
   function handleRetry() {
     if (lastPrompt && !isSending) {
+      if (stagedLogContext) {
+        const nowSec = Math.floor(Date.now() / 1000);
+        if (
+          (stagedLogContext.expiresAtUtc != null && stagedLogContext.expiresAtUtc <= nowSec) ||
+          !isLogApprovedAndConfirmed ||
+          !logApprovalToken ||
+          (confirmedApprovalState && confirmedApprovalState.expiresAtUtc <= nowSec)
+        ) {
+          activeError = '包含远端日志快照的提问必须先审查并确认';
+          revokeApproval();
+          return;
+        }
+      }
       activeError = null;
       inputMessage = lastPrompt;
-      handleSend();
+      draftRevision++;
+      void handleSend();
     }
   }
 
   async function handleSend(e?: Event) {
     e?.preventDefault();
+    if (isDestroyed || !conversationReady) return;
+    if (isConfigRefreshing || isConfigStale) {
+      const prompt = inputMessage.trim();
+      if (prompt) {
+        deferredPrompt = prompt;
+      }
+      return;
+    }
     const prompt = inputMessage.trim();
     if (!prompt || isSending) return;
 
+    if (stagedLogContext) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (stagedLogContext.expiresAtUtc != null && stagedLogContext.expiresAtUtc <= nowSec) {
+        activeError = '所选日志快照已过期，请重新读取后提问';
+        return;
+      }
+      if (!isLogApprovedAndConfirmed || !logApprovalToken) {
+        activeError = '包含远端日志快照的提问必须先审查并确认';
+        return;
+      }
+      if (confirmedApprovalState) {
+        if (confirmedApprovalState.expiresAtUtc <= nowSec) {
+          activeError = '日志上下文审批已过期，请重新审查并确认';
+          revokeApproval();
+          return;
+        }
+        const curEffective = resolveEffectiveAiProvider(providers, appSettings);
+        const credRev = curEffective ? getProviderCredentialRevision(curEffective.id) : 0;
+        if (
+          !curEffective ||
+          curEffective.id !== confirmedApprovalState.providerId ||
+          (confirmedApprovalState.configSnapshot &&
+            hasEffectiveConfigChanged(confirmedApprovalState.configSnapshot, curEffective, credRev))
+        ) {
+          activeError = 'AI 模型配置已变更，请重新审查并确认日志上下文';
+          revokeApproval();
+          return;
+        }
+      }
+    }
+
     activeError = null;
     lastPrompt = prompt;
+
+    const dispatchEpoch = ++requestInvalidationEpoch;
+    const dispatchView = captureConversationView();
+    const sendLogSelectionRevision = logSelectionRevision;
+    const sendDraftRevision = draftRevision;
+    const sendingPrompt = prompt;
+    const sendingLogContext = stagedLogContext;
+    const sendLogSnapshotId = stagedLogContext?.snapshotId ?? null;
+    const sendLogApprovalToken = logApprovalToken ?? null;
+
+    // Immediately revoke approval so token cannot be reused/replayed
+    revokeApproval();
     inputMessage = '';
     isSending = true;
 
     const reqId = `req-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+    const sendHostId = activeHost?.id ?? '';
+    const sendConversationId = activeConversationId;
+
+    const sendSession = getConnectedSession();
+    const currentEffective = resolveEffectiveAiProvider(providers, appSettings);
+    const configSnapshot = currentEffective
+      ? captureEffectiveConfigSnapshot(
+          currentEffective,
+          getProviderCredentialRevision(currentEffective.id)
+        )
+      : null;
+
+    const requestInfo: InflightRequestInfo = {
+      requestId: reqId,
+      hostId: sendHostId,
+      conversationId: sendConversationId,
+      sessionId: sendSession?.sessionId ?? null,
+      sessionGeneration: sendSession?.generation ?? null,
+      configSnapshot,
+    };
     activeRequestId = reqId;
+    activeRequestInfo = requestInfo;
     requestSeqs.set(reqId, -1);
 
     // Optimistic user message
@@ -415,12 +983,17 @@ import type { ConversationSummary } from '../services/tauriClient';
 
     if (isDemoHost) {
       reqHostId = activeHost?.id;
-      reqSessionId = activeSession?.sessionId;
+      reqSessionId = sendSession?.sessionId;
       reqIncludeTerminal = includeTerminal;
-    } else if (activeHost && activeSession && activeSession.status === 'connected' && !activeSession.isDemo) {
+    } else if (activeHost && sendSession && !sendSession.isDemo) {
       reqHostId = activeHost.id;
-      reqSessionId = activeSession.sessionId;
+      reqSessionId = sendSession.sessionId;
       reqIncludeTerminal = includeTerminal;
+    } else if (activeHost && !activeHost.isDemo) {
+      // Disconnected real host: send selected real host ID for pure chat
+      reqHostId = activeHost.id;
+      reqSessionId = undefined;
+      reqIncludeTerminal = false;
     } else {
       reqHostId = undefined;
       reqSessionId = undefined;
@@ -428,43 +1001,79 @@ import type { ConversationSummary } from '../services/tauriClient';
     }
 
     try {
-      const assistantMsg = await sendAiChatMessage({
+      const sendParams: Parameters<typeof sendAiChatMessage>[0] = {
         prompt,
         hostId: reqHostId,
         sessionId: reqSessionId,
         includeTerminalBuffer: reqIncludeTerminal,
         includeNginxLog: isDemoHost ? includeLogs : false,
         requestId: reqId,
-        // Bind the exchange to the open conversation, so a reply can never be
-        // recorded into another host's history.
-        conversationId: activeConversationId ?? undefined,
+        conversationId: sendConversationId ?? undefined,
         isDemo: isDemoHost,
-      });
+      };
+      if (sendLogSnapshotId) {
+        sendParams.logSnapshotId = sendLogSnapshotId;
+        sendParams.logApprovalToken = sendLogApprovalToken;
+      }
+      const assistantMsg = await sendAiChatMessage(sendParams);
 
-      // If streaming message was already appended/updated, consolidate with final metadata
-      const streamId = `msg-stream-${reqId}`;
-      const updated = updateMessageById(streamId, (existing) => ({
-        ...assistantMsg,
-        content: assistantMsg.content || existing.content,
-      }));
-      if (!updated) {
-        localMessages = [...localMessages, assistantMsg];
+      // On successful dispatch completion:
+      if (
+        dispatchView.isCurrent() &&
+        logSelectionRevision === sendLogSelectionRevision &&
+        sendingLogContext &&
+        stagedLogContext?.snapshotId === sendingLogContext.snapshotId
+      ) {
+        stagedLogContext = null;
+      }
+
+      if (
+        requestInvalidationEpoch === dispatchEpoch &&
+        requestMatchesCurrentView(requestInfo)
+      ) {
+        const streamId = `msg-stream-${reqId}`;
+        const updated = updateMessageById(streamId, (existing) => ({
+          ...assistantMsg,
+          content: assistantMsg.content || existing.content,
+        }));
+        if (!updated) {
+          localMessages = [...localMessages, assistantMsg];
+        }
       }
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      activeError = errMsg;
-      localMessages = [
-        ...localMessages,
-        {
-          id: `msg-err-${Date.now()}`,
-          role: 'assistant',
-          content: `AI 助手处理错误: ${errMsg}`,
-          createdAtUtc: Math.floor(Date.now() / 1000),
-        },
-      ];
+      if (
+        requestInvalidationEpoch === dispatchEpoch &&
+        requestMatchesCurrentView(requestInfo)
+      ) {
+        // Restore originating draft and attachment with revoked approval:
+        if (draftRevision === sendDraftRevision && inputMessage === '') {
+          inputMessage = sendingPrompt;
+        }
+        if (
+          logSelectionRevision === sendLogSelectionRevision &&
+          sendingLogContext
+        ) {
+          stagedLogContext = sendingLogContext;
+        }
+        const errMsg = err instanceof Error ? err.message : String(err);
+        activeError = errMsg;
+        localMessages = [
+          ...localMessages,
+          {
+            id: `msg-err-${Date.now()}`,
+            role: 'assistant',
+            content: `AI 助手处理错误: ${errMsg}`,
+            createdAtUtc: Math.floor(Date.now() / 1000),
+          },
+        ];
+      }
     } finally {
-      isSending = false;
-      activeRequestId = null;
+      requestSeqs.delete(reqId);
+      if (!isDestroyed && activeRequestId === reqId) {
+        isSending = false;
+        activeRequestId = null;
+        activeRequestInfo = null;
+      }
     }
   }
 
@@ -475,68 +1084,226 @@ import type { ConversationSummary } from '../services/tauriClient';
    * recoverable — the button is labelled accordingly.
    */
   async function handleClearChat() {
-    if (!activeConversationId) return;
+    const view = captureConversationView();
+    if (!view.conversationId) return;
     try {
-      await clearAiConversation(activeConversationId);
+      await clearAiConversation(view.conversationId);
+      if (!view.isCurrent()) return;
       localMessages = [];
       await loadConversationsForHost();
     } catch (err) {
-      conversationError = err instanceof Error ? err.message : String(err);
+      if (view.isCurrent()) {
+        conversationError = err instanceof Error ? err.message : String(err);
+      }
     }
   }
 
-  /**
-   * Loads the exact context that a request would dispatch.
-   *
-   * The preview is produced by the native layer from the session's real, bounded
-   * terminal output and the real redaction pipeline. It deliberately does not
-   * fall back to a sample: showing invented text would train the user to trust a
-   * preview that says nothing about what is actually leaving the machine.
-   */
-  async function refreshAiContextPreview() {
+  function getPreviewSnapshot() {
+    const curEffective = resolveEffectiveAiProvider(providers, appSettings);
+    const credRev = curEffective ? getProviderCredentialRevision(curEffective.id) : 0;
+    const configSnapshot = curEffective ? captureEffectiveConfigSnapshot(curEffective, credRev) : null;
+    return {
+      open: isContextModalOpen,
+      hostId: activeHost?.id ?? '',
+      hostIsDemo: Boolean(activeHost?.isDemo),
+      sessionId: activeSession?.sessionId ?? '',
+      sessionHostId: activeSession?.hostId ?? '',
+      generation: activeSession?.generation ?? 0,
+      status: activeSession?.status ?? 'disconnected',
+      sessionIsDemo: Boolean(activeSession?.isDemo),
+      conversationId: activeConversationId,
+      prompt: inputMessage.trim(),
+      includeTerminalBuffer: includeTerminal,
+      logSnapshotId: stagedLogContext?.snapshotId ?? null,
+      logSelectionRevision,
+      draftRevision,
+      providerId: curEffective?.id ?? activeProvider.id ?? '',
+      configSnapshot,
+      credentialRevision: credRev,
+    };
+  }
+
+  function previewIsCurrent(snapshot: ReturnType<typeof getPreviewSnapshot>, epoch: number) {
+    if (isDestroyed || !isContextModalOpen || epoch !== contextPreviewEpoch) return false;
+    if (isConfigRefreshing || isConfigStale) return false;
+    if (logSelectionRevision !== snapshot.logSelectionRevision) return false;
+    const curEffective = resolveEffectiveAiProvider(providers, appSettings);
+    const curCredRev = curEffective ? getProviderCredentialRevision(curEffective.id) : 0;
+    if (snapshot.logSnapshotId) {
+      if (!snapshot.configSnapshot || !curEffective) return false;
+      if (hasEffectiveConfigChanged(snapshot.configSnapshot, curEffective, curCredRev)) return false;
+    }
+    const current = getPreviewSnapshot();
+    return (
+      current.hostId === snapshot.hostId &&
+      current.sessionId === snapshot.sessionId &&
+      current.generation === snapshot.generation &&
+      current.status === snapshot.status &&
+      current.prompt === snapshot.prompt &&
+      current.includeTerminalBuffer === snapshot.includeTerminalBuffer &&
+      current.logSnapshotId === snapshot.logSnapshotId &&
+      current.conversationId === snapshot.conversationId
+    );
+  }
+
+  /** Reads a native, redacted snapshot for the current draft and SSH generation. */
+  async function refreshAiContextPreview(snapshot = getPreviewSnapshot()) {
+    if (isDestroyed || !snapshot.open) return;
+    const epoch = ++contextPreviewEpoch;
+    revokeApproval();
     isPreviewingContext = true;
     contextPreviewError = null;
     aiContextPreview = null;
+    previewDispatchedConfig = snapshot.configSnapshot;
+    previewDispatchedCredRev = snapshot.credentialRevision;
+    previewDispatchedLogSelRev = snapshot.logSelectionRevision;
     try {
-      if (!activeHost || !activeSession) {
+      if (!snapshot.hostId || !snapshot.sessionId) {
         contextPreviewError = '尚未选择主机与会话，无法生成上下文预览。';
         return;
       }
-      if (activeSession.isDemo) {
+      if (snapshot.hostIsDemo || snapshot.sessionIsDemo) {
         contextPreviewError = '演示会话不产生真实 AI 上下文，请连接真实主机后查看。';
         return;
       }
-      if (activeSession.status !== 'connected') {
+      if (snapshot.status !== 'connected') {
         contextPreviewError = '会话未连接，无法读取真实终端输出。';
         return;
       }
-      aiContextPreview = await previewAiContext({
-        hostId: activeHost.id,
-        sessionId: activeSession.sessionId,
-        prompt: lastPrompt,
-        includeTerminalBuffer: includeTerminal,
-      });
+      if (snapshot.sessionHostId !== snapshot.hostId || snapshot.generation <= 0) {
+        contextPreviewError = '会话与当前主机不匹配，请重新连接后预览。';
+        return;
+      }
+      const previewParams: Parameters<typeof previewAiContext>[0] = {
+        hostId: snapshot.hostId,
+        sessionId: snapshot.sessionId,
+        prompt: snapshot.prompt,
+        includeTerminalBuffer: snapshot.includeTerminalBuffer,
+      };
+      if (snapshot.logSnapshotId) {
+        previewParams.logSnapshotId = snapshot.logSnapshotId;
+        previewParams.conversationId = snapshot.conversationId;
+        previewParams.providerId = snapshot.providerId || undefined;
+      }
+      const preview = await previewAiContext(previewParams);
+      if (!previewIsCurrent(snapshot, epoch)) return;
+      if (
+        !preview ||
+        preview.hostId !== snapshot.hostId ||
+        preview.sessionId !== snapshot.sessionId ||
+        preview.sessionGeneration !== snapshot.generation ||
+        preview.includedTerminal !== snapshot.includeTerminalBuffer ||
+        (snapshot.logSnapshotId && (
+          preview.logSnapshotId !== snapshot.logSnapshotId ||
+          !preview.logApprovalToken ||
+          !preview.providerConfigFingerprint ||
+          preview.expiresAtUtc == null ||
+          preview.expiresAtUtc <= Math.floor(Date.now() / 1000) ||
+          preview.logPath !== (stagedLogContext?.path ?? '')
+        ))
+      ) {
+        throw new Error('上下文预览与当前会话或选项不一致，请刷新预览。');
+      }
+      aiContextPreview = preview;
+      previewDispatchedConfig = snapshot.configSnapshot;
+      previewDispatchedCredRev = snapshot.credentialRevision;
+      previewDispatchedLogSelRev = snapshot.logSelectionRevision;
     } catch (err) {
-      contextPreviewError = err instanceof Error ? err.message : String(err);
+      if (previewIsCurrent(snapshot, epoch)) {
+        contextPreviewError = err instanceof Error ? err.message : String(err);
+      }
     } finally {
-      isPreviewingContext = false;
+      if (epoch === contextPreviewEpoch) isPreviewingContext = false;
     }
   }
 
+  $effect(() => {
+    const snapshot = getPreviewSnapshot();
+    untrack(() => {
+      if (snapshot.open) {
+        revokeApproval();
+        void refreshAiContextPreview(snapshot);
+      } else {
+        contextPreviewEpoch++;
+        aiContextPreview = null;
+        previewDispatchedConfig = null;
+        contextPreviewError = null;
+        isPreviewingContext = false;
+      }
+    });
+  });
+
   function openContextModal() {
     isContextModalOpen = true;
-    void refreshAiContextPreview();
   }
 
   function setIncludeTerminal(value: boolean) {
     includeTerminal = value;
-    if (isContextModalOpen) void refreshAiContextPreview();
+    revokeApproval();
   }
 
   function setIncludeLogs(value: boolean) {
     includeLogs = value;
-    if (isContextModalOpen) void refreshAiContextPreview();
   }
+
+  // Invalidate log approval on draft prompt edits
+  let prevDraftMessage = $state('');
+  $effect(() => {
+    const curDraft = inputMessage;
+    if (curDraft !== prevDraftMessage) {
+      prevDraftMessage = curDraft;
+      untrack(() => {
+        revokeApproval();
+      });
+    }
+  });
+
+  // Invalidate log approval on provider change
+  let prevProviderId = $state('');
+  $effect(() => {
+    const curProv = activeProvider.id;
+    if (curProv !== prevProviderId) {
+      prevProviderId = curProv;
+      untrack(() => {
+        revokeApproval();
+      });
+    }
+  });
+
+  // Invalidate log approval on conversation change
+  let prevConvId = $state<string | null>(null);
+  $effect(() => {
+    const curConv = activeConversationId;
+    if (curConv !== prevConvId) {
+      prevConvId = curConv;
+      untrack(() => {
+        revokeApproval();
+      });
+    }
+  });
+
+  // Invalidate staged log context on host/session/generation change or disconnect
+  $effect(() => {
+    const curHostId = activeHost?.id ?? null;
+    const curSessionId = activeSession?.sessionId ?? null;
+    const curGen = activeSession?.generation ?? null;
+    const curStatus = activeSession?.status ?? null;
+    const isDemo = Boolean(activeHost?.isDemo || activeSession?.isDemo);
+
+    if (stagedLogContext) {
+      if (
+        isDemo ||
+        curStatus !== 'connected' ||
+        curHostId !== stagedLogContext.hostId ||
+        curSessionId !== stagedLogContext.sessionId ||
+        curGen !== stagedLogContext.generation
+      ) {
+        logSelectionRevision++;
+        stagedLogContext = null;
+        revokeApproval();
+      }
+    }
+  });
 
   async function handleReviewClick(op: ProposedOperation) {
     if (op.proposalId && op.digest) {
@@ -609,16 +1376,68 @@ import type { ConversationSummary } from '../services/tauriClient';
   export function sendPrompt(text: string) {
     const trimmed = text.trim();
     if (!trimmed) return;
-    if (!conversationReady) {
+    if (stagedLogContext) {
+      activeError = '当前已有待审查的日志快照，请先完成审查或移除日志快照后再发送外部提问。';
+      return;
+    }
+    if (!conversationReady || isConfigRefreshing || isConfigStale) {
       deferredPrompt = trimmed;
       return;
     }
     inputMessage = trimmed;
     void handleSend();
   }
+
+  /**
+   * Stages a remote log snapshot reference as optional AI context.
+   *
+   * Carries ONLY authoritative ID and safe metadata.
+   * NEVER auto-dispatches sendPrompt or calls the provider.
+   */
+  export function stageLogContext(attachment: RemoteLogContextAttachment) {
+    if (
+      !activeHost ||
+      !activeSession ||
+      activeHost.isDemo ||
+      activeSession.isDemo ||
+      activeSession.status !== 'connected' ||
+      activeHost.id !== attachment.hostId ||
+      activeSession.sessionId !== attachment.sessionId ||
+      activeSession.generation !== attachment.generation ||
+      !attachment.snapshotId ||
+      !attachment.path ||
+      attachment.sourceTimestampUtc == null
+    ) {
+      return;
+    }
+
+    logSelectionRevision++;
+    stagedLogContext = attachment;
+    revokeApproval();
+
+    if (!inputMessage.trim()) {
+      inputMessage = '请分析所选日志快照的异常与排障建议';
+      draftRevision++;
+    }
+  }
+
+  function handleRemoveStagedLog() {
+    logSelectionRevision++;
+    stagedLogContext = null;
+    revokeApproval();
+  }
+
+  export function hasStagedLogContext(): boolean {
+    return stagedLogContext !== null;
+  }
 </script>
 
-<aside class="ai-panel" aria-label="AI 排障助手">
+<aside
+  class="ai-panel"
+  id="ai-assistant-panel"
+  aria-label="AI 排障助手"
+  style={width !== undefined ? `width: ${width}px;` : undefined}
+>
   <!-- Header -->
   <div class="panel-header">
     <div class="header-title">
@@ -631,10 +1450,13 @@ import type { ConversationSummary } from '../services/tauriClient';
     <div class="header-actions">
       <div
         class="model-status"
-        title="当前 AI 模型；请从左下角设置中修改"
+        class:stale={isConfigStale}
+        title={isConfigStale
+          ? `AI 配置同步失败，当前配置未验证；请重试刷新 (${activeProvider.name} · ${activeProvider.model})`
+          : `当前 AI 模型: ${activeProvider.name} · ${activeProvider.model}；请从左下角设置中修改`}
         data-testid="provider-status"
       >
-        <span>{activeProvider.name} · {activeProvider.model}</span>
+        <span>{activeProvider.name} · {activeProvider.model}{#if isConfigStale}（未验证 / 待同步）{/if}</span>
       </div>
       <button
         class="icon-btn"
@@ -648,31 +1470,47 @@ import type { ConversationSummary } from '../services/tauriClient';
           <line x1="5" y1="12" x2="19" y2="12" />
         </svg>
       </button>
-      <button
-        class="icon-btn"
-        title="清空当前会话（不可恢复）"
-        aria-label="清空当前会话"
-        onclick={handleClearChat}
-        data-testid="btn-clear-conversation"
-      >
-        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
-          <polyline points="3 6 5 6 21 6" />
-          <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-        </svg>
-      </button>
-      <button
-        class="icon-btn"
-        title="删除当前会话（不可恢复）"
-        aria-label="删除当前会话"
-        onclick={handleDeleteConversation}
-        data-testid="btn-delete-conversation"
-      >
-        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
-          <circle cx="12" cy="12" r="9" />
-          <line x1="9" y1="9" x2="15" y2="15" />
-          <line x1="15" y1="9" x2="9" y2="15" />
-        </svg>
-      </button>
+      <details class="conversation-actions-details" data-testid="conversation-actions-disclosure">
+        <summary
+          class="conversation-actions-summary"
+          title="会话操作"
+          aria-label="会话操作"
+          data-testid="btn-conversation-actions"
+        >
+          <span>会话操作 ▾</span>
+        </summary>
+        <div class="conversation-actions-menu">
+          <button
+            type="button"
+            class="conversation-action-btn danger"
+            title="清空当前会话（不可恢复）"
+            aria-label="清空当前会话"
+            onclick={handleClearChat}
+            data-testid="btn-clear-conversation"
+          >
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="3 6 5 6 21 6" />
+              <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+            </svg>
+            <span>清空当前会话</span>
+          </button>
+          <button
+            type="button"
+            class="conversation-action-btn danger"
+            title="删除当前会话（不可恢复）"
+            aria-label="删除当前会话"
+            onclick={handleDeleteConversation}
+            data-testid="btn-delete-conversation"
+          >
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="9" />
+              <line x1="9" y1="9" x2="15" y2="15" />
+              <line x1="15" y1="9" x2="9" y2="15" />
+            </svg>
+            <span>删除当前会话</span>
+          </button>
+        </div>
+      </details>
       <button class="icon-btn" title="隐藏 AI 助手" aria-label="隐藏 AI 助手" onclick={onCollapse} data-testid="btn-collapse-ai">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
           <polyline points="9 18 15 12 9 6" />
@@ -710,11 +1548,14 @@ import type { ConversationSummary } from '../services/tauriClient';
   <div class="context-bar">
     <span class="context-label">上下文:</span>
     <span class="context-tag">{activeHost?.name ?? '纯对话模式'}</span>
-    {#if includeTerminal}
+    {#if includeTerminal && (connectedSession || activeHost?.isDemo)}
       <span class="context-tag">
         终端输出
         <button class="tag-x" onclick={() => (includeTerminal = false)} aria-label="移除终端上下文">&times;</button>
       </span>
+    {/if}
+    {#if !connectedSession && !activeHost?.isDemo}
+      <span class="context-tag">纯对话 · 不附带服务器内容</span>
     {/if}
     {#if activeHost?.isDemo === true && includeLogs}
       <span class="context-tag">
@@ -727,6 +1568,18 @@ import type { ConversationSummary } from '../services/tauriClient';
 
   <!-- Message Stream -->
   <div class="messages-container" role="region" aria-label="排障对话记录" aria-live="polite">
+    {#if localMessages.length === 0 && !isSending}
+      <div class="empty-chat-prompt" data-testid="empty-chat-prompt">
+        <div class="empty-chat-icon">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
+            <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z" />
+          </svg>
+        </div>
+        <p class="empty-chat-title">开始排障对话</p>
+        <p class="empty-chat-desc">在下方描述运维问题或附带上下文，获取诊断建议与安全审查提议。</p>
+      </div>
+    {/if}
+
     {#each localMessages as msg (msg.id)}
       {#if msg.role === 'user'}
         <div class="msg-bubble user-bubble">
@@ -758,19 +1611,23 @@ import type { ConversationSummary } from '../services/tauriClient';
           {/if}
 
           {#if msg.evidence && msg.evidence.length > 0}
-            <div class="evidence-box">
-              <span class="evidence-title">判断依据与证据</span>
-              {#each msg.evidence as ev}
-                <div class="evidence-line">{ev}</div>
-              {/each}
-            </div>
+            <details class="evidence-details" open>
+              <summary class="evidence-summary" title="判断依据与证据">
+                <span class="evidence-title">判断依据与证据 ({msg.evidence.length}) ▾</span>
+              </summary>
+              <div class="evidence-box">
+                {#each msg.evidence as ev}
+                  <div class="evidence-line">{ev}</div>
+                {/each}
+              </div>
+            </details>
           {/if}
 
           {#if msg.proposedOperation}
             {@const op = msg.proposedOperation}
             <div class="proposed-operation-box" data-testid="proposed-operation-card">
               <div class="op-header">
-                <span class="op-label">建议操作 · {op.hostId} ({op.capability ?? 'service:control'})</span>
+                <span class="op-label" title={`${op.hostId} (${op.capability ?? 'service:control'})`}>建议操作 · {op.hostId} ({op.capability ?? 'service:control'})</span>
                 <span class="confirm-badge">需人工审查</span>
               </div>
 
@@ -828,6 +1685,43 @@ import type { ConversationSummary } from '../services/tauriClient';
 
   <!-- Input and Footer -->
   <div class="panel-footer">
+    {#if configRefreshError}
+      <div class="error-banner" role="alert" data-testid="ai-config-refresh-error">
+        <div class="error-left">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="10" />
+            <line x1="12" y1="8" x2="12" y2="12" />
+            <line x1="12" y1="16" x2="12.01" y2="16" />
+          </svg>
+          <span class="error-msg" title={configRefreshError}>AI 配置刷新失败：{configRefreshError}</span>
+        </div>
+        <div class="error-actions">
+          <button type="button" class="btn-retry" onclick={() => void retryReloadConfig()} data-testid="btn-retry-config-refresh">
+            重试
+          </button>
+          <button type="button" class="btn-dismiss-err" onclick={() => (configRefreshError = null)} aria-label="关闭配置刷新错误">
+            ✕
+          </button>
+        </div>
+      </div>
+    {:else if isConfigStale}
+      <div class="error-banner warning" role="alert" data-testid="ai-config-stale-banner">
+        <div class="error-left">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+            <line x1="12" y1="9" x2="12" y2="13" />
+            <line x1="12" y1="17" x2="12.01" y2="17" />
+          </svg>
+          <span class="error-msg">AI 配置未验证，当前处于未同步状态；请重试刷新后再发送。</span>
+        </div>
+        <div class="error-actions">
+          <button type="button" class="btn-retry" onclick={() => void retryReloadConfig()} data-testid="btn-retry-config-refresh">
+            重试刷新
+          </button>
+        </div>
+      </div>
+    {/if}
+
     {#if activeError}
       <div class="error-banner" role="alert" data-testid="ai-error-banner">
         <div class="error-left">
@@ -836,7 +1730,7 @@ import type { ConversationSummary } from '../services/tauriClient';
             <line x1="12" y1="8" x2="12" y2="12" />
             <line x1="12" y1="16" x2="12.01" y2="16" />
           </svg>
-          <span class="error-msg">{activeError}</span>
+          <span class="error-msg" title={activeError}>{activeError}</span>
         </div>
         <div class="error-actions">
           <button type="button" class="btn-retry" onclick={handleRetry} data-testid="btn-ai-retry">
@@ -858,11 +1752,66 @@ import type { ConversationSummary } from '../services/tauriClient';
       {/if}
     </div>
 
+    {#if stagedLogContext}
+      <div class="staged-log-bar" data-testid="staged-log-context-bar">
+        <div class="staged-log-info">
+          <div class="staged-log-main">
+            <span class="staged-log-icon">📄</span>
+            <span class="staged-log-path" title={stagedLogContext.path}>日志快照: {stagedLogContext.path}</span>
+          </div>
+          <div class="staged-log-meta">
+            {#if stagedLogContext.sourceTimestampUtc}
+              <span class="staged-log-time" title="读取源时间">{formatTime(stagedLogContext.sourceTimestampUtc)}</span>
+            {/if}
+            {#if stagedLogContext.sanitizedExcerptBytes != null}
+              <span class="staged-log-bytes" title="包含脱敏片段大小">{stagedLogContext.sanitizedExcerptBytes}B/{stagedLogContext.sanitizedExcerptLines ?? 0}行</span>
+            {/if}
+            {#if stagedLogContext.redactionCount != null && stagedLogContext.redactionCount > 0}
+              <span class="staged-log-redact" title="已脱敏敏感项">{stagedLogContext.redactionCount}处脱敏</span>
+            {/if}
+            {#if stagedLogContext.excerptTruncated || stagedLogContext.truncated}
+              <span class="staged-log-trunc">已截断</span>
+            {/if}
+            {#if stagedLogContext.expiresAtUtc != null && stagedLogContext.expiresAtUtc <= nowEpochSeconds}
+              <span class="staged-log-status expired" data-testid="status-log-context-expired">已过期</span>
+            {:else if isLogApprovedAndConfirmed && logApprovalToken}
+              <span class="staged-log-status confirmed" data-testid="status-log-context-confirmed">已审查确认</span>
+            {:else}
+              <span class="staged-log-status pending" data-testid="status-log-context-pending">待审查确认</span>
+            {/if}
+          </div>
+        </div>
+        <div class="staged-log-actions">
+          <button
+            type="button"
+            class="btn-open-preview"
+            data-testid="btn-open-log-context-preview"
+            onclick={() => {
+              isContextModalOpen = true;
+            }}
+          >
+            审查并确认
+          </button>
+          <button
+            type="button"
+            class="btn-remove-log"
+            data-testid="btn-remove-log-context"
+            onclick={handleRemoveStagedLog}
+            aria-label="移除日志快照"
+            title="移除日志快照"
+          >
+            ✕
+          </button>
+        </div>
+      </div>
+    {/if}
+
     <form class="input-wrap" onsubmit={handleSend}>
       <input
         type="text"
         placeholder="向 AI 描述问题 (如「排查 502 错误」或「重启 app」)..."
         bind:value={inputMessage}
+        oninput={() => { draftRevision++; }}
         disabled={isSending}
         aria-label="向 AI 助手提问"
         data-testid="input-ai-chat"
@@ -883,7 +1832,14 @@ import type { ConversationSummary } from '../services/tauriClient';
           <span>停止</span>
         </button>
       {:else}
-        <button type="submit" class="send-btn" title="发送提问" aria-label="发送提问" disabled={isSending}>
+        <button
+          type="submit"
+          class="send-btn"
+          title="发送提问"
+          aria-label="发送提问"
+          data-testid="btn-ai-send"
+          disabled={isSending || !conversationReady || isConfigRefreshing || isConfigStale || Boolean(stagedLogContext && (!isLogApprovedAndConfirmed || !logApprovalToken))}
+        >
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
             <line x1="22" y1="2" x2="11" y2="13" />
             <polygon points="22 2 15 22 11 13 2 9 22 2" />
@@ -904,33 +1860,72 @@ import type { ConversationSummary } from '../services/tauriClient';
     <div class="modal-box">
       <div class="modal-header">
         <h3>上下文管理与敏感数据脱敏预览</h3>
-        <button class="close-btn" onclick={() => (isContextModalOpen = false)}>✕</button>
+        <button class="close-btn" aria-label="关闭上下文预览" data-testid="btn-close-context" onclick={() => (isContextModalOpen = false)}>✕</button>
       </div>
 
       <div class="modal-body">
         <p class="modal-intro">
           Shellaxon 在将上下文输出发送至 AI 助手前，会自动通过本地 Rust 安全域进行敏感凭据脱敏，擦除密码、私钥与 Token。
         </p>
+        {#if stagedLogContext}
+          <p class="modal-intro">
+            已选远端日志快照处于固定审查模式：发送时将严格发送当前已审查并脱敏的固定日志快照内容（上限 4096 字节 / 50 行），不会在发送时静默重新读取远端文件。本地脱敏规则会擦除常见凭据与私钥，但不能保证检测到所有任意格式的敏感数据，发送前请人工仔细核对。
+          </p>
+        {:else}
+          <p class="modal-intro">
+            预览使用当前输入草稿与终端快照；发送时会重新读取并脱敏。本地脱敏规则会擦除常见凭据与私钥，但不能保证检测到所有任意格式的敏感数据。未输入问题时使用预览占位文字，不会自动附带远程日志或文件。
+          </p>
+        {/if}
 
         <div class="context-toggles">
           <label class="toggle-item">
             <input
               type="checkbox"
-              checked={includeTerminal}
+              checked={includeTerminal && Boolean(connectedSession || activeHost?.isDemo)}
+              disabled={!connectedSession && !activeHost?.isDemo}
               onchange={(e) => setIncludeTerminal((e.currentTarget as HTMLInputElement).checked)}
             />
             <span>包含当前终端活动历史</span>
           </label>
 
-          <label class="toggle-item">
-            <input
-              type="checkbox"
-              checked={includeLogs}
-              onchange={(e) => setIncludeLogs((e.currentTarget as HTMLInputElement).checked)}
-            />
-            <span>包含系统错误日志流 (/var/log/nginx/error.log)</span>
-          </label>
+          {#if activeHost?.isDemo}
+            <label class="toggle-item">
+              <input
+                type="checkbox"
+                checked={includeLogs}
+                onchange={(e) => setIncludeLogs((e.currentTarget as HTMLInputElement).checked)}
+              />
+              <span>包含演示错误日志样本</span>
+            </label>
+          {/if}
         </div>
+
+        {#if stagedLogContext}
+          <div class="modal-staged-log-box" data-testid="modal-log-context-section">
+            <div class="modal-staged-title">
+              <strong>已选远端日志快照:</strong> {stagedLogContext.path}
+              {#if stagedLogContext.sourceTimestampUtc}
+                <span class="modal-staged-meta">读取时间: {formatTime(stagedLogContext.sourceTimestampUtc)}</span>
+              {/if}
+              {#if stagedLogContext.expiresAtUtc}
+                <span class="modal-staged-meta">过期时间: {formatTime(stagedLogContext.expiresAtUtc)}</span>
+              {/if}
+              {#if stagedLogContext.excerptTruncated || stagedLogContext.truncated}
+                <span class="trunc-tag">已截断最新尾部</span>
+              {/if}
+            </div>
+            <div class="modal-staged-desc">
+              远端日志作为不可信诊断数据，脱敏后将按上限（4096 字节 / 50 行）包含在提问上下文中。
+              原文件读取 {stagedLogContext.readBytes} / {stagedLogContext.totalBytes} 字节 · {stagedLogContext.lineCount} 行
+              {#if stagedLogContext.sanitizedExcerptBytes != null}
+                · 实际包含脱敏片段: {stagedLogContext.sanitizedExcerptBytes} 字节 · {stagedLogContext.sanitizedExcerptLines ?? 0} 行
+              {/if}
+              {#if stagedLogContext.redactionCount != null && stagedLogContext.redactionCount > 0}
+                · 已脱敏 {stagedLogContext.redactionCount} 处敏感内容
+              {/if}
+            </div>
+          </div>
+        {/if}
 
         {#if isPreviewingContext}
           <div class="loading-state">正在生成脱敏安全预览...</div>
@@ -939,7 +1934,7 @@ import type { ConversationSummary } from '../services/tauriClient';
         {:else if aiContextPreview}
           <div class="preview-box" data-testid="context-preview">
             <span class="preview-title">
-              本次将实际发送的内容（脱敏后 {aiContextPreview.totalCleanBytes} 字节，
+              当前草稿与终端快照（脱敏后 {aiContextPreview.totalCleanBytes} 字节，
               终端 {aiContextPreview.terminalLineCount} 行
               {#if aiContextPreview.terminalTruncated}· 已按上限截断{/if}）:
             </span>
@@ -961,7 +1956,84 @@ import type { ConversationSummary } from '../services/tauriClient';
       </div>
 
       <div class="modal-footer">
-        <button class="btn-primary" onclick={() => (isContextModalOpen = false)}>确定</button>
+        <button
+          class="btn-secondary"
+          data-testid="btn-refresh-context"
+          disabled={isPreviewingContext}
+          onclick={() => {
+            revokeApproval();
+            void refreshAiContextPreview();
+          }}
+        >
+          刷新预览
+        </button>
+        {#if stagedLogContext && aiContextPreview?.logApprovalToken}
+          <button
+            type="button"
+            class="btn-confirm-log"
+            data-testid="btn-confirm-log-context"
+            disabled={isPreviewingContext ||
+              isConfigRefreshing ||
+              isConfigStale ||
+              Boolean(contextPreviewError) ||
+              !aiContextPreview.providerConfigFingerprint ||
+              (aiContextPreview.expiresAtUtc !== null &&
+                aiContextPreview.expiresAtUtc !== undefined &&
+                aiContextPreview.expiresAtUtc <= nowEpochSeconds)}
+            onclick={() => {
+              const freshNowSec = Math.floor(Date.now() / 1000);
+              if (
+                isPreviewingContext ||
+                isConfigRefreshing ||
+                isConfigStale ||
+                contextPreviewError ||
+                !aiContextPreview?.logApprovalToken ||
+                !aiContextPreview.providerConfigFingerprint ||
+                (aiContextPreview.expiresAtUtc !== null &&
+                  aiContextPreview.expiresAtUtc !== undefined &&
+                  aiContextPreview.expiresAtUtc <= freshNowSec)
+              ) {
+                return;
+              }
+              const curEffective = resolveEffectiveAiProvider(providers, appSettings);
+              const credRev = curEffective ? getProviderCredentialRevision(curEffective.id) : 0;
+              if (
+                !curEffective ||
+                !previewDispatchedConfig ||
+                hasEffectiveConfigChanged(previewDispatchedConfig, curEffective, credRev)
+              ) {
+                return;
+              }
+              if (logSelectionRevision !== previewDispatchedLogSelRev) {
+                return;
+              }
+              const currentPrompt = inputMessage.trim();
+              confirmedApprovalState = {
+                token: aiContextPreview.logApprovalToken,
+                snapshotId: aiContextPreview.logSnapshotId ?? stagedLogContext?.snapshotId ?? '',
+                prompt: currentPrompt,
+                hostId: activeHost?.id ?? '',
+                sessionId: activeSession?.sessionId ?? '',
+                generation: activeSession?.generation ?? 0,
+                includeTerminal: includeTerminal,
+                conversationId: activeConversationId,
+                providerId: curEffective.id,
+                providerConfigFingerprint: aiContextPreview.providerConfigFingerprint,
+                expiresAtUtc: aiContextPreview.expiresAtUtc ?? stagedLogContext?.expiresAtUtc ?? 0,
+                previewEpoch: contextPreviewEpoch,
+                configSnapshot: previewDispatchedConfig,
+                credentialRevision: credRev,
+              };
+              logApprovalConfirmed = true;
+              logApprovalToken = aiContextPreview.logApprovalToken;
+              logApprovalSnapshotId = aiContextPreview.logSnapshotId ?? stagedLogContext?.snapshotId ?? null;
+              isContextModalOpen = false;
+            }}
+          >
+            {isLogApprovedAndConfirmed ? '已确认使用此日志上下文' : '确认使用此日志上下文'}
+          </button>
+        {/if}
+        <button class="btn-primary" data-testid="btn-close-context-modal" onclick={() => (isContextModalOpen = false)}>关闭</button>
       </div>
     </div>
   </div>
@@ -970,53 +2042,78 @@ import type { ConversationSummary } from '../services/tauriClient';
 <style>
   .ai-panel {
     width: 380px;
-    background: var(--bg-panel);
-    border-left: 1px solid var(--border-subtle);
+    min-width: 280px;
+    max-width: 720px;
+    height: 100%;
+    min-height: 0;
+    background: var(--bg-panel, #131924);
+    border-left: 1px solid var(--border-subtle, #1c2636);
     display: flex;
     flex-direction: column;
     flex-shrink: 0;
+    box-sizing: border-box;
   }
 
   .panel-header {
-    height: 42px;
+    height: 38px;
+    min-height: 38px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0 12px;
-    border-bottom: 1px solid var(--border-subtle);
+    padding: 0 10px;
+    background: var(--bg-panel, #131924);
+    border-bottom: 1px solid var(--border-subtle, #1c2636);
+    box-sizing: border-box;
+    position: relative;
+    z-index: 30;
   }
 
   .header-title {
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 600;
-    color: var(--text-primary);
+    color: var(--text-primary, #f8fafc);
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .sparkle {
-    color: var(--accent-purple);
+    color: var(--accent-indigo, #6366f1);
+    flex-shrink: 0;
   }
 
   .header-actions {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
+    min-width: 0;
+    flex-shrink: 1;
+    position: relative;
   }
 
   .model-status {
     display: flex;
     align-items: center;
     gap: 4px;
-    padding: 3px 8px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-sm);
+    padding: 2px 6px;
+    background: var(--bg-surface, #18202d);
+    border: 1px solid var(--border-subtle, #1c2636);
+    border-radius: var(--radius-sm, 4px);
     font-size: 11px;
     font-family: inherit;
-    color: var(--text-secondary);
-    max-width: 155px;
+    color: var(--text-secondary, #94a3b8);
+    max-width: 165px;
+    min-width: 0;
+    flex-shrink: 1;
+    cursor: default;
+  }
+
+  .model-status.stale {
+    border-color: rgba(245, 158, 11, 0.4);
+    background: rgba(245, 158, 11, 0.08);
+    color: var(--status-warn, #f59e0b);
   }
 
   .model-status span {
@@ -1026,154 +2123,356 @@ import type { ConversationSummary } from '../services/tauriClient';
     white-space: nowrap;
   }
 
+  .conversation-actions-details {
+    position: relative;
+    display: inline-block;
+  }
+
+  .conversation-actions-summary {
+    list-style: none;
+    cursor: pointer;
+    font-size: 11px;
+    color: var(--text-secondary, #94a3b8);
+    padding: 2px 6px;
+    border: 1px solid var(--border-subtle, #1c2636);
+    border-radius: var(--radius-sm, 4px);
+    background: var(--bg-surface, #18202d);
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    user-select: none;
+    white-space: nowrap;
+    transition: background 0.15s, color 0.15s, border-color 0.15s;
+    outline: none;
+  }
+
+  .conversation-actions-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .conversation-actions-summary:hover,
+  .conversation-actions-summary:focus-visible {
+    background: var(--bg-surface-elevated, #1e2736);
+    color: var(--text-primary, #f8fafc);
+    border-color: var(--border-default, #253347);
+  }
+
+  .conversation-actions-summary:focus-visible {
+    outline: 2px solid var(--accent-teal, #10b981);
+    outline-offset: 1px;
+  }
+
+  .conversation-actions-menu {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 4px);
+    z-index: 100;
+    min-width: 140px;
+    background: var(--bg-surface-elevated, #1e2736);
+    border: 1px solid var(--border-strong, #33445d);
+    border-radius: var(--radius-md, 6px);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .conversation-action-btn {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    padding: 6px 8px;
+    background: transparent;
+    border: none;
+    border-radius: var(--radius-sm, 4px);
+    font-size: 11px;
+    color: var(--text-secondary, #94a3b8);
+    cursor: pointer;
+    text-align: left;
+    white-space: nowrap;
+    transition: background 0.12s, color 0.12s;
+  }
+
+  .conversation-action-btn:hover,
+  .conversation-action-btn:focus-visible {
+    background: var(--bg-surface-hover, rgba(255, 255, 255, 0.06));
+    color: var(--text-primary, #f8fafc);
+    outline: none;
+  }
+
+  .conversation-action-btn.danger {
+    color: var(--status-danger, #ef4444);
+  }
+
+  .conversation-action-btn.danger:hover,
+  .conversation-action-btn.danger:focus-visible {
+    background: rgba(239, 68, 68, 0.14);
+    color: #fca5a5;
+  }
+
+  .conversation-action-btn:focus-visible {
+    outline: 2px solid var(--accent-teal, #10b981);
+    outline-offset: -1px;
+  }
+
   .icon-btn {
     width: 24px;
     height: 24px;
     display: flex;
     align-items: center;
     justify-content: center;
-    color: var(--text-muted);
-    border-radius: var(--radius-sm);
+    color: var(--text-muted, #64748b);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm, 4px);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.15s, color 0.15s, border-color 0.15s;
   }
 
   .icon-btn:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-primary);
+    background: var(--bg-surface-elevated, #1e2736);
+    color: var(--text-primary, #f8fafc);
+    border-color: var(--border-subtle, #1c2636);
   }
 
-  .context-bar {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 6px 12px;
-    border-bottom: 1px solid var(--border-subtle);
-    font-size: 11px;
-    overflow-x: auto;
+  .icon-btn:focus-visible {
+    outline: 2px solid var(--accent-teal, #10b981);
+    outline-offset: 1px;
   }
 
   .conversation-bar {
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 4px 12px 6px;
-    border-bottom: 1px solid var(--border-subtle);
+    padding: 4px 10px;
+    background: var(--bg-panel, #131924);
+    border-bottom: 1px solid var(--border-subtle, #1c2636);
     font-size: 11px;
+    min-height: 28px;
+    box-sizing: border-box;
+    flex-shrink: 0;
   }
 
   .conversation-select {
     flex: 1;
     min-width: 0;
-    padding: 2px 4px;
+    padding: 3px 6px;
     font-size: 11px;
-    color: var(--text-secondary);
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-sm);
+    color: var(--text-secondary, #94a3b8);
+    background: var(--bg-surface, #18202d);
+    border: 1px solid var(--border-default, #253347);
+    border-radius: var(--radius-sm, 4px);
+    outline: none;
+  }
+
+  .conversation-select:focus-visible {
+    border-color: var(--accent-teal, #10b981);
+    outline: 1px solid var(--accent-teal, #10b981);
   }
 
   .conversation-empty {
-    color: var(--text-muted);
+    color: var(--text-muted, #64748b);
+    font-size: 11px;
   }
 
   .conversation-error {
-    color: var(--danger-text, #f09595);
+    color: var(--status-danger, #ef4444);
+    font-size: 11px;
+    word-break: break-all;
+  }
+
+  .context-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    background: rgba(0, 0, 0, 0.2);
+    border-bottom: 1px solid var(--border-subtle, #1c2636);
+    font-size: 11px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    flex-shrink: 0;
+    box-sizing: border-box;
   }
 
   .context-label {
-    color: var(--text-muted);
+    color: var(--text-muted, #64748b);
     white-space: nowrap;
+    font-size: 10px;
   }
 
   .context-tag {
-    display: flex;
+    display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 1px 6px;
-    background: var(--bg-surface-elevated);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-sm);
-    color: var(--text-secondary);
+    padding: 2px 6px;
+    background: var(--bg-surface-elevated, #1e2736);
+    border: 1px solid var(--border-default, #253347);
+    border-radius: var(--radius-sm, 4px);
+    color: var(--text-secondary, #94a3b8);
     white-space: nowrap;
-    font-family: var(--font-mono);
+    font-size: 10px;
+    font-family: var(--font-mono, monospace);
   }
 
   .tag-x {
-    color: var(--text-muted);
+    color: var(--text-muted, #64748b);
     cursor: pointer;
     background: none;
     border: none;
     padding: 0;
+    font-size: 11px;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .tag-x:hover {
+    color: var(--text-primary, #f8fafc);
   }
 
   .manage-context-btn {
-    color: var(--accent-teal);
+    color: var(--accent-teal, #10b981);
     font-size: 11px;
     white-space: nowrap;
     margin-left: auto;
-    padding: 0;
+    padding: 2px 4px;
     background: none;
     border: none;
     cursor: pointer;
+    border-radius: var(--radius-sm, 4px);
+    transition: opacity 0.15s;
+  }
+
+  .manage-context-btn:hover {
+    opacity: 0.8;
+    text-decoration: underline;
+  }
+
+  .manage-context-btn:focus-visible {
+    outline: 2px solid var(--accent-teal, #10b981);
+    outline-offset: 1px;
   }
 
   .messages-container {
-    flex: 1;
+    flex: 1 1 0;
+    min-height: 0;
     overflow-y: auto;
-    padding: 12px;
+    overflow-x: hidden;
+    padding: 10px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 10px;
+    box-sizing: border-box;
+  }
+
+  .empty-chat-prompt {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 24px 16px;
+    margin: auto 0;
+    text-align: center;
+    color: var(--text-muted, #64748b);
+    border: 1px dashed var(--border-subtle, #1c2636);
+    border-radius: var(--radius-md, 6px);
+    background: rgba(0, 0, 0, 0.15);
+  }
+
+  .empty-chat-icon {
+    color: var(--accent-indigo, #6366f1);
+    margin-bottom: 8px;
+    opacity: 0.8;
+  }
+
+  .empty-chat-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary, #94a3b8);
+    margin: 0 0 4px;
+  }
+
+  .empty-chat-desc {
+    font-size: 11px;
+    color: var(--text-muted, #64748b);
+    margin: 0;
+    line-height: 1.4;
   }
 
   .user-bubble {
     align-self: flex-end;
-    background: #1e3a5f;
-    color: #e2e8f0;
-    padding: 8px 12px;
-    border-radius: var(--radius-md) var(--radius-md) 0 var(--radius-md);
-    max-width: 85%;
+    background: var(--bg-surface-elevated, #1e2736);
+    border: 1px solid var(--border-default, #253347);
+    color: var(--text-primary, #f8fafc);
+    padding: 8px 10px;
+    border-radius: var(--radius-lg, 8px) var(--radius-lg, 8px) 2px var(--radius-lg, 8px);
+    max-width: 90%;
     font-size: 12px;
+    line-height: 1.45;
+    word-break: break-word;
+    user-select: text;
+  }
+
+  .user-bubble p {
+    margin: 0;
+    white-space: pre-wrap;
   }
 
   .assistant-card {
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-lg);
-    padding: 12px;
+    background: var(--bg-surface, #18202d);
+    border: 1px solid var(--border-default, #253347);
+    border-radius: var(--radius-lg, 8px);
+    padding: 10px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
+    user-select: text;
+    box-sizing: border-box;
   }
 
   .card-title-row {
     display: flex;
     gap: 8px;
+    align-items: flex-start;
   }
 
   .card-icon {
-    color: var(--accent-purple);
-    margin-top: 2px;
+    color: var(--accent-indigo, #6366f1);
+    margin-top: 1px;
+    flex-shrink: 0;
+  }
+
+  .card-summary {
+    flex: 1;
+    min-width: 0;
   }
 
   .status-heading {
     font-weight: 600;
-    font-size: 13px;
-    color: var(--text-primary);
+    font-size: 12px;
+    color: var(--text-primary, #f8fafc);
   }
 
   .status-desc {
     font-size: 12px;
-    color: var(--text-secondary);
+    color: var(--text-secondary, #94a3b8);
     margin-top: 2px;
-    line-height: 1.4;
+    line-height: 1.45;
     white-space: pre-wrap;
+    word-break: break-word;
+    user-select: text;
   }
 
   .checklist {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    padding-left: 20px;
+    padding-left: 18px;
   }
 
   .check-item {
@@ -1181,170 +2480,511 @@ import type { ConversationSummary } from '../services/tauriClient';
     align-items: center;
     gap: 6px;
     font-size: 11px;
-    color: var(--text-muted);
+    color: var(--text-muted, #64748b);
   }
 
   .check-item.done {
-    color: var(--text-secondary);
+    color: var(--text-secondary, #94a3b8);
   }
 
   .check-icon {
-    color: var(--accent-teal);
+    color: var(--accent-teal, #10b981);
     font-weight: bold;
+    flex-shrink: 0;
   }
 
-  .evidence-box {
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-sm);
-    padding: 8px;
-    font-family: var(--font-mono);
+  .evidence-details {
+    background: var(--bg-input, #10151f);
+    border: 1px solid var(--border-subtle, #1c2636);
+    border-radius: var(--radius-sm, 4px);
+    overflow: hidden;
+  }
+
+  .evidence-summary {
+    padding: 4px 8px;
+    cursor: pointer;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    user-select: none;
     font-size: 11px;
+    color: var(--text-muted, #64748b);
+  }
+
+  .evidence-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .evidence-summary:hover {
+    color: var(--text-secondary, #94a3b8);
+    background: rgba(255, 255, 255, 0.02);
+  }
+
+  .evidence-summary:focus-visible {
+    outline: 2px solid var(--accent-teal, #10b981);
+    outline-offset: -1px;
   }
 
   .evidence-title {
-    color: var(--text-muted);
-    display: block;
-    margin-bottom: 4px;
-    font-family: var(--font-sans);
+    font-weight: 500;
+  }
+
+  .evidence-box {
+    padding: 6px 8px;
+    border-top: 1px solid var(--border-subtle, #1c2636);
+    font-family: var(--font-mono, monospace);
+    font-size: 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    overflow-x: auto;
   }
 
   .evidence-line {
-    color: var(--text-secondary);
+    color: var(--text-secondary, #94a3b8);
+    white-space: pre-wrap;
+    word-break: break-word;
   }
 
   .proposed-operation-box {
-    background: var(--bg-input);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-md);
+    background: #090d14;
+    border: 1px solid var(--border-strong, #33445d);
+    border-radius: var(--radius-md, 6px);
     padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    box-sizing: border-box;
   }
 
   .op-header {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    margin-bottom: 6px;
+    gap: 6px;
+    font-size: 10px;
   }
 
   .op-label {
     font-size: 11px;
-    color: var(--text-secondary);
+    color: var(--text-secondary, #94a3b8);
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
   }
 
   .confirm-badge {
     font-size: 10px;
     padding: 1px 6px;
     background: rgba(245, 158, 11, 0.15);
-    color: var(--status-amber);
-    border-radius: var(--radius-sm);
+    color: var(--status-warn, #f59e0b);
+    border-radius: var(--radius-sm, 3px);
     border: 1px solid rgba(245, 158, 11, 0.3);
+    white-space: nowrap;
+    flex-shrink: 0;
+    font-weight: 600;
   }
 
   .code-box {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    background: #090d13;
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-sm);
+    gap: 6px;
+    background: rgba(0, 0, 0, 0.4);
+    border: 1px solid var(--border-subtle, #1c2636);
+    border-radius: var(--radius-sm, 4px);
     padding: 6px 8px;
+    box-sizing: border-box;
   }
 
   .cmd-text {
-    font-family: var(--font-mono);
+    font-family: var(--font-mono, monospace);
     font-size: 12px;
-    color: var(--accent-teal);
+    color: #a7f3d0;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    word-break: break-all;
+    user-select: text;
+    flex: 1;
   }
 
   .copy-btn {
-    color: var(--text-muted);
-    padding: 2px;
+    color: var(--text-muted, #64748b);
+    background: none;
+    border: none;
+    padding: 3px;
+    cursor: pointer;
+    border-radius: var(--radius-sm, 3px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    transition: color 0.15s, background 0.15s;
   }
 
   .copy-btn:hover {
-    color: var(--text-primary);
+    color: var(--text-primary, #f8fafc);
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .copy-btn:focus-visible {
+    outline: 2px solid var(--accent-teal, #10b981);
   }
 
   .copied-text {
     font-size: 10px;
-    color: var(--accent-teal);
+    color: var(--accent-teal, #10b981);
+    font-weight: 500;
   }
 
   .op-desc {
     font-size: 11px;
-    color: var(--text-muted);
-    margin: 6px 0 10px;
+    color: var(--text-secondary, #94a3b8);
+    margin: 2px 0 4px;
+    line-height: 1.4;
   }
 
   .op-actions {
     display: flex;
     gap: 8px;
+    justify-content: flex-end;
   }
 
   .btn-review {
     flex: 1;
-    padding: 6px 0;
-    background: var(--accent-purple);
+    padding: 5px 10px;
+    background: var(--accent-indigo, #6366f1);
     color: #fff;
     font-weight: 600;
-    font-size: 12px;
-    border-radius: var(--radius-sm);
+    font-size: 11px;
+    border: none;
+    border-radius: var(--radius-sm, 4px);
     text-align: center;
+    cursor: pointer;
+    transition: background 0.15s;
   }
 
   .btn-review:hover {
-    background: var(--accent-purple-hover);
+    background: #4f46e5;
+  }
+
+  .btn-review:focus-visible {
+    outline: 2px solid var(--accent-teal, #10b981);
+    outline-offset: 1px;
   }
 
   .btn-copy-only {
     flex: 1;
-    padding: 6px 0;
-    background: var(--bg-surface-elevated);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    font-size: 12px;
-    border-radius: var(--radius-sm);
+    padding: 5px 10px;
+    background: var(--bg-surface-elevated, #1e2736);
+    border: 1px solid var(--border-default, #253347);
+    color: var(--text-secondary, #94a3b8);
+    font-size: 11px;
+    border-radius: var(--radius-sm, 4px);
     text-align: center;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
   }
 
   .btn-copy-only:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-primary);
+    background: var(--bg-surface-hover, rgba(255, 255, 255, 0.08));
+    color: var(--text-primary, #f8fafc);
+  }
+
+  .btn-copy-only:focus-visible {
+    outline: 2px solid var(--accent-teal, #10b981);
+    outline-offset: 1px;
+  }
+
+  .assistant-card.loading {
+    padding: 10px;
+  }
+
+  .loading-dots {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--accent-indigo, #6366f1);
+  }
+
+  .dot-spin {
+    font-weight: bold;
+    letter-spacing: 2px;
   }
 
   .panel-footer {
-    padding: 10px 12px;
-    border-top: 1px solid var(--border-subtle);
-    background: var(--bg-sidebar);
+    padding: 8px 10px;
+    border-top: 1px solid var(--border-subtle, #1c2636);
+    background: var(--bg-panel, #131924);
     display: flex;
     flex-direction: column;
     gap: 6px;
+    flex-shrink: 0;
+    box-sizing: border-box;
+    max-height: 48%;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+
+  .error-banner {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    background: rgba(239, 68, 68, 0.15);
+    border: 1px solid rgba(239, 68, 68, 0.3);
+    border-radius: var(--radius-sm, 4px);
+    font-size: 11px;
+    color: var(--status-danger, #ef4444);
+    box-sizing: border-box;
+  }
+
+  .error-banner.warning {
+    background: rgba(245, 158, 11, 0.15);
+    border: 1px solid rgba(245, 158, 11, 0.3);
+    color: var(--status-warn, #f59e0b);
+  }
+
+  .error-banner.warning .btn-retry {
+    background: rgba(245, 158, 11, 0.25);
+    border-color: rgba(245, 158, 11, 0.4);
+    color: #fde68a;
+  }
+
+  .error-left {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    overflow: hidden;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .error-left svg {
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
+
+  .error-msg {
+    word-break: break-word;
+    overflow-wrap: anywhere;
+    font-size: 11px;
+    line-height: 1.35;
+  }
+
+  .error-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .btn-retry {
+    padding: 2px 6px;
+    background: rgba(239, 68, 68, 0.25);
+    color: #fff;
+    border: 1px solid rgba(239, 68, 68, 0.5);
+    border-radius: var(--radius-sm, 3px);
+    font-size: 10px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .btn-retry:hover {
+    background: rgba(239, 68, 68, 0.4);
+  }
+
+  .btn-retry:focus-visible {
+    outline: 2px solid var(--accent-teal, #10b981);
+  }
+
+  .btn-dismiss-err {
+    background: none;
+    border: none;
+    color: var(--text-muted, #64748b);
+    font-size: 11px;
+    cursor: pointer;
+    padding: 0 2px;
+    line-height: 1;
+  }
+
+  .btn-dismiss-err:hover {
+    color: var(--text-primary, #f8fafc);
   }
 
   .policy-indicator {
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 11px;
-    color: var(--accent-teal);
+    font-size: 10px;
+    color: var(--text-muted, #64748b);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .indicator-dot {
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: var(--accent-teal);
+    background: var(--accent-teal, #10b981);
+    flex-shrink: 0;
+  }
+
+  .indicator-dot.unverified {
+    background: var(--status-warn, #f59e0b);
+  }
+
+  .staged-log-bar {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 6px 8px;
+    background: var(--bg-surface-elevated, #161b22);
+    border: 1px solid var(--border-subtle, #30363d);
+    border-radius: var(--radius-sm, 4px);
+    font-size: 11px;
+    box-sizing: border-box;
+    flex-wrap: wrap;
+  }
+
+  .staged-log-info {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .staged-log-main {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .staged-log-icon {
+    flex-shrink: 0;
+  }
+
+  .staged-log-path {
+    word-break: break-all;
+    overflow-wrap: anywhere;
+    color: var(--text-primary, #f8fafc);
+    font-family: var(--font-mono, monospace);
+    font-size: 11px;
+    line-height: 1.35;
+  }
+
+  .staged-log-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 6px;
+    min-width: 0;
+  }
+
+  .staged-log-time,
+  .staged-log-bytes,
+  .staged-log-redact {
+    font-size: 10px;
+    color: var(--text-secondary, #94a3b8);
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .staged-log-trunc {
+    font-size: 9px;
+    padding: 1px 4px;
+    background: rgba(245, 158, 11, 0.15);
+    color: #f59e0b;
+    border-radius: 2px;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .staged-log-status {
+    font-size: 9px;
+    padding: 1px 5px;
+    border-radius: 2px;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .staged-log-status.confirmed {
+    background: rgba(16, 185, 129, 0.15);
+    color: #10b981;
+  }
+
+  .staged-log-status.pending {
+    background: rgba(239, 68, 68, 0.15);
+    color: #ef4444;
+  }
+
+  .staged-log-status.expired {
+    background: rgba(245, 158, 11, 0.15);
+    color: #f59e0b;
+  }
+
+  .staged-log-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+
+  .btn-open-preview {
+    font-size: 10px;
+    padding: 2px 6px;
+    background: rgba(56, 189, 248, 0.15);
+    color: #38bdf8;
+    border: 1px solid rgba(56, 189, 248, 0.3);
+    border-radius: var(--radius-sm, 3px);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .btn-open-preview:hover {
+    background: rgba(56, 189, 248, 0.25);
+  }
+
+  .btn-open-preview:focus-visible {
+    outline: 2px solid var(--accent-teal, #10b981);
+  }
+
+  .btn-remove-log {
+    background: none;
+    border: none;
+    color: var(--text-muted, #64748b);
+    cursor: pointer;
+    font-size: 11px;
+    padding: 0 4px;
+    line-height: 1;
+  }
+
+  .btn-remove-log:hover {
+    color: var(--status-danger, #ef4444);
   }
 
   .input-wrap {
     display: flex;
     align-items: center;
     gap: 6px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-md);
+    background: var(--bg-input, #10151f);
+    border: 1px solid var(--border-default, #253347);
+    border-radius: var(--radius-md, 6px);
     padding: 4px 8px;
+    box-sizing: border-box;
+  }
+
+  .input-wrap:focus-within {
+    border-color: var(--accent-teal, #10b981);
   }
 
   .input-wrap input {
@@ -1352,26 +2992,72 @@ import type { ConversationSummary } from '../services/tauriClient';
     border: none;
     background: transparent;
     font-size: 12px;
-    color: var(--text-primary);
+    color: var(--text-primary, #f8fafc);
+    min-width: 0;
   }
 
   .input-wrap input:focus {
     outline: none;
   }
 
+  .input-wrap input::placeholder {
+    color: var(--text-muted, #64748b);
+  }
+
   .send-btn {
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
     display: flex;
     align-items: center;
     justify-content: center;
-    color: var(--accent-teal);
+    color: var(--accent-teal, #10b981);
+    background: transparent;
+    border: none;
+    border-radius: var(--radius-sm, 4px);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.15s;
+  }
+
+  .send-btn:hover:not(:disabled) {
+    background: rgba(16, 185, 129, 0.12);
+  }
+
+  .send-btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+  }
+
+  .send-btn:focus-visible {
+    outline: 2px solid var(--accent-teal, #10b981);
+  }
+
+  .stop-btn {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    background: rgba(239, 68, 68, 0.2);
+    color: var(--status-danger, #ef4444);
+    border: 1px solid rgba(239, 68, 68, 0.4);
+    border-radius: var(--radius-sm, 4px);
+    font-size: 11px;
+    cursor: pointer;
+  }
+
+  .stop-btn:hover {
+    background: rgba(239, 68, 68, 0.3);
+  }
+
+  .stop-btn:focus-visible {
+    outline: 2px solid var(--accent-teal, #10b981);
   }
 
   .disclaimer {
     text-align: center;
     font-size: 10px;
-    color: var(--text-muted);
+    color: var(--text-muted, #64748b);
+    line-height: 1.3;
   }
 
   /* Modal */
@@ -1388,9 +3074,9 @@ import type { ConversationSummary } from '../services/tauriClient';
   .modal-box {
     width: 500px;
     max-width: 90vw;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-lg);
+    background: var(--bg-surface, #18202d);
+    border: 1px solid var(--border-strong, #33445d);
+    border-radius: var(--radius-lg, 8px);
     box-shadow: 0 20px 40px rgba(0, 0, 0, 0.5);
     overflow: hidden;
   }
@@ -1401,14 +3087,33 @@ import type { ConversationSummary } from '../services/tauriClient';
     align-items: center;
     justify-content: space-between;
     padding: 0 16px;
-    background: var(--bg-panel);
-    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-panel, #131924);
+    border-bottom: 1px solid var(--border-subtle, #1c2636);
   }
 
   .modal-header h3 {
     font-size: 13px;
     font-weight: 600;
-    color: var(--text-primary);
+    color: var(--text-primary, #f8fafc);
+  }
+
+  .close-btn {
+    background: none;
+    border: none;
+    color: var(--text-muted, #64748b);
+    font-size: 14px;
+    cursor: pointer;
+    padding: 2px 6px;
+    border-radius: var(--radius-sm, 3px);
+  }
+
+  .close-btn:hover {
+    color: var(--text-primary, #f8fafc);
+    background: var(--bg-surface-elevated, #1e2736);
+  }
+
+  .close-btn:focus-visible {
+    outline: 2px solid var(--accent-teal, #10b981);
   }
 
   .modal-body {
@@ -1420,7 +3125,7 @@ import type { ConversationSummary } from '../services/tauriClient';
 
   .modal-intro {
     font-size: 12px;
-    color: var(--text-muted);
+    color: var(--text-muted, #64748b);
     line-height: 1.4;
   }
 
@@ -1428,9 +3133,9 @@ import type { ConversationSummary } from '../services/tauriClient';
     display: flex;
     flex-direction: column;
     gap: 8px;
-    background: var(--bg-input);
+    background: var(--bg-input, #10151f);
     padding: 10px;
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-md, 6px);
   }
 
   .toggle-item {
@@ -1438,28 +3143,69 @@ import type { ConversationSummary } from '../services/tauriClient';
     align-items: center;
     gap: 8px;
     font-size: 12px;
-    color: var(--text-secondary);
+    color: var(--text-secondary, #94a3b8);
     cursor: pointer;
+  }
+
+  .modal-staged-log-box {
+    background: #090d13;
+    border: 1px solid var(--border-subtle, #1c2636);
+    border-radius: var(--radius-md, 6px);
+    padding: 10px;
+    font-size: 11px;
+  }
+
+  .modal-staged-title {
+    color: var(--text-primary, #f8fafc);
+    margin-bottom: 4px;
+    font-family: var(--font-mono, monospace);
+  }
+
+  .modal-staged-meta {
+    font-size: 11px;
+    color: var(--text-secondary, #94a3b8);
+    margin-left: 6px;
+  }
+
+  .modal-staged-desc {
+    color: var(--text-muted, #64748b);
+    line-height: 1.4;
+  }
+
+  .trunc-tag {
+    font-size: 9px;
+    padding: 1px 4px;
+    background: rgba(245, 158, 11, 0.15);
+    color: #f59e0b;
+    border-radius: 2px;
+    margin-left: 4px;
+  }
+
+  .loading-state {
+    font-size: 11px;
+    color: var(--text-muted, #64748b);
+    padding: 12px;
+    text-align: center;
   }
 
   .preview-box {
     background: #090d13;
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-md);
+    border: 1px solid var(--border-subtle, #1c2636);
+    border-radius: var(--radius-md, 6px);
     padding: 10px;
   }
 
   .preview-title {
     font-size: 11px;
-    color: var(--text-muted);
+    color: var(--text-muted, #64748b);
     display: block;
     margin-bottom: 6px;
   }
 
   .preview-box pre {
-    font-family: var(--font-mono);
+    font-family: var(--font-mono, monospace);
     font-size: 11px;
-    color: var(--accent-teal);
+    color: var(--accent-teal, #10b981);
     margin: 0;
     white-space: pre-wrap;
   }
@@ -1468,13 +3214,14 @@ import type { ConversationSummary } from '../services/tauriClient';
     display: flex;
     gap: 4px;
     margin-top: 8px;
+    flex-wrap: wrap;
   }
 
   .redact-tag {
     font-size: 9px;
     padding: 1px 5px;
     background: rgba(239, 68, 68, 0.2);
-    color: var(--status-red);
+    color: var(--status-danger, #ef4444);
     border-radius: 2px;
   }
 
@@ -1484,95 +3231,79 @@ import type { ConversationSummary } from '../services/tauriClient';
     align-items: center;
     justify-content: flex-end;
     padding: 0 16px;
-    background: var(--bg-panel);
-    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-panel, #131924);
+    border-top: 1px solid var(--border-subtle, #1c2636);
+  }
+
+  .btn-secondary {
+    padding: 5px 12px;
+    background: var(--bg-surface-elevated, #1e2736);
+    border: 1px solid var(--border-default, #253347);
+    color: var(--text-secondary, #94a3b8);
+    font-size: 11px;
+    border-radius: var(--radius-sm, 3px);
+    cursor: pointer;
+    margin-right: 6px;
+  }
+
+  .btn-secondary:hover:not(:disabled) {
+    background: var(--bg-surface-hover, rgba(255, 255, 255, 0.08));
+    color: var(--text-primary, #f8fafc);
+  }
+
+  .btn-secondary:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .btn-secondary:focus-visible {
+    outline: 2px solid var(--accent-teal, #10b981);
+  }
+
+  .btn-confirm-log {
+    padding: 5px 12px;
+    background: var(--accent-teal, #10b981);
+    color: #000;
+    font-weight: 600;
+    font-size: 11px;
+    border-radius: var(--radius-sm, 3px);
+    border: none;
+    cursor: pointer;
+    margin-right: 6px;
+  }
+
+  .btn-confirm-log:hover:not(:disabled) {
+    background: #059669;
+    color: #fff;
+  }
+
+  .btn-confirm-log:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .btn-confirm-log:focus-visible {
+    outline: 2px solid var(--accent-teal, #10b981);
   }
 
   .btn-primary {
     padding: 5px 14px;
-    background: var(--accent-teal);
+    background: var(--accent-teal, #10b981);
     color: #000;
     font-weight: 600;
     font-size: 11px;
-    border-radius: var(--radius-sm);
-  }
-
-  .stop-btn {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    padding: 3px 8px;
-    background: rgba(239, 68, 68, 0.2);
-    color: var(--status-red);
-    border: 1px solid rgba(239, 68, 68, 0.4);
-    border-radius: var(--radius-sm);
-    font-size: 11px;
-    cursor: pointer;
-  }
-
-  .stop-btn:hover {
-    background: rgba(239, 68, 68, 0.3);
-  }
-
-  .error-banner {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 6px 10px;
-    background: rgba(239, 68, 68, 0.15);
-    border: 1px solid rgba(239, 68, 68, 0.3);
-    border-radius: var(--radius-sm);
-    font-size: 11px;
-    color: var(--status-red);
-    margin-bottom: 6px;
-  }
-
-  .error-left {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    overflow: hidden;
-  }
-
-  .error-msg {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .error-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-  }
-
-  .btn-retry {
-    padding: 2px 8px;
-    background: rgba(239, 68, 68, 0.25);
-    color: #fff;
-    border: 1px solid rgba(239, 68, 68, 0.5);
-    border-radius: var(--radius-sm);
-    font-size: 11px;
-    cursor: pointer;
-  }
-
-  .btn-retry:hover {
-    background: rgba(239, 68, 68, 0.4);
-  }
-
-  .btn-dismiss-err {
-    background: none;
+    border-radius: var(--radius-sm, 3px);
     border: none;
-    color: var(--text-muted);
-    font-size: 12px;
     cursor: pointer;
-    padding: 0 2px;
   }
 
-  .btn-dismiss-err:hover {
-    color: var(--text-primary);
+  .btn-primary:hover {
+    background: #059669;
+    color: #fff;
+  }
+
+  .btn-primary:focus-visible {
+    outline: 2px solid var(--accent-teal, #10b981);
   }
 
   @media (max-width: 1400px) {
@@ -1580,6 +3311,6 @@ import type { ConversationSummary } from '../services/tauriClient';
   }
 
   @media (max-width: 1150px) {
-    .ai-panel { width: 300px; }
+    .ai-panel { width: 290px; }
   }
 </style>

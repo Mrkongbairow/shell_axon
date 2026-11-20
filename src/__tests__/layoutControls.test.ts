@@ -81,23 +81,35 @@ describe('TopBar workspace layout controls', () => {
   });
 
   /**
-   * A chevron that opens nothing is worse than no indicator: it teaches the user
-   * that clicking does not work. Multi-workspace switching is not implemented, so
-   * the workspace is a label.
+   * The workspace control lists real saved views and switches among them.
+   * Switching changes open tabs and panels only.
    */
-  it('renders the workspace as a label, not a dead dropdown', async () => {
+  it('opens the workspace menu and switches without claiming the feature is missing', async () => {
+    const onSwitchWorkspace = vi.fn();
     const component = mount(TopBar, {
       target,
-      props: { activeWorkspace: '个人工作区' },
+      props: {
+        activeWorkspace: '个人工作区',
+        activeWorkspaceId: 'personal',
+        workspaces: [
+          { id: 'personal', name: '个人工作区' },
+          { id: 'duty', name: '值班' },
+        ],
+        onSwitchWorkspace,
+      },
     });
     await flushUi();
 
-    expect(target.textContent).toContain('个人工作区');
-    // No chevron affordance implying an expandable menu.
-    expect(target.querySelector('.workspace-dropdown')).toBeNull();
-    const label = target.querySelector('.workspace-label');
-    expect(label).not.toBeNull();
-    expect(label?.getAttribute('title')).toContain('尚未实现');
+    const button = target.querySelector('[data-testid="btn-workspace-switcher"]') as HTMLButtonElement;
+    expect(button).not.toBeNull();
+    expect(button.getAttribute('title') ?? '').not.toContain('尚未实现');
+    expect(button.textContent).toContain('个人工作区');
+    button.click();
+    await flushUi();
+    const duty = target.querySelector('[data-workspace-id="duty"]') as HTMLButtonElement;
+    expect(duty).not.toBeNull();
+    duty.click();
+    expect(onSwitchWorkspace).toHaveBeenCalledWith('duty');
 
     unmount(component);
   });

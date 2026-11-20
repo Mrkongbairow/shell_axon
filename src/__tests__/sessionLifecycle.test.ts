@@ -53,6 +53,7 @@ let sessionSeq = 0;
 /** Hosts the fake backend reports (populated in beforeEach), or an error to raise. */
 let nativeHosts: unknown[] = [];
 let hostListError: string | null = null;
+let sftpHomeError: string | null = null;
 
 const REAL_HOST = {
   id: 'prod-01',
@@ -146,6 +147,42 @@ async function dispatchInvoke(command: string, payload?: Record<string, unknown>
       return [];
     case 'get_terminal_buffer':
       return { sessionId: payload?.sessionId ?? '', lines: [], activePrompt: '$' };
+    case 'get_workspace_layout':
+      return {
+        hostPanelVisible: true,
+        sftpPanelVisible: true,
+        aiPanelVisible: false,
+        demoLogVisible: false,
+      };
+    case 'save_workspace_layout':
+      return true;
+    case 'resolve_sftp_home': {
+      const sid = String(payload?.sessionId ?? '');
+      sessionCommandLog.push(`resolve_sftp_home:${sid}`);
+      if (sftpHomeError) throw new Error(sftpHomeError);
+      return '/home/ops';
+    }
+    case 'list_sftp_files': {
+      const req = (payload?.req ?? payload) as Record<string, unknown> | undefined;
+      const sid = String(req?.sessionId ?? '');
+      const path = String(req?.path ?? '');
+      sessionCommandLog.push(`list_sftp_files:${sid}:${path}`);
+      return [
+        {
+          name: 'app.log',
+          size: 1024,
+          isDirectory: false,
+          modifiedTime: 1700000000,
+          permissions: 'rw-r--r--',
+        },
+      ];
+    }
+    case 'send_terminal_input': {
+      const sid = String(payload?.sessionId ?? '');
+      const input = String(payload?.input ?? '');
+      sessionCommandLog.push(`terminal_input:${sid}:${input}`);
+      return { sessionId: sid, lines: [], activePrompt: '$' };
+    }
     case 'plugin:event|listen':
       return 1;
     case 'plugin:event|unlisten':
@@ -189,6 +226,7 @@ describe('Workspace session lifecycle', () => {
     nativeSessions = [];
     nativeHosts = [REAL_HOST];
     hostListError = null;
+    sftpHomeError = null;
     sessionCommandLog = [];
     invokedCommands = [];
     sessionSeq = 0;
@@ -464,6 +502,91 @@ describe('Workspace demo-content isolation', () => {
     // The fixture 502 diagnosis must not be pre-loaded into a real host's chat.
     expect(text).not.toContain('帮我排查这台服务器的 502 错误');
     expect(text).not.toContain('上游应用未启动');
+
+    unmount(component);
+  });
+
+  it('connects a real SSH host, mounts terminal layer, and makes SFTP available with matching session id', async () => {
+    const component = mount(App, { target });
+    await flushUi();
+
+    // Trigger connect from tab bar reconnect button
+    const reconnectBtn = target.querySelector('[data-testid="btn-reconnect-session"]') as HTMLButtonElement;
+    expect(reconnectBtn).not.toBeNull();
+    reconnectBtn.click();
+    await flushUi(12);
+
+    // Session status in UI reflects connected
+    expect(target.querySelector('.status-badge')?.textContent?.trim()).toBe('已连接');
+
+    // Terminal session layer is mounted for the real session
+    const activeSession = nativeSessions.find((s) => s.hostId === 'prod-01' && s.status === 'connected');
+    expect(activeSession).toBeDefined();
+    const sessionLayer = target.querySelector(`[data-session-id="${activeSession!.sessionId}"]`);
+    expect(sessionLayer).not.toBeNull();
+
+    // SFTP commands invoked with the matching authoritative session id
+    expect(sessionCommandLog).toContain(`resolve_sftp_home:${activeSession!.sessionId}`);
+    expect(
+      sessionCommandLog.some((c) => c.startsWith(`list_sftp_files:${activeSession!.sessionId}:`))
+    ).toBe(true);
+
+    unmount(component);
+  });
+
+  it('falls back to root directory if remote home directory resolution fails, keeping SFTP usable', async () => {
+    sftpHomeError = 'remote home resolution command timed out';
+    const component = mount(App, { target });
+    await flushUi();
+
+    const reconnectBtn = target.querySelector('[data-testid="btn-reconnect-session"]') as HTMLButtonElement;
+    reconnectBtn.click();
+    await flushUi(12);
+
+    const activeSession = nativeSessions.find((s) => s.hostId === 'prod-01' && s.status === 'connected');
+    expect(activeSession).toBeDefined();
+
+    // SftpPanel attempted resolve_sftp_home, failed, and gracefully fell back to listing '/'
+    expect(sessionCommandLog).toContain(`resolve_sftp_home:${activeSession!.sessionId}`);
+    expect(sessionCommandLog).toContain(`list_sftp_files:${activeSession!.sessionId}:/`);
+
+    unmount(component);
+  });
+
+  it('never fabricates success when native connection fails', async () => {
+    const origInvoke = (window as unknown as { __TAURI_INTERNALS__: { invoke: Function } }).__TAURI_INTERNALS__.invoke;
+    (window as unknown as { __TAURI_INTERNALS__: { invoke: Function } }).__TAURI_INTERNALS__.invoke = (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'connect_session') {
+        const hostId = String(args?.hostId ?? '');
+        return Promise.resolve({
+          sessionId: `sess-fail-${hostId}`,
+          hostId,
+          hostName: hostId,
+          status: 'error',
+          connectedAtUtc: null,
+          lastActivityUtc: 1700000000,
+          errorMessage: '目标主机外部认证凭据未配置或网络不可达',
+          isDemo: false,
+          generation: 1,
+        });
+      }
+      return origInvoke(cmd, args);
+    };
+
+    const component = mount(App, { target });
+    await flushUi();
+
+    const reconnectBtn = target.querySelector('[data-testid="btn-reconnect-session"]') as HTMLButtonElement;
+    reconnectBtn.click();
+    await flushUi(12);
+
+    // Terminal reflects error, not connected
+    expect(target.querySelector('.status-badge')?.textContent?.trim()).not.toBe('已连接');
+    expect(target.querySelector('[data-testid="terminal-error-state"]')).not.toBeNull();
+
+    // SFTP does not issue file operations against failed session
+    expect(sessionCommandLog.filter((c) => c.startsWith('resolve_sftp_home:'))).toHaveLength(0);
+    expect(sessionCommandLog.filter((c) => c.startsWith('list_sftp_files:'))).toHaveLength(0);
 
     unmount(component);
   });

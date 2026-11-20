@@ -19,14 +19,51 @@ async function flushUi() {
 
 describe('OperationReviewDialog Interaction & Security Invariants', () => {
   let target: HTMLElement;
+  const mountedInstances = new Set<Record<string, unknown>>();
+
+  function safeMount<T extends Record<string, unknown>>(comp: any, options: any): T {
+    const inst = mount(comp, options);
+    mountedInstances.add(inst as Record<string, unknown>);
+    return inst as T;
+  }
+
+  const mountDialog = safeMount;
+
+  async function safeUnmount(inst: any) {
+    if (mountedInstances.has(inst)) {
+      mountedInstances.delete(inst);
+      await unmount(inst);
+    }
+  }
 
   beforeEach(() => {
+    mountedInstances.clear();
     target = document.createElement('div');
     document.body.appendChild(target);
   });
 
-  afterEach(() => {
-    document.body.innerHTML = '';
+  afterEach(async () => {
+    const cleanupErrors: unknown[] = [];
+    for (const inst of Array.from(mountedInstances)) {
+      mountedInstances.delete(inst);
+      try {
+        await unmount(inst);
+      } catch (err) {
+        cleanupErrors.push(err);
+      }
+    }
+
+    try {
+      await flushUi();
+      document.body.innerHTML = '';
+      vi.restoreAllMocks();
+    } catch (err) {
+      cleanupErrors.push(err);
+    }
+
+    if (cleanupErrors.length > 0) {
+      throw cleanupErrors[0];
+    }
   });
 
   const testOp = {
@@ -305,18 +342,329 @@ describe('OperationReviewDialog Interaction & Security Invariants', () => {
     const hostEl = target.querySelector('[data-testid="dialog-host"]');
     expect(hostEl?.textContent).toBe('prod-db-cluster-01');
 
-    // Production warning banner rendered
-    expect(target.textContent).toContain('生产执行警告');
+    // Remote command execution warning banner rendered
+    expect(target.textContent).toContain('远程执行警告');
+    expect(target.textContent).toContain('远程主机 (prod-db-cluster-01)');
     expect(target.textContent).toContain('调起操作系统原生确认对话框');
     expect(target.textContent).toContain('受控 SSH 通道以远程命令实际执行');
+    expect(target.textContent).not.toContain('生产执行警告');
+    expect(target.textContent).not.toContain('真实生产主机');
 
-    // Confirm button reflects production execution requiring native confirmation
+    // Confirm button reflects remote execution requiring native confirmation
     const confirmBtn = target.querySelector('[data-testid="btn-confirm-review"]') as HTMLButtonElement;
     expect(confirmBtn.textContent).toContain('确认审查并打开系统确认');
     expect(confirmBtn.disabled).toBe(false);
 
     spy.mockRestore();
     unmount(component);
+  });
+
+  it('correctly explains remote file upload (sftp:upload) on remote host without claiming production command execution or blanket irreversible text', async () => {
+    const sftpProposal = {
+      proposalId: 'prop-sftp-upload-01',
+      digest: '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff',
+      hostId: 'local-ssh-01',
+      sessionId: 'sess-sftp-01',
+      sessionGeneration: 1,
+      capability: 'sftp:upload',
+      command: 'sftp upload test.txt -> /tmp/test.txt (6783 字节, sha256: 1234567890ab...)',
+      displaySummary: '上传文件 test.txt 至远程路径 /tmp/test.txt',
+      riskLevel: 'high' as const,
+      permitted: true,
+      reason: 'Policy check passed',
+      policyMode: 'ConfirmPerOperation',
+      isDemo: false,
+      expiresAtUtc: Math.floor(Date.now() / 1000) + 300,
+      isExpired: false,
+    };
+
+    const spy = vi.spyOn(tauriClient, 'getPendingProposalReview').mockResolvedValueOnce(sftpProposal);
+    const approveSpy = vi.spyOn(tauriClient, 'approveOperationProposal');
+
+    const handleClose = vi.fn();
+    const component = mountDialog(OperationReviewDialog, {
+      target,
+      props: {
+        isOpen: true,
+        operation: {
+          proposalId: sftpProposal.proposalId,
+          digest: sftpProposal.digest,
+          hostId: sftpProposal.hostId,
+        },
+        onClose: handleClose,
+      },
+    });
+
+    await flushUi();
+
+    // Verify render alone made ZERO approval calls
+    expect(approveSpy).not.toHaveBeenCalled();
+
+    // Verify authoritative details displayed
+    const hostEl = target.querySelector('[data-testid="dialog-host"]');
+    expect(hostEl?.textContent).toBe('local-ssh-01');
+
+    const capEl = target.querySelector('[data-testid="dialog-capability"]');
+    expect(capEl?.textContent).toBe('sftp:upload');
+
+    const riskEl = target.querySelector('[data-testid="dialog-risk"]');
+    expect(riskEl?.textContent?.trim()).toBe('HIGH');
+
+    const cmdEl = target.querySelector('[data-testid="dialog-command"]');
+    expect(cmdEl?.textContent).toBe('sftp upload test.txt -> /tmp/test.txt (6783 字节, sha256: 1234567890ab...)');
+
+    // Remote file operation warning banner rendered
+    expect(target.textContent).toContain('远程文件操作警告');
+    expect(target.textContent).toContain('远程主机 (local-ssh-01)');
+    expect(target.textContent).toContain('受控 SFTP 通道');
+    expect(target.textContent).toContain('调起操作系统原生确认对话框');
+
+    // Invariants: must NOT claim production command execution or blanket irreversible
+    expect(target.textContent).not.toContain('生产执行警告');
+    expect(target.textContent).not.toContain('真实生产主机');
+    expect(target.textContent).not.toContain('以远程命令实际执行');
+    expect(target.textContent).not.toContain('操作不可逆');
+
+    // Risk note mentions file operation
+    expect(target.textContent).toContain('远程文件传输与变更操作必须经由显式人工授权');
+
+    // Confirm button ready for OS confirmation
+    const confirmBtn = target.querySelector('[data-testid="btn-confirm-review"]') as HTMLButtonElement;
+    expect(confirmBtn.textContent).toContain('确认审查并打开系统确认');
+    expect(confirmBtn.disabled).toBe(false);
+
+    spy.mockRestore();
+    approveSpy.mockRestore();
+    await safeUnmount(component);
+  });
+
+  it('correctly explains native read-only file review (file:read) distinguishing it from SFTP mutation and remote command execution', async () => {
+    const fileReadProposal = {
+      proposalId: 'prop-file-read-01',
+      digest: '223344556677889900aabbccddeeff11223344556677889900aabbccddeeff11',
+      hostId: 'web-prod-01',
+      sessionId: 'sess-read-01',
+      sessionGeneration: 1,
+      capability: 'file:read',
+      command: 'cat /etc/os-release',
+      displaySummary: '读取系统版本配置文件 /etc/os-release',
+      riskLevel: 'high' as const,
+      permitted: true,
+      reason: 'Read policy check passed',
+      policyMode: 'ConfirmPerOperation',
+      isDemo: false,
+      expiresAtUtc: Math.floor(Date.now() / 1000) + 300,
+      isExpired: false,
+    };
+
+    const spy = vi.spyOn(tauriClient, 'getPendingProposalReview').mockResolvedValueOnce(fileReadProposal);
+    const approveSpy = vi.spyOn(tauriClient, 'approveOperationProposal');
+    const demoApproveSpy = vi.spyOn(tauriClient, 'approveDemoProposal');
+
+    const handleClose = vi.fn();
+    const component = mountDialog(OperationReviewDialog, {
+      target,
+      props: {
+        isOpen: true,
+        operation: {
+          proposalId: fileReadProposal.proposalId,
+          digest: fileReadProposal.digest,
+          hostId: fileReadProposal.hostId,
+        },
+        onClose: handleClose,
+      },
+    });
+
+    await flushUi();
+
+    // Invariant: Render alone must make ZERO approval calls
+    expect(approveSpy).not.toHaveBeenCalled();
+    expect(demoApproveSpy).not.toHaveBeenCalled();
+
+    // Verify authoritative details displayed
+    const hostEl = target.querySelector('[data-testid="dialog-host"]');
+    expect(hostEl?.textContent).toBe('web-prod-01');
+
+    const capEl = target.querySelector('[data-testid="dialog-capability"]');
+    expect(capEl?.textContent).toBe('file:read');
+
+    const cmdEl = target.querySelector('[data-testid="dialog-command"]');
+    expect(cmdEl?.textContent).toBe('cat /etc/os-release');
+
+    // Warning banner: must accurately describe read-only file access
+    expect(target.textContent).toContain('远程文件读取警告');
+    expect(target.textContent).toContain('远程主机 (web-prod-01)');
+    expect(target.textContent).toContain('受控通道读取远程文件内容');
+    expect(target.textContent).toContain('只读读取');
+    expect(target.textContent).toContain('调起操作系统原生确认对话框');
+
+    // Invariants: must NOT claim SFTP transport, file mutation, or remote command execution
+    expect(target.textContent).not.toContain('SFTP');
+    expect(target.textContent).not.toContain('文件写入或变更');
+    expect(target.textContent).not.toContain('以远程命令实际执行');
+    expect(target.textContent).not.toContain('生产执行警告');
+
+    // Risk note mentions read-only file operation
+    expect(target.textContent).toContain('远程文件只读读取操作必须经由显式人工授权');
+
+    // Section label
+    expect(target.textContent).toContain('待审查完整文件读取操作');
+
+    // Confirm button ready for OS confirmation
+    const confirmBtn = target.querySelector('[data-testid="btn-confirm-review"]') as HTMLButtonElement;
+    expect(confirmBtn).not.toBeNull();
+    expect(confirmBtn.textContent).toContain('确认审查并打开系统确认');
+    expect(confirmBtn.disabled).toBe(false);
+
+    spy.mockRestore();
+    approveSpy.mockRestore();
+    demoApproveSpy.mockRestore();
+    await safeUnmount(component);
+  });
+
+  it('truthfully handles unknown capability with neutral wording without inventing transport or effects', async () => {
+    const unknownProposal = {
+      proposalId: 'prop-unknown-01',
+      digest: '3344556677889900aabbccddeeff11223344556677889900aabbccddeeff1122',
+      hostId: 'web-prod-01',
+      sessionId: 'sess-unknown-01',
+      sessionGeneration: 1,
+      capability: 'custom:telemetry',
+      command: 'telemetry --check',
+      displaySummary: '检查系统遥测状态',
+      riskLevel: 'high' as const,
+      permitted: true,
+      reason: 'Check passed',
+      policyMode: 'ConfirmPerOperation',
+      isDemo: false,
+      expiresAtUtc: Math.floor(Date.now() / 1000) + 300,
+      isExpired: false,
+    };
+
+    const spy = vi.spyOn(tauriClient, 'getPendingProposalReview').mockResolvedValueOnce(unknownProposal);
+    const approveSpy = vi.spyOn(tauriClient, 'approveOperationProposal');
+
+    const handleClose = vi.fn();
+    const component = mountDialog(OperationReviewDialog, {
+      target,
+      props: {
+        isOpen: true,
+        operation: {
+          proposalId: unknownProposal.proposalId,
+          digest: unknownProposal.digest,
+          hostId: unknownProposal.hostId,
+        },
+        onClose: handleClose,
+      },
+    });
+
+    await flushUi();
+
+    expect(approveSpy).not.toHaveBeenCalled();
+
+    // Neutral warning without invented transport
+    expect(target.textContent).toContain('受控操作警告');
+    expect(target.textContent).toContain('向底层环境请求执行该项受控能力 (custom:telemetry)');
+    expect(target.textContent).not.toContain('SFTP');
+    expect(target.textContent).not.toContain('以远程命令实际执行');
+    expect(target.textContent).not.toContain('文件写入或变更');
+
+    expect(target.textContent).toContain('该项敏感能力操作必须经由显式人工授权');
+    expect(target.textContent).toContain('待审查完整操作 (完全字面量，防篡改绑定)');
+
+    spy.mockRestore();
+    approveSpy.mockRestore();
+    await safeUnmount(component);
+  });
+
+  it('gives neutral copy to unknown capabilities even with reserved sftp: or service: prefixes', async () => {
+    // 1. Unknown capability with reserved prefix sftp: (e.g. sftp:future_read)
+    const sftpFutureProposal = {
+      proposalId: 'prop-future-sftp-01',
+      digest: '44556677889900aabbccddeeff11223344556677889900aabbccddeeff112233',
+      hostId: 'web-prod-01',
+      sessionId: 'sess-sftp-future-01',
+      sessionGeneration: 1,
+      capability: 'sftp:future_read',
+      command: 'future_read /var/log/app.log',
+      displaySummary: '未来 SFTP 读取能力',
+      riskLevel: 'high' as const,
+      permitted: true,
+      reason: 'Check passed',
+      policyMode: 'ConfirmPerOperation',
+      isDemo: false,
+      expiresAtUtc: Math.floor(Date.now() / 1000) + 300,
+      isExpired: false,
+    };
+
+    const spy1 = vi.spyOn(tauriClient, 'getPendingProposalReview').mockResolvedValueOnce(sftpFutureProposal);
+    const comp1 = mountDialog(OperationReviewDialog, {
+      target,
+      props: {
+        isOpen: true,
+        operation: {
+          proposalId: sftpFutureProposal.proposalId,
+          digest: sftpFutureProposal.digest,
+          hostId: sftpFutureProposal.hostId,
+        },
+        onClose: vi.fn(),
+      },
+    });
+    await flushUi();
+
+    expect(target.textContent).toContain('受控操作警告');
+    expect(target.textContent).toContain('向底层环境请求执行该项受控能力 (sftp:future_read)');
+    expect(target.textContent).not.toContain('文件写入或变更');
+    expect(target.textContent).not.toContain('受控 SFTP 通道');
+    expect(target.textContent).not.toContain('以远程命令实际执行');
+    expect(target.textContent).toContain('该项敏感能力操作必须经由显式人工授权');
+
+    spy1.mockRestore();
+    await safeUnmount(comp1);
+
+    // 2. Unknown capability with reserved prefix service: (e.g. service:future_capability)
+    const serviceFutureProposal = {
+      proposalId: 'prop-future-svc-01',
+      digest: '556677889900aabbccddeeff11223344556677889900aabbccddeeff11223344',
+      hostId: 'web-prod-01',
+      sessionId: 'sess-svc-future-01',
+      sessionGeneration: 1,
+      capability: 'service:future_capability',
+      command: 'future_service --run',
+      displaySummary: '未来服务能力',
+      riskLevel: 'high' as const,
+      permitted: true,
+      reason: 'Check passed',
+      policyMode: 'ConfirmPerOperation',
+      isDemo: false,
+      expiresAtUtc: Math.floor(Date.now() / 1000) + 300,
+      isExpired: false,
+    };
+
+    const spy2 = vi.spyOn(tauriClient, 'getPendingProposalReview').mockResolvedValueOnce(serviceFutureProposal);
+    const comp2 = mountDialog(OperationReviewDialog, {
+      target,
+      props: {
+        isOpen: true,
+        operation: {
+          proposalId: serviceFutureProposal.proposalId,
+          digest: serviceFutureProposal.digest,
+          hostId: serviceFutureProposal.hostId,
+        },
+        onClose: vi.fn(),
+      },
+    });
+    await flushUi();
+
+    expect(target.textContent).toContain('受控操作警告');
+    expect(target.textContent).toContain('向底层环境请求执行该项受控能力 (service:future_capability)');
+    expect(target.textContent).not.toContain('以远程命令实际执行');
+    expect(target.textContent).not.toContain('受控 SSH 通道');
+    expect(target.textContent).not.toContain('文件写入或变更');
+    expect(target.textContent).toContain('该项敏感能力操作必须经由显式人工授权');
+
+    spy2.mockRestore();
+    await safeUnmount(comp2);
   });
 
   it('disables approval button and shows error if review is expired', async () => {
@@ -359,6 +707,18 @@ describe('OperationReviewDialog Interaction & Security Invariants', () => {
 
     // Error message displayed
     expect(target.textContent).toContain('提议凭据时效已过期');
+    expect(target.querySelector('[data-testid="dialog-review-status"]')?.textContent).toContain('凭据已过期');
+
+    // Live warning banner promising confirmation must be absent
+    expect(target.querySelector('[data-testid="review-live-warning"]')).toBeNull();
+    expect(target.textContent).not.toContain('调起操作系统原生确认对话框');
+
+    // Expired notice displayed
+    expect(target.querySelector('[data-testid="review-expired-notice"]')).not.toBeNull();
+
+    // Step explanation reflects expired state
+    expect(target.querySelector('[data-testid="truthful-step-explanation"]')?.textContent).toContain('已过期');
+    expect(target.querySelector('[data-testid="truthful-step-explanation"]')?.textContent).toContain('不可执行');
 
     // Confirm button must be disabled
     const confirmBtn = target.querySelector('[data-testid="btn-confirm-review"]') as HTMLButtonElement;
@@ -610,9 +970,9 @@ describe('OperationReviewDialog Interaction & Security Invariants', () => {
     expect(modeEl).not.toBeNull();
     expect(modeEl?.textContent).toBe('ConfirmPerOperation');
 
-    // Title reflects active policy mode
+    // Simple review heading, policy mode retained in technical metadata
     const titleEl = target.querySelector('#dialog-title');
-    expect(titleEl?.textContent).toContain('ConfirmPerOperation');
+    expect(titleEl?.textContent).toBe('操作审查');
 
     spy.mockRestore();
     unmount(component);
@@ -658,6 +1018,10 @@ describe('OperationReviewDialog Interaction & Security Invariants', () => {
     // Error banner displayed with backend reason
     expect(target.textContent).toContain('Session is disconnected');
 
+    // Live warning banner must be absent
+    expect(target.querySelector('[data-testid="review-live-warning"]')).toBeNull();
+    expect(target.textContent).not.toContain('调起操作系统原生确认对话框');
+
     // Confirm button must be disabled
     const confirmBtn = target.querySelector('[data-testid="btn-confirm-review"]') as HTMLButtonElement;
     expect(confirmBtn.disabled).toBe(true);
@@ -671,7 +1035,7 @@ describe('OperationReviewDialog Interaction & Security Invariants', () => {
     unmount(component);
   });
 
-  it('shows neutral unverified / loading title before review resolution and policy mode afterwards', async () => {
+  it('shows simple 操作审查 title and retains policy mode in metadata', async () => {
     let resolveReview: (val: any) => void;
     const reviewPromise = new Promise((resolve) => {
       resolveReview = resolve;
@@ -689,9 +1053,8 @@ describe('OperationReviewDialog Interaction & Security Invariants', () => {
     });
 
     await tick();
-    // While loading/evaluating, title shows loading state
     const titleEl = target.querySelector('#dialog-title');
-    expect(titleEl?.textContent).toBe('操作审查与安全评估 (验证中...)');
+    expect(titleEl?.textContent).toBe('操作审查');
 
     // Resolve review with ConfirmPerOperation
     resolveReview!({
@@ -713,7 +1076,9 @@ describe('OperationReviewDialog Interaction & Security Invariants', () => {
     });
     await flushUi();
 
-    expect(titleEl?.textContent).toBe('操作审查与安全评估 (ConfirmPerOperation 模式)');
+    expect(titleEl?.textContent).toBe('操作审查');
+    const modeEl = target.querySelector('[data-testid="dialog-policy-mode"]');
+    expect(modeEl?.textContent).toBe('ConfirmPerOperation');
 
     spy.mockRestore();
     unmount(component);

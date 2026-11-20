@@ -1,22 +1,20 @@
 <script lang="ts">
-  import type { HostItem, SessionInfo } from '../types/workspace';
+  import type { HostItem, SessionInfo, HostLifecycleSummary } from '../types/workspace';
+  import { getHostDisplayState } from '../services/connectionPresentation';
 
   interface Props {
     /**
-     * Currently selected host, or null when the workspace has no host selected
-     * (for example a fresh install with no saved hosts yet). A real workspace
-     * must never fall back to placeholder demo hosts, so "nothing selected" is a
-     * first-class state rather than a fabricated host.
+     * Currently selected host, or null when the workspace has no host selected.
      */
     activeHost?: HostItem | null;
     openHosts: HostItem[];
     sessions?: Record<string, SessionInfo>;
     /**
+     * Bounded, validated lifecycle summaries received directly from App.
+     */
+    lifecycles?: Record<string, HostLifecycleSummary>;
+    /**
      * In-flight connect/close operations, keyed by host id.
-     *
-     * The native session list only reports a session once the backend has created
-     * one, so without this the strip would claim "已断开" while a connect is still
-     * running. Purely presentational: it never overrides an authoritative status.
      */
     pendingHosts?: Record<string, 'connecting' | 'closing'>;
     onSelectTab?: (hostId: string) => void;
@@ -29,6 +27,7 @@
     activeHost = null,
     openHosts,
     sessions = {},
+    lifecycles = {},
     pendingHosts = {},
     onSelectTab,
     onCloseTab,
@@ -36,120 +35,128 @@
     onNewTab,
   }: Props = $props();
 
-  function getSessionStatus(hostId: string): 'connected' | 'connecting' | 'error' | 'disconnected' {
-    const s = sessions[hostId];
-    if (s) {
-      // A teardown in flight is reported as connecting/disconnecting rather than
-      // as a still-live connection.
-      if (pendingHosts[hostId] === 'closing' && s.status === 'connected') return 'connecting';
-      if (s.status === 'disconnecting') return 'connecting';
-      return s.status;
-    }
-    return pendingHosts[hostId] === 'connecting' ? 'connecting' : 'disconnected';
-  }
-
-  function getSessionStatusLabel(status: string): string {
-    switch (status) {
-      case 'connected': return '已连接';
-      case 'connecting': return '连接中...';
-      case 'error': return '连接失败 (需要凭据)';
-      case 'disconnected': return '已断开';
-      default: return '本地仿真';
-    }
-  }
-
-  const activeSessionStatus = $derived(activeHost ? getSessionStatus(activeHost.id) : 'disconnected');
+  const activeDisplay = $derived(
+    activeHost ? getHostDisplayState(activeHost.id, sessions, lifecycles, pendingHosts, activeHost) : null
+  );
 </script>
 
 <div class="host-tab-container">
-  <div class="tab-strip" role="tablist">
-    <div class="tabs-scroll">
-      {#each openHosts as host (host.id)}
-        {@const status = getSessionStatus(host.id)}
-        <div
-          class="tab"
-          class:active={host.id === activeHost?.id}
-          role="tab"
-          aria-selected={host.id === activeHost?.id}
-          onclick={() => onSelectTab?.(host.id)}
-          onkeydown={(e) => e.key === 'Enter' && onSelectTab?.(host.id)}
-          tabindex="0"
-          data-testid={`tab-${host.id}`}
-        >
-          <span
-            class="tab-dot"
-            class:connected={status === 'connected'}
-            class:connecting={status === 'connecting'}
-            class:error={status === 'error'}
-            class:disconnected={status === 'disconnected'}
-            title={`状态: ${getSessionStatusLabel(status)}`}
-          ></span>
-          <span class="tab-title">{host.name}</span>
-          <button
-            class="tab-close"
-            onclick={(e) => {
-              e.stopPropagation();
-              onCloseTab?.(host.id);
-            }}
-            aria-label={`关闭 ${host.name} 标签页`}
-            data-testid={`tab-close-${host.id}`}
-          >
-            <svg viewBox="0 0 12 12" width="9" height="9">
-              <path d="M1 1l10 10M11 1l-10 10" stroke="currentColor" stroke-width="1.5" />
-            </svg>
-          </button>
-        </div>
-      {/each}
-      <button
-        class="new-tab-btn"
-        title="新标签页"
-        aria-label="新标签页"
-        onclick={() => onNewTab?.()}
-        data-testid="btn-new-tab"
+  <div class="tabs-scroll" role="tablist">
+    {#each openHosts as host (host.id)}
+      {@const tabDisplay = getHostDisplayState(host.id, sessions, lifecycles, pendingHosts, host)}
+      <div
+        class="tab"
+        class:active={host.id === activeHost?.id}
+        role="tab"
+        aria-selected={host.id === activeHost?.id}
+        onclick={() => onSelectTab?.(host.id)}
+        onkeydown={(e) => e.key === 'Enter' && onSelectTab?.(host.id)}
+        tabindex="0"
+        data-testid={`tab-${host.id}`}
+        title={host.name}
       >
-        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
-          <line x1="12" y1="5" x2="12" y2="19" />
-          <line x1="5" y1="12" x2="19" y2="12" />
-        </svg>
-      </button>
-    </div>
-
+        <span
+          class="tab-dot"
+          class:connected={tabDisplay.kind === 'connected'}
+          class:connecting={tabDisplay.kind === 'connecting'}
+          class:clean-exit={tabDisplay.kind === 'clean_exit'}
+          class:nonzero-exit={tabDisplay.kind === 'nonzero_exit'}
+          class:eof={tabDisplay.kind === 'eof'}
+          class:abnormal-disconnect={tabDisplay.kind === 'abnormal_disconnect'}
+          class:error={tabDisplay.kind === 'error'}
+          class:disconnected={tabDisplay.kind === 'disconnected'}
+          class:idle={tabDisplay.kind === 'idle'}
+          title={tabDisplay.tooltip}
+          data-testid={`tab-dot-${host.id}`}
+        ></span>
+        <span class="tab-title">{host.name}</span>
+        {#if tabDisplay.tabBadgeLabel && tabDisplay.kind !== 'connected'}
+          <span
+            class="tab-lifecycle-badge"
+            class:benign={tabDisplay.isBenign}
+            class:error={!tabDisplay.isBenign}
+            class:eof={tabDisplay.kind === 'eof'}
+            title={tabDisplay.tooltip}
+            data-testid={`tab-lifecycle-${host.id}`}
+          >
+            {tabDisplay.tabBadgeLabel}
+          </span>
+        {/if}
+        <button
+          type="button"
+          class="tab-close"
+          onclick={(e) => {
+            e.stopPropagation();
+            onCloseTab?.(host.id);
+          }}
+          aria-label={`关闭 ${host.name} 标签页`}
+          data-testid={`tab-close-${host.id}`}
+        >
+          <svg viewBox="0 0 12 12" width="8" height="8">
+            <path d="M1 1l10 10M11 1l-10 10" stroke="currentColor" stroke-width="1.5" />
+          </svg>
+        </button>
+      </div>
+    {/each}
+    <button
+      type="button"
+      class="new-tab-btn"
+      title="新标签页"
+      aria-label="新标签页"
+      onclick={() => onNewTab?.()}
+      data-testid="btn-new-tab"
+    >
+      <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+        <line x1="12" y1="5" x2="12" y2="19" />
+        <line x1="5" y1="12" x2="19" y2="12" />
+      </svg>
+    </button>
   </div>
 
-  <div class="host-subbar">
-    <div class="host-breadcrumbs">
-      {#if activeHost}
-        <span class="env-tag">{activeHost.group}</span>
-        <span class="divider">/</span>
-        <span class="hostname">{activeHost.name}</span>
-        <span class="host-specs">
-          {activeHost.protocol} {activeHost.port} · {activeHost.username}@{activeHost.host} ·
-          <span
-            class="status-badge"
-            class:badge-error={activeSessionStatus === 'error'}
-            class:badge-connected={activeSessionStatus === 'connected'}
-          >
-            {getSessionStatusLabel(activeSessionStatus)}
-          </span>
+  <div class="endpoint-status-wrap">
+    {#if activeHost && activeDisplay}
+      <div class="endpoint-capsule" title={`${activeHost.protocol} ${activeHost.port} · ${activeHost.username}@${activeHost.host}`}>
+        <span class="endpoint-specs">
+          {activeHost.protocol} {activeHost.port} · {activeHost.username}@{activeHost.host}
         </span>
-      {:else}
-        <span class="host-specs">未选择主机 · 从左侧连接管理中选择或新建主机</span>
-      {/if}
-    </div>
+        <span
+          class="status-badge"
+          class:badge-error={!activeDisplay.isBenign}
+          class:badge-connected={activeDisplay.isConnected}
+          class:badge-eof={activeDisplay.isEof}
+          class:badge-idle={activeDisplay.isIdle}
+          title={activeDisplay.tooltip}
+          data-testid="subbar-status-badge"
+        >
+          {activeDisplay.subbarLabel}
+        </span>
+      </div>
+    {:else}
+      <div class="endpoint-capsule idle">
+        <span
+          class="status-badge badge-idle"
+          title="未选择主机"
+          data-testid="subbar-status-badge"
+        >
+          未选择主机
+        </span>
+      </div>
+    {/if}
 
     <div class="subbar-actions">
       <button
-        class="sub-btn"
+        type="button"
+        class="sub-btn reconnect-btn"
         onclick={() => activeHost && onReconnectTab?.(activeHost.id)}
-        title="重新连接会话"
+        title={activeDisplay?.isIdle ? '连接会话' : '重新连接会话'}
         disabled={!activeHost}
         data-testid="btn-reconnect-session"
       >
-        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+        <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
           <polyline points="1 4 1 10 7 10" />
           <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
         </svg>
-        <span>重连</span>
+        <span>{activeDisplay?.isIdle ? '连接' : '重连'}</span>
       </button>
     </div>
   </div>
@@ -157,181 +164,260 @@
 
 <style>
   .host-tab-container {
-    background: var(--bg-panel);
-    border-bottom: 1px solid var(--border-subtle);
-    flex-shrink: 0;
-  }
-
-  .tab-strip {
-    height: 36px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0 8px;
-    background: var(--bg-app);
-    border-bottom: 1px solid var(--border-subtle);
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    gap: 8px;
+    background: transparent;
   }
 
   .tabs-scroll {
     display: flex;
     align-items: center;
     gap: 4px;
+    overflow-x: auto;
+    flex: 1 1 auto;
+    min-width: 140px;
     height: 100%;
+    scrollbar-width: none;
+  }
+
+  .tabs-scroll::-webkit-scrollbar {
+    display: none;
   }
 
   .tab {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 0 12px;
-    height: 30px;
-    margin-top: 5px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    border-bottom: none;
-    border-radius: var(--radius-md) var(--radius-md) 0 0;
-    color: var(--text-secondary);
-    font-size: 12px;
-    font-family: var(--font-mono);
+    gap: 6px;
+    padding: 0 8px;
+    height: 28px;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm, 4px);
+    color: var(--text-secondary, #94a3b8);
+    font-size: 11.5px;
+    max-width: 170px;
+    min-width: 60px;
+    flex-shrink: 0;
     cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .tab:hover {
+    background: var(--bg-surface-hover, #1e2736);
+    color: var(--text-primary, #f8fafc);
   }
 
   .tab.active {
-    background: var(--bg-panel);
-    color: var(--text-primary);
-    border-color: var(--border-strong);
-    border-top: 2px solid var(--accent-teal);
-    font-weight: 500;
+    background: var(--bg-panel, #131924);
+    border-color: var(--border-default, #253347);
+    color: var(--text-primary, #f8fafc);
+    font-weight: 600;
+  }
+
+  .tab-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    min-width: 0;
   }
 
   .tab-dot {
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: var(--status-green);
+    flex-shrink: 0;
+    background: var(--text-muted, #64748b);
+  }
+
+  .tab-dot.connected {
+    background: var(--accent-teal, #10b981);
+    box-shadow: 0 0 5px rgba(16, 185, 129, 0.4);
   }
 
   .tab-dot.connecting {
-    background: #f59e0b;
+    background: var(--status-warn, #f59e0b);
   }
 
-  .tab-dot.error {
-    background: #ef4444;
+  .tab-dot.error,
+  .tab-dot.nonzero-exit,
+  .tab-dot.abnormal-disconnect {
+    background: var(--status-danger, #ef4444);
   }
 
-  .tab-dot.disconnected {
-    background: #6b7280;
+  .tab-dot.clean-exit,
+  .tab-dot.eof {
+    background: var(--text-muted, #64748b);
+  }
+
+  .tab-lifecycle-badge {
+    font-size: 9px;
+    padding: 1px 4px;
+    border-radius: 3px;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .tab-lifecycle-badge.benign {
+    background: rgba(148, 163, 184, 0.15);
+    color: var(--text-secondary, #94a3b8);
+  }
+
+  .tab-lifecycle-badge.error {
+    background: rgba(239, 68, 68, 0.15);
+    color: var(--status-danger, #ef4444);
   }
 
   .tab-close {
-    display: flex;
+    display: inline-flex;
     align-items: center;
     justify-content: center;
     width: 14px;
     height: 14px;
-    border-radius: var(--radius-sm);
-    color: var(--text-muted);
+    border-radius: 2px;
+    color: var(--text-muted, #64748b);
+    flex-shrink: 0;
+    cursor: pointer;
+    background: transparent;
+    border: none;
+    padding: 0;
   }
 
   .tab-close:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-primary);
+    color: var(--text-primary, #f8fafc);
+    background: rgba(255, 255, 255, 0.1);
   }
 
   .new-tab-btn {
-    width: 24px;
-    height: 24px;
-    display: flex;
+    display: inline-flex;
     align-items: center;
     justify-content: center;
-    color: var(--text-secondary);
-    border-radius: var(--radius-sm);
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-sm, 4px);
+    border: 1px dashed var(--border-default, #253347);
+    color: var(--text-muted, #64748b);
+    flex-shrink: 0;
+    cursor: pointer;
+    background: transparent;
+    transition: all 0.15s ease;
   }
 
   .new-tab-btn:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-primary);
+    color: var(--text-primary, #f8fafc);
+    border-color: var(--accent-teal, #10b981);
+    background: var(--bg-surface-hover, #1e2736);
   }
 
-  .host-subbar {
-    height: 34px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 0 12px;
-  }
-
-  .host-breadcrumbs {
+  .endpoint-status-wrap {
     display: flex;
     align-items: center;
     gap: 6px;
+    flex-shrink: 1;
+    min-width: 0;
   }
 
-  .env-tag {
-    font-size: 12px;
-    color: var(--text-secondary);
-  }
-
-  .divider {
-    color: var(--text-muted);
-  }
-
-  .hostname {
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--text-primary);
-    font-family: var(--font-mono);
-  }
-
-  .host-specs {
+  .endpoint-capsule {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 8px;
+    height: 24px;
+    border-radius: var(--radius-pill, 9999px);
+    background: var(--bg-surface, #18202d);
+    border: 1px solid var(--border-subtle, #1c2636);
     font-size: 11px;
-    color: var(--text-muted);
-    margin-left: 10px;
+    font-family: var(--font-mono);
+    max-width: 240px;
+    min-width: 0;
+    flex-shrink: 1;
+  }
+
+  .endpoint-capsule.idle {
+    justify-content: center;
+  }
+
+  .endpoint-specs {
+    color: var(--text-muted, #64748b);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+    flex: 1 1 auto;
   }
 
   .status-badge {
-    margin-left: 4px;
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 500;
-  }
-
-  .status-badge.badge-error {
-    color: #ef4444;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .status-badge.badge-connected {
-    color: var(--status-green);
+    color: var(--accent-teal, #10b981);
+  }
+
+  .status-badge.badge-error {
+    color: var(--status-danger, #ef4444);
+  }
+
+  .status-badge.badge-eof {
+    color: var(--status-warn, #f59e0b);
+  }
+
+  .status-badge.badge-idle {
+    color: var(--text-muted, #64748b);
   }
 
   .subbar-actions {
     display: flex;
     align-items: center;
-    gap: 8px;
+    flex-shrink: 0;
   }
 
-  .sub-btn {
-    display: flex;
+  .reconnect-btn {
+    display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 3px 8px;
-    border-radius: var(--radius-sm);
-    color: var(--text-secondary);
+    gap: 3px;
+    padding: 2px 7px;
+    height: 24px;
+    border-radius: var(--radius-sm, 4px);
+    background: var(--bg-surface-elevated, #1e2736);
+    border: 1px solid var(--border-subtle, #1c2636);
+    color: var(--text-secondary, #94a3b8);
     font-size: 11px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    flex-shrink: 0;
+    white-space: nowrap;
   }
 
-  .sub-btn:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-primary);
+  .reconnect-btn:hover:not(:disabled) {
+    background: var(--bg-surface-hover, #242f40);
+    color: var(--text-primary, #f8fafc);
+    border-color: var(--border-focus, #10b981);
   }
 
-  .sub-btn:disabled {
+  .reconnect-btn:disabled {
     opacity: 0.4;
     cursor: not-allowed;
   }
 
-  .sub-btn:disabled:hover {
-    background: transparent;
-    color: var(--text-secondary);
+  @media (max-width: 1180px) {
+    .endpoint-capsule {
+      max-width: 180px;
+    }
   }
 
+  @media (max-width: 1024px) {
+    .endpoint-capsule {
+      max-width: 140px;
+    }
+  }
 </style>

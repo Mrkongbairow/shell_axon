@@ -40,6 +40,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use tauri::State;
 
+pub mod port_forward_persistence;
+
 pub struct AppState {
     pub broker: Mutex<SecurityBroker>,
     pub hosts: Mutex<HostStore>,
@@ -61,6 +63,13 @@ pub struct AppState {
     pub ai_cancellations: Arc<crate::assistant::streaming::AiCancellationRegistry>,
     pub confirmator: std::sync::RwLock<Arc<dyn NativeConfirmator>>,
     pub inflight_approvals: Mutex<HashSet<String>>,
+    pub log_context: Mutex<crate::assistant::log_context::LogContextStore>,
+    pub recent_hosts: Mutex<crate::hosts::recency::RecentHostStore>,
+    pub jump_links: Mutex<crate::hosts::jump::JumpLinkStore>,
+    pub saved_port_forwards: Mutex<crate::session::port_forward_store::PortForwardStore>,
+    pub port_forward_operation_gate: tokio::sync::Mutex<()>,
+    pub storage: StorageManager,
+    pub runtime_profile: crate::runtime_profile::RuntimeProfileStatus,
 }
 
 pub struct InflightApprovalGuard<'a> {
@@ -109,24 +118,26 @@ impl AppState {
         secret_store: Arc<dyn SecretStore>,
         storage: Option<StorageManager>,
     ) -> Result<Self, String> {
-        Self::try_new_inner(secret_store, storage, false)
+        Self::try_new_inner(secret_store, storage, None, None, false)
     }
 
     /// Builds application state with the demo fixtures loaded.
     ///
     /// Used by tests and by an explicitly requested demo session. A normal launch
-    /// must go through [`Self::try_new`], which never fabricates hosts, sessions or
+    /// must go through [Self::try_new], which never fabricates hosts, sessions or
     /// conversations.
     pub fn try_new_with_demo_fixtures(
         secret_store: Arc<dyn SecretStore>,
         storage: Option<StorageManager>,
     ) -> Result<Self, String> {
-        Self::try_new_inner(secret_store, storage, true)
+        Self::try_new_inner(secret_store, storage, None, None, true)
     }
 
     fn try_new_inner(
         secret_store: Arc<dyn SecretStore>,
         storage: Option<StorageManager>,
+        staging_base: Option<std::path::PathBuf>,
+        runtime_profile: Option<crate::runtime_profile::RuntimeProfileStatus>,
         demo_fixtures: bool,
     ) -> Result<Self, String> {
         let storage_mgr = storage.unwrap_or_else(|| {
@@ -153,7 +164,7 @@ impl AppState {
         let sessions = if demo_fixtures {
             SessionManager::try_new_with_demo_fixtures(known_hosts, secret_store.clone())?
         } else {
-            SessionManager::try_new(known_hosts, secret_store.clone())?
+            SessionManager::try_new_with_staging(known_hosts, secret_store.clone(), staging_base)?
         };
 
         let assistant = if demo_fixtures {
@@ -161,6 +172,14 @@ impl AppState {
         } else {
             DiagnosticEngine::new(Some(storage_mgr.clone()))
         };
+
+        let profile_status = runtime_profile
+            .unwrap_or_else(crate::runtime_profile::RuntimeProfileStatus::default_production);
+
+        let saved_port_forwards = Mutex::new(
+            crate::session::port_forward_store::PortForwardStore::new(Some(storage_mgr.clone())),
+        );
+        let port_forward_operation_gate = tokio::sync::Mutex::new(());
 
         Ok(Self {
             broker: Mutex::new(broker),
@@ -173,16 +192,52 @@ impl AppState {
             ))),
             hosts_being_deleted: Mutex::new(HashSet::new()),
             sessions: Arc::new(sessions),
-            settings: Mutex::new(SettingsStore::new(secret_store, Some(storage_mgr))),
+            settings: Mutex::new(SettingsStore::new(secret_store, Some(storage_mgr.clone()))),
             assistant: Mutex::new(assistant),
             ai_cancellations: Arc::new(crate::assistant::streaming::AiCancellationRegistry::new()),
             confirmator: std::sync::RwLock::new(confirmator),
             inflight_approvals: Mutex::new(HashSet::new()),
+            log_context: Mutex::new(crate::assistant::log_context::LogContextStore::new()),
+            recent_hosts: Mutex::new(crate::hosts::recency::RecentHostStore::new(Some(
+                storage_mgr.clone(),
+            ))),
+            jump_links: Mutex::new(crate::hosts::jump::JumpLinkStore::load(Some(
+                storage_mgr.clone(),
+            ))?),
+            saved_port_forwards,
+            port_forward_operation_gate,
+            storage: storage_mgr,
+            runtime_profile: profile_status,
         })
     }
 
     pub fn new(secret_store: Arc<dyn SecretStore>, storage: Option<StorageManager>) -> Self {
         Self::try_new(secret_store, storage).expect("初始化应用安全状态失败")
+    }
+
+    /// Builds application state for a specified runtime profile (or default production if None).
+    pub fn try_for_profile(
+        profile: Option<&crate::runtime_profile::RuntimeProfile>,
+    ) -> Result<Self, String> {
+        match profile {
+            Some(p) => {
+                let storage = StorageManager::new(p.data_dir());
+                let secret_store: Arc<dyn SecretStore> =
+                    Arc::new(crate::settings::secrets::InMemorySecretStore::new());
+                let staging = Some(p.staging_dir().to_path_buf());
+                let status = Some(p.status());
+                Self::try_new_inner(secret_store, Some(storage), staging, status, false)
+            }
+            None => {
+                let test_mode = cfg!(test);
+                let app_data_dir = StorageManager::default_app_data_dir();
+                let storage = StorageManager::new(&app_data_dir);
+                let secret_store = create_secret_store(test_mode, Some(app_data_dir));
+                let status =
+                    Some(crate::runtime_profile::RuntimeProfileStatus::default_production());
+                Self::try_new_inner(secret_store, Some(storage), None, status, test_mode)
+            }
+        }
     }
 
     /// Builds the state used by the running application.
@@ -191,11 +246,7 @@ impl AppState {
     /// shipped binary therefore starts with no hosts, no sessions and no
     /// conversations, which is what an honest empty state looks like.
     pub fn try_default() -> Result<Self, String> {
-        let test_mode = cfg!(test);
-        let app_data_dir = StorageManager::default_app_data_dir();
-        let storage = StorageManager::new(&app_data_dir);
-        let secret_store = create_secret_store(test_mode, Some(app_data_dir));
-        Self::try_new_inner(secret_store, Some(storage), test_mode)
+        Self::try_for_profile(None)
     }
 
     pub fn confirmator(&self) -> Arc<dyn NativeConfirmator> {
@@ -520,8 +571,93 @@ pub struct DemoApprovalResponse {
     pub demo_only: bool,
     pub audit_recorded: bool,
     pub native_broker_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_save_result: Option<SftpTextSaveResult>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SftpTextSaveStatus {
+    Confirmed,
+    Conflict,
+    Refused,
+    Failed,
+    Uncertain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SftpTextSaveResult {
+    pub status: SftpTextSaveStatus,
+    pub host_id: String,
+    pub session_id: String,
+    pub generation: u64,
+    pub path: String,
+    pub reconnect_required: bool,
+    pub reread_required: bool,
+    pub temporary_path: Option<String>,
+}
+
+impl SftpTextSaveResult {
+    fn refused(host: &str, session: &str, generation: u64, path: &str) -> Self {
+        Self {
+            status: SftpTextSaveStatus::Refused,
+            host_id: host.into(),
+            session_id: session.into(),
+            generation,
+            path: path.into(),
+            reconnect_required: false,
+            reread_required: true,
+            temporary_path: None,
+        }
+    }
+
+    pub(crate) fn from_outcome(
+        outcome: &crate::session::sftp_atomic_runtime::SftpAtomicCoordinatorOutcome,
+        host: &str,
+        session: &str,
+        generation: u64,
+        path: &str,
+    ) -> Self {
+        use crate::session::sftp_atomic::writer::{
+            AtomicWriteError, PreflightRefusalReason, TempCleanupOutcome,
+        };
+        use crate::session::sftp_atomic_runtime::SftpAtomicCoordinatorOutcome as O;
+        let status = match outcome {
+            O::ConfirmedCommit(_) => SftpTextSaveStatus::Confirmed,
+            O::CommitDispatchedUncertain { .. } | O::InFlightInterruption { .. } => {
+                SftpTextSaveStatus::Uncertain
+            }
+            O::PreflightRefusal {
+                reason: PreflightRefusalReason::OriginalRevisionConflict(_),
+                ..
+            }
+            | O::PreCommitFailure {
+                error: AtomicWriteError::TargetFingerprintChanged { .. },
+                ..
+            } => SftpTextSaveStatus::Conflict,
+            O::PreCommitFailure { .. } => SftpTextSaveStatus::Failed,
+            O::PreflightRefusal { .. } | O::AcquisitionFailure(_) => SftpTextSaveStatus::Refused,
+        };
+        let temporary_path = match outcome {
+            O::CommitDispatchedUncertain { temp_path, .. }
+            | O::PreCommitFailure {
+                cleanup_outcome:
+                    TempCleanupOutcome::Retained { temp_path, .. }
+                    | TempCleanupOutcome::UnknownOwnership { temp_path, .. }
+                    | TempCleanupOutcome::RemovalUncertain { temp_path, .. },
+                ..
+            } => Some(temp_path.clone()),
+            _ => None,
+        };
+        Self {
+            status,
+            reconnect_required: outcome.reconnect_required(),
+            temporary_path,
+            ..Self::refused(host, session, generation, path)
+        }
+    }
+}
 #[tauri::command]
 pub async fn approve_demo_proposal(
     state: State<'_, AppState>,
@@ -605,6 +741,7 @@ pub async fn approve_demo_proposal_impl(
 
     if !outcome.success {
         return Ok(DemoApprovalResponse {
+            sftp_save_result: None,
             success: false,
             message: outcome.output_summary,
             demo_only: outcome.demo_only,
@@ -763,6 +900,7 @@ pub async fn approve_demo_proposal_impl(
     };
 
     Ok(DemoApprovalResponse {
+        sftp_save_result: None,
         success: final_success,
         message: final_msg,
         demo_only: outcome.demo_only,
@@ -1292,6 +1430,7 @@ pub async fn approve_operation_proposal_impl(
     }
 
     // Fixed, code-owned command construction or subsystem execution from capability
+    let mut sftp_save_result = None;
     let (success, message) = match &proposal.capability {
         Capability::ServiceInspect { service_name } => {
             // Read-only status query from a fixed template. The service name was
@@ -1487,6 +1626,12 @@ pub async fn approve_operation_proposal_impl(
             size_bytes,
             content_hash,
         } => {
+            sftp_save_result = Some(SftpTextSaveResult::refused(
+                &host_id_str,
+                &session_id_str,
+                current_gen,
+                path,
+            ));
             let pid = proposal.id.to_string();
             let ticket = state.sessions.sftp().tickets().take(&pid);
             if ticket.is_some() {
@@ -1504,23 +1649,32 @@ pub async fn approve_operation_proposal_impl(
                         && actual_hash == *content_hash
                         && t.session_id == session_id_str
                         && t.session_generation == current_gen
+                        && chrono::Utc::now().timestamp()
+                            < t.created_at_utc
+                                .saturating_add(crate::session::sftp::TICKET_TTL_SECS)
+                        && t.original_revision
+                            .as_ref()
+                            .is_some_and(|r| r.matches(&handle, path))
                     {
-                        match state
+                        let outcome = state
                             .sessions
-                            .sftp()
-                            .execute_write_text(
-                                Some(&handle),
-                                false,
-                                &session_id_str,
-                                current_gen,
+                            .execute_revision_bound_sftp_text_write(
+                                t.original_revision
+                                    .as_ref()
+                                    .expect("native original checked above"),
                                 path,
                                 &t.content,
+                                crate::session::sftp_atomic::writer::DEFAULT_PROGRAM_WRITE_BUDGET,
                             )
-                            .await
-                        {
-                            Ok(_) => (true, format!("操作已成功执行: SFTP 写入文件 {}", path)),
-                            Err(e) => (false, format!("SFTP 写入文件失败: {}", e)),
-                        }
+                            .await;
+                        sftp_save_result = Some(SftpTextSaveResult::from_outcome(
+                            &outcome,
+                            &host_id_str,
+                            &session_id_str,
+                            current_gen,
+                            path,
+                        ));
+                        describe_sftp_text_save_outcome(&outcome)
                     } else {
                         (false, "暂存文本内容字段校验或会话代次不匹配".to_string())
                     }
@@ -1601,12 +1755,45 @@ pub async fn approve_operation_proposal_impl(
     }
 
     Ok(DemoApprovalResponse {
+        sftp_save_result,
         success,
         message,
         demo_only: false,
         audit_recorded: true,
         native_broker_verified: true,
     })
+}
+
+pub(crate) fn describe_sftp_text_save_outcome(
+    outcome: &crate::session::sftp_atomic_runtime::SftpAtomicCoordinatorOutcome,
+) -> (bool, String) {
+    use crate::session::sftp_atomic::writer::{PreflightRefusalReason, TempCleanupOutcome};
+    use crate::session::sftp_atomic_runtime::SftpAtomicCoordinatorOutcome as O;
+    match outcome {
+        O::ConfirmedCommit(r) => (true, format!("已保存文本文件 {}（原子替换已确认，{} 字节）", r.destination, r.bytes_written)),
+        O::PreflightRefusal { reason: PreflightRefusalReason::OriginalRevisionConflict(reason), .. } =>
+            (false, format!("原始文件版本已变化或无法验证，未覆盖文件。请重新读取后审查：{reason}")),
+        O::PreflightRefusal { reason, .. } => (false, format!("保存未执行：{reason}")),
+        O::PreCommitFailure { error, cleanup_outcome, .. } => {
+            let cleanup = match cleanup_outcome {
+                TempCleanupOutcome::NotCreated => "未创建临时文件".into(),
+                TempCleanupOutcome::CleanlyRemoved { .. } => "临时文件已移除".into(),
+                TempCleanupOutcome::Retained { temp_path, .. } => format!("临时文件已保留：{temp_path}"),
+                TempCleanupOutcome::UnknownOwnership { temp_path, .. } => format!("临时文件归属未确认：{temp_path}"),
+                TempCleanupOutcome::RemovalUncertain { temp_path, .. } => format!("临时文件移除结果未确认：{temp_path}"),
+            };
+            let reconnect = if outcome.reconnect_required() { " 请重新连接并核对文件后再操作。" } else { "" };
+            (false, format!("保存未提交：{error}。{cleanup}。{reconnect}"))
+        },
+        O::CommitDispatchedUncertain { destination, temp_path, reason } => (false, format!(
+            "保存结果不确定：{destination} 的替换确认未收到。请重新连接并重新读取文件核对内容，不要直接重试保存。临时路径：{temp_path}。{reason}")),
+        O::InFlightInterruption { destination, reason } => (false, format!(
+            "保存结果不确定：{destination} 的操作被中断。请重新连接并重新读取文件核对内容，不要直接重试保存。{reason}")),
+        O::AcquisitionFailure(e) => {
+            let reconnect = if outcome.reconnect_required() { "通道状态不确定，请重新连接后重试。" } else { "" };
+            (false, format!("保存尚未开始：{e}。{reconnect}"))
+        },
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1704,6 +1891,12 @@ pub struct AiContextPreviewRequest {
     pub prompt: String,
     #[serde(default)]
     pub include_terminal_buffer: bool,
+    #[serde(default)]
+    pub log_snapshot_id: Option<String>,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub provider_id: Option<String>,
 }
 
 /// The literal text a request would send, plus secret-free metadata.
@@ -1722,6 +1915,16 @@ pub struct AiContextPreviewResponse {
     pub redacted_secret_count: usize,
     /// Context kinds the user has not selected, named so the UI can say so.
     pub excluded_context: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_snapshot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_approval_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at_utc: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_config_fingerprint: Option<String>,
 }
 
 /// Returns the exact, already-redacted context that would be sent for a request.
@@ -1732,15 +1935,32 @@ pub struct AiContextPreviewResponse {
 ///
 /// The preview is assembled from the same bounded output ring and the same
 /// redaction pipeline the real dispatch uses, so the two cannot drift.
-#[tauri::command]
-pub fn preview_ai_context(
-    state: State<'_, AppState>,
+pub fn preview_ai_context_impl(
+    state: &AppState,
     req: AiContextPreviewRequest,
 ) -> Result<AiContextPreviewResponse, String> {
     let host_id = req.host_id.trim();
     let session_id = req.session_id.trim();
     if host_id.is_empty() || session_id.is_empty() {
         return Err("上下文预览需要绑定主机与会话".to_string());
+    }
+
+    // Verify host existence in real store
+    {
+        let hosts = state
+            .hosts
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        match hosts.get(host_id) {
+            Some(h) => {
+                if h.is_demo {
+                    return Err("生产 AI 上下文预览不能绑定演示主机".to_string());
+                }
+            }
+            None => {
+                return Err("未找到指定主机".to_string());
+            }
+        }
     }
 
     // Same binding checks as a real dispatch: no preview for a demo session, a
@@ -1765,6 +1985,92 @@ pub fn preview_ai_context(
         return Err("会话代次无效".to_string());
     }
 
+    // Validate supplied conversation existence and real host ownership if provided
+    if let Some(cid) = req.conversation_id.as_deref() {
+        let cid_trimmed = cid.trim();
+        if !cid_trimmed.is_empty() {
+            let assistant = state
+                .assistant
+                .lock()
+                .map_err(|_| "internal_concurrency_error".to_string())?;
+            match assistant.conversations().get(cid_trimmed) {
+                Some(existing) => {
+                    if existing.host_id != host_id {
+                        return Err(format!(
+                            "对话所属主机 ({}) 与目标主机 ({}) 不匹配",
+                            existing.host_id, host_id
+                        ));
+                    }
+                }
+                None => {
+                    return Err("未找到指定会话".to_string());
+                }
+            }
+        }
+    }
+
+    // Resolve snapshot if requested.
+    // Some(log_snapshot_id) with blank/whitespace must reject as invalid explicit selection,
+    // not silently preview plain chat. Absent (None) preserves legacy no-log behavior.
+    let log_snapshot_record = match req.log_snapshot_id.as_deref() {
+        Some(snap_id) => {
+            let snap_id_trimmed = snap_id.trim();
+            if snap_id_trimmed.is_empty() {
+                return Err("日志快照标识无效".to_string());
+            }
+            let mut log_store = state
+                .log_context
+                .lock()
+                .map_err(|_| "internal_concurrency_error".to_string())?;
+            let now_utc = chrono::Utc::now().timestamp();
+            let snap = log_store
+                .get_snapshot(snap_id_trimmed, now_utc)
+                .ok_or_else(|| "未找到指定日志快照或快照已过期".to_string())?
+                .clone();
+
+            if snap.host_id != host_id {
+                return Err("日志快照归属主机与当前主机不匹配".to_string());
+            }
+            if snap.session_id != session_id {
+                return Err("日志快照归属会话与当前会话不匹配".to_string());
+            }
+            if snap.generation != generation {
+                return Err("日志快照会话代次与当前会话代次不匹配".to_string());
+            }
+
+            Some(snap)
+        }
+        None => None,
+    };
+
+    // Resolve effective validated provider and compute nonsecret config fingerprint
+    // Provider/key/config resolution belongs ONLY to explicit valid real-log preview mode.
+    // Terminal-only preview must work as before even if AI provider/key is not configured.
+    let (effective_provider_id, provider_config_fingerprint) = if log_snapshot_record.is_some() {
+        let settings = state
+            .settings
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        let pid = match req.provider_id.as_deref() {
+            Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+            _ => {
+                let s = settings.get_settings();
+                s.default_ai_provider_id
+                    .unwrap_or_else(|| "deepseek".to_string())
+            }
+        };
+        let (provider, _key, _canonical) = settings.get_verified_provider_and_key(&pid)?;
+        let fingerprint =
+            crate::assistant::log_context::compute_provider_config_fingerprint(&provider);
+        (Some(pid), Some(fingerprint))
+    } else {
+        let pid = match req.provider_id.as_deref() {
+            Some(id) if !id.trim().is_empty() => Some(id.trim().to_string()),
+            _ => None,
+        };
+        (pid, None)
+    };
+
     let max_lines = crate::assistant::context::MAX_SNIPPET_LINES;
     let (terminal_text, terminal_truncated) = if req.include_terminal_buffer {
         state
@@ -1785,16 +2091,18 @@ pub fn preview_ai_context(
     };
 
     let assemble_request = AiChatRequest {
-        prompt,
+        prompt: prompt.clone(),
         host_id: Some(host_id.to_string()),
         session_id: Some(session_id.to_string()),
         include_terminal_buffer: req.include_terminal_buffer,
         include_nginx_log: false,
         custom_context: Vec::new(),
         is_demo: false,
-        provider_id: None,
+        provider_id: effective_provider_id.clone(),
         request_id: None,
-        conversation_id: None,
+        conversation_id: req.conversation_id.clone(),
+        log_snapshot_id: req.log_snapshot_id.clone(),
+        log_approval_token: None,
     };
 
     let terminal_excerpt = if terminal_text.is_empty() {
@@ -1802,18 +2110,75 @@ pub fn preview_ai_context(
     } else {
         Some(terminal_text.as_str())
     };
-    let assembled = crate::assistant::context::assemble_and_redact_context(
+
+    let (log_excerpt, log_path) = match &log_snapshot_record {
+        Some(s) => (
+            Some(s.sanitized_excerpt.as_str()),
+            Some(s.canonical_path.as_str()),
+        ),
+        None => (None, None),
+    };
+
+    let assembled = crate::assistant::context::assemble_and_redact_context_with_log_path(
         &assemble_request,
         terminal_excerpt,
-        None,
+        log_excerpt,
+        log_path,
     )?;
+
+    // Mint short-lived approval token if log snapshot is attached
+    let (approval_token_opt, approval_expires_at_utc) =
+        if let Some(ref snapshot) = log_snapshot_record {
+            use sha2::Digest;
+            let draft_digest = hex::encode(sha2::Sha256::digest(req.prompt.trim().as_bytes()));
+            let conversation_id_str = req
+                .conversation_id
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+
+            let mut log_store = state
+                .log_context
+                .lock()
+                .map_err(|_| "internal_concurrency_error".to_string())?;
+            let now_utc = chrono::Utc::now().timestamp();
+            let pid_str = effective_provider_id.as_deref().unwrap_or("");
+            let fp_str = provider_config_fingerprint.as_deref().unwrap_or("");
+            let token = log_store.issue_approval(
+                &snapshot.snapshot_id,
+                host_id,
+                session_id,
+                generation,
+                &draft_digest,
+                req.include_terminal_buffer,
+                &conversation_id_str,
+                pid_str,
+                fp_str,
+                &assembled.final_prompt,
+                now_utc,
+            )?;
+            let expires = (now_utc + crate::assistant::log_context::APPROVAL_TTL_SECS)
+                .min(snapshot.expires_at_utc);
+            (Some(token), Some(expires))
+        } else {
+            (None, None)
+        };
 
     let mut excluded_context = Vec::new();
     if !req.include_terminal_buffer {
         excluded_context.push("terminal".to_string());
     }
-    excluded_context.push("logs".to_string());
+    if log_snapshot_record.is_none() {
+        excluded_context.push("logs".to_string());
+    }
     excluded_context.push("remote_files".to_string());
+
+    let total_redacted_secrets = assembled.metadata.redacted_secret_count
+        + log_snapshot_record
+            .as_ref()
+            .map(|s| s.redaction_count)
+            .unwrap_or(0);
 
     Ok(AiContextPreviewResponse {
         host_id: host_id.to_string(),
@@ -1824,9 +2189,24 @@ pub fn preview_ai_context(
         terminal_line_count,
         terminal_truncated,
         total_clean_bytes: assembled.metadata.total_clean_bytes,
-        redacted_secret_count: assembled.metadata.redacted_secret_count,
+        redacted_secret_count: total_redacted_secrets,
         excluded_context,
+        log_snapshot_id: log_snapshot_record.as_ref().map(|s| s.snapshot_id.clone()),
+        log_approval_token: approval_token_opt,
+        log_path: log_snapshot_record
+            .as_ref()
+            .map(|s| s.canonical_path.clone()),
+        expires_at_utc: approval_expires_at_utc,
+        provider_config_fingerprint,
     })
+}
+
+#[tauri::command]
+pub fn preview_ai_context(
+    state: State<'_, AppState>,
+    req: AiContextPreviewRequest,
+) -> Result<AiContextPreviewResponse, String> {
+    preview_ai_context_impl(&state, req)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1902,6 +2282,51 @@ pub fn list_hosts(state: State<'_, AppState>) -> Result<Vec<HostProfile>, String
         .lock()
         .map_err(|_| "internal_concurrency_error".to_string())?;
     Ok(store.list())
+}
+
+/// Lists recent successfully connected hosts, sorted most-recent-first and bound to saved hosts.
+#[tauri::command]
+pub fn list_recent_hosts(
+    state: State<'_, AppState>,
+) -> Result<crate::hosts::recency::RecentHostsResponse, String> {
+    list_recent_hosts_impl(&state)
+}
+
+pub fn list_recent_hosts_impl(
+    state: &AppState,
+) -> Result<crate::hosts::recency::RecentHostsResponse, String> {
+    #[cfg(test)]
+    if let Ok(guard) = TEST_LIST_RECENT_HOSTS_ATTEMPT_PROBE.lock() {
+        if let Some(probe) = guard.as_ref() {
+            probe();
+        }
+    }
+
+    // Coherent short ownership & recency commit boundary:
+    // Lock order: hosts -> recent_hosts.
+    // Holding hosts guard across pruning and listing guarantees that a concurrent
+    // writer cannot save/qualify a new host after known_ids snapshotting and have
+    // this reader prune that newly inserted valid host recency record.
+    let hosts_guard = state
+        .hosts
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())?;
+
+    let mut recency_store = state
+        .recent_hosts
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())?;
+
+    let known_ids: HashSet<String> = hosts_guard.list().into_iter().map(|h| h.id).collect();
+
+    if recency_store.has_load_error() {
+        recency_store.reload_from_storage();
+    }
+
+    let now = chrono::Utc::now().timestamp();
+    recency_store.prune_unknown_hosts(&known_ids, now);
+
+    Ok(recency_store.list_for_known_hosts(&known_ids))
 }
 
 /// What saving a host changed beyond the record itself.
@@ -2027,10 +2452,15 @@ pub fn get_local_data_inventory(state: State<'_, AppState>) -> Result<LocalDataI
 }
 
 pub fn local_data_inventory_impl(state: &AppState) -> LocalDataInventory {
-    local_data_inventory_in(
-        &crate::storage::StorageManager::default_app_data_dir(),
-        state,
-    )
+    local_data_inventory_in(state.storage.base_dir(), state)
+}
+
+/// Returns the active runtime profile status (isolated trial vs normal production).
+#[tauri::command]
+pub fn get_runtime_profile_status(
+    state: State<'_, AppState>,
+) -> Result<crate::runtime_profile::RuntimeProfileStatus, String> {
+    Ok(state.runtime_profile.clone())
 }
 
 /// Inventory of a specific directory.
@@ -2394,7 +2824,7 @@ pub async fn import_configuration_impl(
             .layout
             .lock()
             .map_err(|_| "internal_concurrency_error".to_string())?;
-        layout.save(bundle.layout.clone(), now);
+        layout.save(bundle.layout.clone(), now)?;
         outcome.layout_applied = true;
     }
 
@@ -2577,13 +3007,19 @@ pub async fn delete_host_with_report_impl(
         }
     }
 
-    // 6. Remove the configuration record.
+    // 6. Remove the configuration record and bound recency under consistent lock order.
     let host_record_removed = {
         let mut store = state
             .hosts
             .lock()
             .map_err(|_| "internal_concurrency_error".to_string())?;
-        store.delete(&id)?
+        let removed = store.delete(&id)?;
+        if removed {
+            if let Ok(mut recency) = state.recent_hosts.lock() {
+                let _ = recency.remove_host(&id, now);
+            }
+        }
+        removed
     };
 
     // 7. The pinned host key is kept unless explicitly dropped.
@@ -2645,7 +3081,14 @@ pub fn delete_host(state: State<'_, AppState>, host_id: String) -> Result<bool, 
         .hosts
         .lock()
         .map_err(|_| "internal_concurrency_error".to_string())?;
-    store.delete(&host_id)
+    let deleted = store.delete(&host_id)?;
+    if deleted {
+        if let Ok(mut recency) = state.recent_hosts.lock() {
+            let now = chrono::Utc::now().timestamp();
+            let _ = recency.remove_host(&host_id, now);
+        }
+    }
+    Ok(deleted)
 }
 
 #[tauri::command]
@@ -3029,10 +3472,253 @@ impl crate::session::sftp::SftpEventSink for TauriEventSink {
     }
 }
 
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JumpLinkEntry {
+    pub host_id: String,
+    pub jump_host_id: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct SetJumpLinkRequest {
+    #[serde(alias = "hostId")]
+    pub host_id: String,
+    #[serde(alias = "jumpHostId")]
+    pub jump_host_id: Option<String>,
+}
+
+#[tauri::command]
+pub fn get_jump_links(state: State<'_, AppState>) -> Result<Vec<JumpLinkEntry>, String> {
+    let store = state
+        .jump_links
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())?;
+    Ok(store
+        .list()
+        .into_iter()
+        .map(|(host_id, jump_host_id)| JumpLinkEntry {
+            host_id,
+            jump_host_id,
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub fn set_jump_link(state: State<'_, AppState>, req: SetJumpLinkRequest) -> Result<(), String> {
+    let host_id = req.host_id.trim();
+    if host_id.is_empty() {
+        return Err("主机标识无效".to_string());
+    }
+    let jump_id = req
+        .jump_host_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    if let Some(jump_id) = jump_id {
+        let hosts = state
+            .hosts
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        let target = hosts
+            .get(host_id)
+            .ok_or_else(|| "未找到要设置跳板机的主机".to_string())?;
+        let jump = hosts
+            .get(jump_id)
+            .ok_or_else(|| "未找到作为跳板机的主机".to_string())?;
+        crate::hosts::jump::validate_jump_choice(target, jump)?;
+        if state
+            .jump_links
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?
+            .get(jump_id)
+            .is_some()
+        {
+            return Err("暂不支持多级跳板。请选择一台直接连接的 SSH 主机作为跳板机。".to_string());
+        }
+    }
+    let now = chrono::Utc::now().timestamp();
+    state
+        .jump_links
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())?
+        .set(host_id, jump_id, now)
+}
+
 #[tauri::command]
 pub async fn connect_session(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
+    host_id: String,
+) -> Result<SessionInfo, String> {
+    let sink = Arc::new(TauriEventSink::new(app));
+    state.sessions.set_event_sink(sink.clone());
+    state.sessions.sftp().set_event_sink(sink);
+    connect_session_impl(&state, host_id).await
+}
+
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+pub(crate) static TEST_QUALIFY_COMMIT_PROBE: std::sync::Mutex<
+    Option<Box<dyn Fn(&str, u64) + Send + Sync>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+pub(crate) static TEST_RECENCY_COMMIT_PROBE: std::sync::Mutex<
+    Option<Box<dyn Fn(&str, i64, bool) + Send + Sync>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) static TEST_LIST_RECENT_HOSTS_ATTEMPT_PROBE: std::sync::Mutex<
+    Option<Box<dyn Fn() + Send + Sync>>,
+> = std::sync::Mutex::new(None);
+
+#[inline]
+fn commit_recent_host_record(
+    recent_store: &mut crate::hosts::recency::RecentHostStore,
+    host_id: &str,
+    completed_at_utc: i64,
+    is_demo: bool,
+) -> Result<(), String> {
+    #[cfg(test)]
+    if let Ok(guard) = TEST_RECENCY_COMMIT_PROBE.lock() {
+        if let Some(probe) = guard.as_ref() {
+            probe(host_id, completed_at_utc, is_demo);
+        }
+    }
+    recent_store.record_success(host_id, completed_at_utc, is_demo)
+}
+
+/// Authoritative qualification and linearized recording of a successful host connection in recency history.
+///
+/// Security & Consistency Invariants:
+/// - Only a genuine qualifying new connection records (reuse, failed, connecting, cancelled, trust-required return false).
+/// - Linearized short check with fixed lock ordering (`hosts_being_deleted` -> `hosts` -> `recent_hosts`).
+/// - No locks held across network awaits.
+/// - Full connection-relevant configuration comparison (id, host, port, protocol, username, auth_method, key_path, is_demo, updated_at_utc).
+/// - Validates current session identity, Connected status, and generation in SessionManager.
+pub fn qualify_and_record_recent_connection(
+    state: &AppState,
+    originating_host: &HostProfile,
+    session: &SessionInfo,
+    is_new_successful_connection: bool,
+    completed_at_utc: i64,
+) -> bool {
+    if !is_new_successful_connection
+        || session.status != crate::session::model::SessionStatus::Connected
+        || session.host_id != originating_host.id
+    {
+        return false;
+    }
+
+    // Coherent short ownership & recency commit boundary:
+    // Lock order: hosts_being_deleted -> hosts -> recent_hosts -> sessions (via with_active_session).
+    // All guards are held across qualification AND commit to recent_hosts, ensuring that
+    // host deletion, reconfiguration, or session generation changes cannot slip between
+    // validation and recording.
+    let deleted_guard = match state.hosts_being_deleted.lock() {
+        Ok(g) => g,
+        Err(_) => return false,
+    };
+
+    if deleted_guard.contains(originating_host.id.trim()) {
+        return false;
+    }
+
+    let hosts_guard = match state.hosts.lock() {
+        Ok(g) => g,
+        Err(_) => return false,
+    };
+
+    let config_matches = hosts_guard
+        .get(&originating_host.id)
+        .is_some_and(|current| {
+            current.id == originating_host.id
+                && current.host == originating_host.host
+                && current.port == originating_host.port
+                && current.protocol == originating_host.protocol
+                && current.username == originating_host.username
+                && current.auth_method == originating_host.auth_method
+                && current.key_path == originating_host.key_path
+                && current.is_demo == originating_host.is_demo
+                && current.updated_at_utc == originating_host.updated_at_utc
+        });
+
+    if !config_matches {
+        return false;
+    }
+
+    let mut recent_store = match state.recent_hosts.lock() {
+        Ok(g) => g,
+        Err(_) => return false,
+    };
+
+    state
+        .sessions
+        .with_active_session(
+            &session.session_id,
+            &originating_host.id,
+            session.generation,
+            |active_session| {
+                if active_session.status != crate::session::model::SessionStatus::Connected
+                    || active_session.host_id != originating_host.id
+                    || active_session.generation != session.generation
+                {
+                    return false;
+                }
+
+                #[cfg(test)]
+                if let Ok(guard) = TEST_QUALIFY_COMMIT_PROBE.lock() {
+                    if let Some(probe) = guard.as_ref() {
+                        probe(&originating_host.id, session.generation);
+                    }
+                }
+
+                // ACTUAL recency commit inside the validity callback and guard boundary:
+                // locks for deleted_guard, hosts_guard, recent_store, sessions.read, and
+                // gens.read are all simultaneously held during record_success.
+                let _ = commit_recent_host_record(
+                    &mut recent_store,
+                    &originating_host.id,
+                    completed_at_utc,
+                    session.is_demo,
+                );
+                true
+            },
+        )
+        .unwrap_or(false)
+}
+
+/// Native policy guard for SSH Agent authentication under isolated trial mode.
+///
+/// In isolated trial mode, all participating hosts (the direct target host as well
+/// as any upstream jump host) must NOT use SSH Agent authentication, preventing any
+/// external credential disclosure or unauthorized signing before network I/O or session creation.
+fn validate_connection_auth_policy(
+    target: &HostProfile,
+    jump: Option<&HostProfile>,
+    is_isolated_trial: bool,
+) -> Result<(), String> {
+    if !is_isolated_trial {
+        return Ok(());
+    }
+    if target.auth_method == crate::hosts::model::AuthMethod::Agent {
+        return Err(
+            "隔离试用模式下禁用 SSH Agent 认证，以防止外部凭据泄露或未授权签名".to_string(),
+        );
+    }
+    if let Some(jump_host) = jump {
+        if jump_host.auth_method == crate::hosts::model::AuthMethod::Agent {
+            return Err(
+                "隔离试用模式下禁用 SSH Agent 认证，以防止外部凭据泄露或未授权签名".to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+pub async fn connect_session_impl(
+    state: &AppState,
     host_id: String,
 ) -> Result<SessionInfo, String> {
     // A host mid-deletion must not accept a new connection: the session would be
@@ -3043,9 +3729,6 @@ pub async fn connect_session(
         }
     }
 
-    let sink = Arc::new(TauriEventSink::new(app));
-    state.sessions.set_event_sink(sink.clone());
-    state.sessions.sftp().set_event_sink(sink);
     let host = {
         let hosts_store = state
             .hosts
@@ -3056,9 +3739,65 @@ pub async fn connect_session(
             .ok_or_else(|| "未找到指定主机".to_string())?
             .clone()
     };
+    let originating_host = host.clone();
+
+    // Native policy guard: Reject Agent in isolated-trial BEFORE any Agent endpoint/contact/signing.
+    validate_connection_auth_policy(&host, None, state.runtime_profile.is_isolated_trial)?;
+
+    let jump = {
+        let jump_id = state
+            .jump_links
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?
+            .get(host.id.trim());
+        if let Some(jump_id) = jump_id {
+            let hosts_store = state
+                .hosts
+                .lock()
+                .map_err(|_| "internal_concurrency_error".to_string())?;
+            let jump_host = hosts_store
+                .get(&jump_id)
+                .ok_or_else(|| "跳板机不存在或已被删除".to_string())?
+                .clone();
+            if state
+                .jump_links
+                .lock()
+                .map_err(|_| "internal_concurrency_error".to_string())?
+                .get(&jump_host.id)
+                .is_some()
+            {
+                return Err(
+                    "暂不支持多级跳板。请让跳板机直接连接，不要再给它设置跳板机。".to_string(),
+                );
+            }
+            Some(jump_host)
+        } else {
+            None
+        }
+    };
+
+    validate_connection_auth_policy(
+        &host,
+        jump.as_ref(),
+        state.runtime_profile.is_isolated_trial,
+    )?;
 
     let now = chrono::Utc::now().timestamp();
-    Ok(state.sessions.connect_host(&host, now).await)
+    let (session, is_new_successful_connection) = state
+        .sessions
+        .connect_host_detailed_via(&host, jump.as_ref(), now)
+        .await;
+
+    let completed_at_utc = chrono::Utc::now().timestamp();
+    qualify_and_record_recent_connection(
+        state,
+        &originating_host,
+        &session,
+        is_new_successful_connection,
+        completed_at_utc,
+    );
+
+    Ok(session)
 }
 
 #[tauri::command]
@@ -3400,6 +4139,54 @@ pub struct SftpPathRequest {
     pub path: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemoteLogTailRequest {
+    pub host_id: String,
+    pub session_id: String,
+    pub generation: u64,
+    pub path: String,
+    pub max_bytes: Option<u64>,
+    #[serde(default)]
+    pub since_offset: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteLogTailResponse {
+    pub host_id: String,
+    pub session_id: String,
+    pub generation: u64,
+    pub path: String,
+    pub content: String,
+    pub total_bytes: u64,
+    pub read_bytes: u64,
+    pub truncated: bool,
+    pub is_empty: bool,
+    pub line_count: usize,
+    pub timestamp_utc: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_utc: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redaction_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_timestamp_utc: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sanitized_excerpt_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sanitized_excerpt_lines: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt_truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_offset: Option<u64>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SftpRenameRequest {
@@ -3422,6 +4209,31 @@ pub struct SftpWriteTextRequest {
     pub session_id: String,
     pub path: String,
     pub content: String,
+    #[serde(default)]
+    pub revision_token: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpEditorReadResponse {
+    pub host_id: String,
+    pub session_id: String,
+    pub generation: u64,
+    pub path: String,
+    pub content: String,
+    pub revision_token: Option<String>,
+    pub is_demo: bool,
+    pub save_supported: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SftpEditorReleaseRequest {
+    pub host_id: String,
+    pub session_id: String,
+    pub generation: u64,
+    pub path: String,
+    pub revision_token: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3677,6 +4489,374 @@ pub async fn read_sftp_file(
 }
 
 #[tauri::command]
+pub async fn read_sftp_editor_text(
+    state: State<'_, AppState>,
+    req: SftpPathRequest,
+) -> Result<SftpEditorReadResponse, String> {
+    read_sftp_editor_text_impl(&state, req).await
+}
+
+pub(crate) async fn read_sftp_editor_text_impl(
+    state: &AppState,
+    req: SftpPathRequest,
+) -> Result<SftpEditorReadResponse, String> {
+    validate_sftp_identifier(&req.session_id, MAX_SFTP_SESSION_ID_BYTES, "SFTP 会话标识")?;
+    let path = crate::session::sftp::canonicalize_remote_path(&req.path)?;
+    let session = state
+        .sessions
+        .get_session(&req.session_id)
+        .ok_or("未找到指定会话")?;
+    if session.status != SessionStatus::Connected {
+        return Err("请先连接主机再读取文本".into());
+    }
+    if session.is_demo {
+        let generation = state.sessions.get_session_generation(&req.session_id);
+        let (parent, name) = path.rsplit_once('/').ok_or("文件路径无效")?;
+        if !state
+            .sessions
+            .sftp()
+            .demo_backend()
+            .list_directory(if parent.is_empty() { "/" } else { parent })?
+            .iter()
+            .any(|e| e.name == name && !e.is_directory && !e.is_symlink)
+        {
+            return Err("演示文件不存在或不是普通文件".into());
+        }
+        let content = state
+            .sessions
+            .sftp()
+            .read_file(None, true, &req.session_id, generation, &path)
+            .await?;
+        validate_editor_text(&content)?;
+        return Ok(SftpEditorReadResponse {
+            host_id: session.host_id,
+            session_id: req.session_id,
+            generation,
+            path,
+            content,
+            revision_token: None,
+            is_demo: true,
+            save_supported: true,
+        });
+    }
+    let read = state
+        .sessions
+        .read_sftp_text_with_revision(
+            &req.session_id,
+            &path,
+            crate::session::sftp::SFTP_CONTROL_TIMEOUT,
+        )
+        .await?;
+    Ok(SftpEditorReadResponse {
+        host_id: read.context.host_id().into(),
+        session_id: read.context.session_id().into(),
+        generation: read.context.session_generation(),
+        path: read.context.remote_path().into(),
+        content: read.content,
+        revision_token: Some(read.revision_token),
+        is_demo: false,
+        // Native approval dispatch is wired. Real-host text save is supported
+        // via the native revision and operation review/approval path.
+        save_supported: true,
+    })
+}
+
+#[tauri::command]
+pub async fn release_sftp_editor_revision(
+    state: State<'_, AppState>,
+    req: SftpEditorReleaseRequest,
+) -> Result<bool, String> {
+    release_sftp_editor_revision_impl(&state, req).await
+}
+
+pub(crate) async fn release_sftp_editor_revision_impl(
+    state: &AppState,
+    req: SftpEditorReleaseRequest,
+) -> Result<bool, String> {
+    validate_sftp_identifier(&req.session_id, MAX_SFTP_SESSION_ID_BYTES, "SFTP 会话标识")?;
+    validate_sftp_identifier(&req.host_id, MAX_SFTP_SESSION_ID_BYTES, "SFTP 主机标识")?;
+    validate_sftp_identifier(&req.revision_token, 160, "文本版本标识")?;
+    let path = crate::session::sftp::canonicalize_remote_path(&req.path)?;
+    let deadline = tokio::time::Instant::now() + crate::session::sftp::SFTP_CONTROL_TIMEOUT;
+    let handle = tokio::time::timeout_at(deadline, state.sessions.get_ssh_handle(&req.session_id))
+        .await
+        .map_err(|_| "释放文本版本等待超时")?;
+    let Some(handle) = handle else {
+        return Ok(false);
+    };
+    if req.generation == 0 || handle.generation != req.generation || handle.host_id != req.host_id {
+        return Ok(false);
+    }
+    let context = crate::session::sftp_text_revision::SftpRevisionContext::new(
+        req.host_id,
+        req.session_id,
+        handle.endpoint(),
+        req.generation,
+        path,
+    )
+    .map_err(|e| e.to_string())?;
+    state
+        .sessions
+        .release_sftp_text_revision(&handle, &req.revision_token, &context, deadline)
+}
+
+fn validate_editor_text(content: &str) -> Result<(), String> {
+    if content.len() as u64 > crate::session::sftp::MAX_PREVIEW_BYTES {
+        return Err("文本大小超过 512 KiB 上限".into());
+    }
+    if content.contains('\0') {
+        return Err("文件包含空字符 (NUL)，不能作为文本编辑".into());
+    }
+    Ok(())
+}
+
+/// Pure validator for session identity, host binding, generation, status, and handle liveness.
+/// Used both pre-I/O and post-I/O to prevent stale snapshot leakage across generation or host switches.
+pub fn validate_log_session_binding(
+    req_host_id: &str,
+    req_generation: u64,
+    session_host_id: &str,
+    session_is_demo: bool,
+    session_status: &SessionStatus,
+    current_generation: u64,
+    is_handle_disconnected: Option<bool>,
+) -> Result<(), String> {
+    if session_host_id != req_host_id {
+        return Err("请求的主机标识与会话所属主机不匹配".to_string());
+    }
+
+    if session_is_demo {
+        return Err("Demo 会话不支持生产级远端日志查看".to_string());
+    }
+
+    if *session_status != SessionStatus::Connected {
+        return Err("未连接活动 SSH 会话，无法读取远端日志".to_string());
+    }
+
+    if current_generation != req_generation {
+        return Err("会话代次已失效，请刷新".to_string());
+    }
+
+    if let Some(true) = is_handle_disconnected {
+        return Err("SSH 会话已断开连接".to_string());
+    }
+
+    Ok(())
+}
+
+pub async fn read_remote_log_tail_impl(
+    state: &AppState,
+    req: RemoteLogTailRequest,
+) -> Result<RemoteLogTailResponse, String> {
+    let followed = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, u64)>));
+    let followed_for_read = std::sync::Arc::clone(&followed);
+    read_remote_log_tail_with_reader(
+        state,
+        req.clone(),
+        |handle, session_id, gen, norm_path, max_bytes| {
+            let sftp = state.sessions.sftp();
+            let since = req.since_offset;
+            let followed_write = std::sync::Arc::clone(&followed_for_read);
+            async move {
+                if let Some(since_offset) = since {
+                    let chunk = sftp
+                        .read_log_follow(
+                            handle.as_deref(),
+                            false,
+                            &session_id,
+                            gen,
+                            &norm_path,
+                            max_bytes,
+                            since_offset,
+                        )
+                        .await?;
+                    if let Ok(mut slot) = followed_write.lock() {
+                        *slot = Some((chunk.follow.to_string(), chunk.end_offset));
+                    }
+                    return Ok(crate::session::sftp::RawLogTailResult {
+                        content: chunk.content,
+                        total_bytes: chunk.total_bytes,
+                        read_bytes: chunk.read_bytes,
+                        truncated: chunk.truncated,
+                        is_empty: chunk.is_empty,
+                        line_count: chunk.line_count,
+                    });
+                }
+                sftp.read_log_tail(
+                    handle.as_deref(),
+                    false,
+                    &session_id,
+                    gen,
+                    &norm_path,
+                    max_bytes,
+                )
+                .await
+            }
+        },
+    )
+    .await
+    .map(|mut response| {
+        if let Ok(slot) = followed.lock() {
+            if let Some((kind, end_offset)) = slot.clone() {
+                response.follow = Some(kind);
+                response.end_offset = Some(end_offset);
+            }
+        }
+        response
+    })
+}
+
+pub async fn read_remote_log_tail_with_reader<F, Fut>(
+    state: &AppState,
+    req: RemoteLogTailRequest,
+    reader: F,
+) -> Result<RemoteLogTailResponse, String>
+where
+    F: FnOnce(
+        Option<std::sync::Arc<crate::session::transport::SshSessionHandle>>,
+        String,
+        u64,
+        String,
+        Option<u64>,
+    ) -> Fut,
+    Fut: std::future::Future<Output = Result<crate::session::sftp::RawLogTailResult, String>>,
+{
+    validate_sftp_identifier(&req.session_id, MAX_SFTP_SESSION_ID_BYTES, "会话标识")?;
+    validate_sftp_identifier(&req.host_id, MAX_SFTP_SESSION_ID_BYTES, "主机标识")?;
+    let norm_path = crate::session::sftp::canonicalize_remote_path(&req.path)?;
+
+    let session = state
+        .sessions
+        .get_session(&req.session_id)
+        .ok_or_else(|| "未找到指定会话".to_string())?;
+
+    let current_gen = state.sessions.get_session_generation(&req.session_id);
+
+    // Pre-I/O session, demo, status, and generation validation
+    validate_log_session_binding(
+        &req.host_id,
+        req.generation,
+        &session.host_id,
+        session.is_demo,
+        &session.status,
+        current_gen,
+        None,
+    )?;
+
+    let handle = state
+        .sessions
+        .get_ssh_handle(&req.session_id)
+        .await
+        .ok_or_else(|| "未找到活动 SSH 连接句柄".to_string())?;
+
+    if handle.is_disconnected() {
+        return Err("SSH 会话已断开连接".to_string());
+    }
+
+    let raw_tail = reader(
+        Some(handle.clone()),
+        req.session_id.clone(),
+        req.generation,
+        norm_path.clone(),
+        req.max_bytes,
+    )
+    .await?;
+
+    // Post-I/O re-verification: verify session, host, status, generation, and handle have not been swapped or invalidated
+    let post_session = state
+        .sessions
+        .get_session(&req.session_id)
+        .ok_or_else(|| "会话在读取日志期间已销毁".to_string())?;
+
+    let post_gen = state.sessions.get_session_generation(&req.session_id);
+
+    validate_log_session_binding(
+        &req.host_id,
+        req.generation,
+        &post_session.host_id,
+        post_session.is_demo,
+        &post_session.status,
+        post_gen,
+        Some(handle.is_disconnected()),
+    )?;
+
+    let timestamp_utc = chrono::Utc::now().timestamp();
+
+    let (
+        snapshot_id,
+        snapshot_status,
+        expires_at_utc,
+        redaction_count,
+        source_timestamp_utc,
+        sanitized_excerpt_bytes,
+        sanitized_excerpt_lines,
+        excerpt_truncated,
+    ) = {
+        let mut log_store = state
+            .log_context
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        let (id, status) = log_store.record_snapshot_if_eligible(
+            &req.host_id,
+            &req.session_id,
+            req.generation,
+            &norm_path,
+            &raw_tail.content,
+            raw_tail.total_bytes,
+            raw_tail.read_bytes,
+            raw_tail.truncated,
+            raw_tail.is_empty,
+            raw_tail.line_count,
+            timestamp_utc,
+        );
+        let snap = id
+            .as_ref()
+            .and_then(|sid| log_store.get_snapshot(sid, timestamp_utc));
+        let expires = snap.map(|s| s.expires_at_utc);
+        let red_count = snap.map(|s| s.redaction_count);
+        let src_ts = snap.map(|s| s.timestamp_utc);
+        let exc_bytes = snap.map(|s| s.sanitized_excerpt_bytes);
+        let exc_lines = snap.map(|s| s.sanitized_excerpt_lines);
+        let exc_trunc = snap.map(|s| s.excerpt_truncated);
+        (
+            id, status, expires, red_count, src_ts, exc_bytes, exc_lines, exc_trunc,
+        )
+    };
+
+    Ok(RemoteLogTailResponse {
+        host_id: req.host_id,
+        session_id: req.session_id,
+        generation: req.generation,
+        path: norm_path,
+        content: raw_tail.content,
+        total_bytes: raw_tail.total_bytes,
+        read_bytes: raw_tail.read_bytes,
+        truncated: raw_tail.truncated,
+        is_empty: raw_tail.is_empty,
+        line_count: raw_tail.line_count,
+        timestamp_utc,
+        snapshot_id,
+        snapshot_status,
+        expires_at_utc,
+        redaction_count,
+        source_timestamp_utc,
+        sanitized_excerpt_bytes,
+        sanitized_excerpt_lines,
+        excerpt_truncated,
+        follow: None,
+        end_offset: None,
+    })
+}
+
+#[tauri::command]
+pub async fn read_remote_log_tail(
+    state: State<'_, AppState>,
+    req: RemoteLogTailRequest,
+) -> Result<RemoteLogTailResponse, String> {
+    read_remote_log_tail_impl(&state, req).await
+}
+
+#[tauri::command]
 pub fn prepare_sftp_create_file(
     state: State<'_, AppState>,
     req: SftpPathRequest,
@@ -3733,76 +4913,147 @@ pub fn prepare_sftp_delete(
 }
 
 #[tauri::command]
-pub fn prepare_sftp_write_text(
+pub async fn prepare_sftp_write_text(
     state: State<'_, AppState>,
     req: SftpWriteTextRequest,
 ) -> Result<DemoEvaluationResponse, String> {
+    prepare_sftp_write_text_impl(&state, req).await
+}
+
+pub(crate) async fn prepare_sftp_write_text_impl(
+    state: &AppState,
+    req: SftpWriteTextRequest,
+) -> Result<DemoEvaluationResponse, String> {
     validate_sftp_identifier(&req.session_id, MAX_SFTP_SESSION_ID_BYTES, "SFTP 会话标识")?;
-    let session_id = req.session_id;
-    let path = req.path;
-    let content = req.content;
-    if content.len() as u64 > crate::session::sftp::MAX_PREVIEW_BYTES {
-        return Err(format!(
-            "文本内容大小超过 {} 字节上限",
-            crate::session::sftp::MAX_PREVIEW_BYTES
-        ));
-    }
-    if content.contains('\0') {
-        return Err("文本内容包含空字符 (NUL)，禁止写入".to_string());
-    }
-
-    let norm_path = crate::session::sftp::canonicalize_remote_path(&path)?;
-    let content_bytes = content.into_bytes();
-    let size_bytes = content_bytes.len() as u64;
-    let content_hash = hex::encode(sha2::Sha256::digest(&content_bytes));
-
-    let _session = state
+    validate_editor_text(&req.content)?;
+    let path = crate::session::sftp::canonicalize_remote_path(&req.path)?;
+    let session = state
         .sessions
-        .get_session(&session_id)
-        .ok_or_else(|| "未找到指定会话".to_string())?;
-
-    let session_gen = state.sessions.get_session_generation(&session_id);
-    if session_gen == 0 {
-        return Err("会话代次无效".to_string());
+        .get_session(&req.session_id)
+        .ok_or("未找到指定会话")?;
+    if session.status != SessionStatus::Connected {
+        return Err("请先连接主机再准备保存".into());
     }
-
-    let capability = Capability::SftpWriteText {
-        path: norm_path.clone(),
-        size_bytes,
-        content_hash: content_hash.clone(),
-    };
-    let summary = format!("SFTP 写入文本文件: {} ({} 字节)", norm_path, size_bytes);
-
-    let eval = prepare_sftp_proposal_internal(&state, &session_id, capability, summary)?;
-
-    let now = chrono::Utc::now().timestamp();
-    let ticket = crate::session::sftp::TextTicket {
-        ticket_id: generate_os_random_id("txt-ticket").map_err(|e| e.to_string())?,
-        proposal_id: ProposalId::new(&eval.proposal_id),
-        session_id: session_id.clone(),
-        session_generation: session_gen,
-        remote_path: norm_path,
-        size_bytes,
-        content: content_bytes,
-        content_hash,
-        created_at_utc: now,
-    };
-
-    if let Err(e) = state
+    state
         .sessions
         .sftp()
         .tickets()
-        .insert(crate::session::sftp::BackendTicket::Text(ticket), now)
-    {
-        state.broker.lock().unwrap().invalidate_pending_proposal(
-            &ProposalId::new(&eval.proposal_id),
-            &OperationDigest::from_hex(&eval.digest),
-            "ticket_insert_failed",
+        .try_prune_expired_before_text(chrono::Utc::now().timestamp())?;
+    let bytes = req.content.into_bytes();
+    if session.is_demo {
+        if req.revision_token.is_some() {
+            return Err("演示会话不接受原生文件版本".into());
+        }
+        return register_sftp_text_ticket(
+            state,
+            &session.host_id,
+            &req.session_id,
+            state.sessions.get_session_generation(&req.session_id),
+            path,
+            bytes,
+            None,
         );
-        return Err(e);
     }
+    let token = req
+        .revision_token
+        .ok_or("缺少原始文件版本，请通过文本窗口重新读取文件")?;
+    validate_sftp_identifier(&token, 160, "文本版本标识")?;
+    state
+        .sessions
+        .with_verified_sftp_text_revision(
+            &req.session_id,
+            &path,
+            &token,
+            crate::session::sftp::SFTP_CONTROL_TIMEOUT,
+            |record| {
+                let ctx = record.context().clone();
+                register_sftp_text_ticket(
+                    state,
+                    ctx.host_id(),
+                    ctx.session_id(),
+                    ctx.session_generation(),
+                    path.clone(),
+                    bytes,
+                    Some(crate::session::sftp::TextOriginalRevision::new(record)),
+                )
+            },
+        )
+        .await
+}
 
-    Ok(eval)
+fn register_sftp_text_ticket(
+    state: &AppState,
+    host_id: &str,
+    session_id: &str,
+    generation: u64,
+    path: String,
+    bytes: Vec<u8>,
+    original_revision: Option<crate::session::sftp::TextOriginalRevision>,
+) -> Result<DemoEvaluationResponse, String> {
+    if generation == 0 {
+        return Err("会话代次无效".into());
+    }
+    let size_bytes = bytes.len() as u64;
+    let content_hash = hex::encode(sha2::Sha256::digest(&bytes));
+    let capability = Capability::SftpWriteText {
+        path: path.clone(),
+        size_bytes,
+        content_hash: content_hash.clone(),
+    };
+    capability.validate().map_err(|e| e.to_string())?;
+    let mut broker = state
+        .broker
+        .try_lock()
+        .map_err(|_| "操作审查正忙，请稍后重试")?;
+    let now = broker.current_time();
+    let proposal = OperationProposal::new(
+        ProposalId::new(generate_os_random_id("prop-sftp").map_err(|e| e.to_string())?),
+        ProposalOrigin::UserManual,
+        HostId::new(host_id),
+        SessionId::new(session_id),
+        generation,
+        broker.policy().revision,
+        capability.clone(),
+        format!("SFTP 写入文本文件: {} ({} 字节)", path, size_bytes),
+        now,
+        now + broker.policy().max_proposal_validity_secs,
+    )
+    .map_err(|e| e.to_string())?;
+    let ticket = crate::session::sftp::TextTicket {
+        ticket_id: generate_os_random_id("txt-ticket").map_err(|e| e.to_string())?,
+        proposal_id: proposal.id.clone(),
+        session_id: session_id.into(),
+        session_generation: generation,
+        remote_path: path,
+        content: bytes,
+        size_bytes,
+        content_hash,
+        created_at_utc: chrono::Utc::now().timestamp(),
+        original_revision,
+    };
+    state
+        .sessions
+        .sftp()
+        .tickets()
+        .insert_text_with(ticket, || {
+            broker
+                .store_pending_proposal(proposal.clone())
+                .map_err(|e| e.to_string())?;
+            let eval = broker.evaluate_proposal(&proposal);
+            Ok(DemoEvaluationResponse {
+                proposal_id: proposal.id.to_string(),
+                digest: proposal.digest.to_string(),
+                host_id: host_id.into(),
+                session_id: session_id.into(),
+                capability: capability.display_name().into(),
+                command: proposal.exact_command.clone(),
+                risk_level: proposal.risk_level.as_str().into(),
+                permitted: eval.permitted,
+                reason: eval.reason,
+                policy_mode: policy_mode_to_string(broker.policy().mode),
+                expires_at_utc: proposal.expires_at_utc,
+            })
+        })
 }
 
 #[tauri::command]
@@ -4138,17 +5389,69 @@ pub async fn start_port_forward(
     state: State<'_, AppState>,
     rule: PortForwardRule,
 ) -> Result<PortForwardRule, String> {
-    state.sessions.start_port_forward(rule).await
+    port_forward_persistence::start_transient_port_forward_impl(&state, rule).await
 }
 
 #[tauri::command]
-pub fn pause_port_forward(state: State<'_, AppState>, rule_id: String) -> Result<bool, String> {
-    state.sessions.pause_port_forward(&rule_id)
+pub async fn pause_port_forward(
+    state: State<'_, AppState>,
+    rule_id: String,
+) -> Result<bool, String> {
+    port_forward_persistence::pause_transient_port_forward_impl(&state, rule_id).await
 }
 
 #[tauri::command]
-pub fn delete_port_forward(state: State<'_, AppState>, rule_id: String) -> Result<bool, String> {
-    state.sessions.delete_port_forward(&rule_id)
+pub async fn delete_port_forward(
+    state: State<'_, AppState>,
+    rule_id: String,
+) -> Result<bool, String> {
+    port_forward_persistence::delete_transient_port_forward_impl(&state, rule_id).await
+}
+
+#[tauri::command]
+pub async fn list_saved_port_forwards(
+    state: State<'_, AppState>,
+) -> Result<port_forward_persistence::SavedPortForwardsSnapshot, String> {
+    port_forward_persistence::list_saved_port_forwards_impl(&state).await
+}
+
+#[tauri::command]
+pub async fn reload_saved_port_forwards(
+    state: State<'_, AppState>,
+) -> Result<port_forward_persistence::SavedPortForwardsSnapshot, String> {
+    port_forward_persistence::reload_saved_port_forwards_impl(&state).await
+}
+
+#[tauri::command]
+pub async fn save_port_forward_definition(
+    state: State<'_, AppState>,
+    definition: crate::session::port_forward_store::PersistedPortForward,
+) -> Result<crate::session::port_forward_store::PersistedPortForward, String> {
+    port_forward_persistence::save_port_forward_definition_impl(&state, definition).await
+}
+
+#[tauri::command]
+pub async fn start_saved_port_forward(
+    state: State<'_, AppState>,
+    req: port_forward_persistence::StartSavedPortForwardRequest,
+) -> Result<PortForwardRule, String> {
+    port_forward_persistence::start_saved_port_forward_impl(&state, req).await
+}
+
+#[tauri::command]
+pub async fn stop_saved_port_forward(
+    state: State<'_, AppState>,
+    rule_id: String,
+) -> Result<bool, String> {
+    port_forward_persistence::stop_saved_port_forward_impl(&state, rule_id).await
+}
+
+#[tauri::command]
+pub async fn delete_saved_port_forward(
+    state: State<'_, AppState>,
+    rule_id: String,
+) -> Result<bool, String> {
+    port_forward_persistence::delete_saved_port_forward_impl(&state, rule_id).await
 }
 
 // ---------------------------------------------------------------------------
@@ -4679,12 +5982,127 @@ pub fn save_workspace_layout(
     state: State<'_, AppState>,
     layout: crate::settings::layout::WorkspaceLayout,
 ) -> Result<crate::settings::layout::WorkspaceLayout, String> {
+    save_workspace_layout_impl(&state, layout)
+}
+
+pub fn save_workspace_layout_impl(
+    state: &AppState,
+    layout: crate::settings::layout::WorkspaceLayout,
+) -> Result<crate::settings::layout::WorkspaceLayout, String> {
     let mut store = state
         .layout
         .lock()
         .map_err(|_| "internal_concurrency_error".to_string())?;
     let now = chrono::Utc::now().timestamp();
-    Ok(store.save(layout, now))
+    store.save(layout, now)
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct SwitchWorkspaceRequest {
+    #[serde(alias = "targetId")]
+    pub target_id: String,
+    #[serde(alias = "currentLayout")]
+    pub current_layout: crate::settings::layout::WorkspaceLayout,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct CreateWorkspaceRequest {
+    pub name: String,
+    #[serde(alias = "currentLayout")]
+    pub current_layout: crate::settings::layout::WorkspaceLayout,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct RenameWorkspaceRequest {
+    #[serde(alias = "workspaceId")]
+    pub workspace_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct DeleteWorkspaceRequest {
+    #[serde(alias = "workspaceId")]
+    pub workspace_id: String,
+}
+
+fn workspace_now(
+    state: &AppState,
+) -> Result<std::sync::MutexGuard<'_, crate::settings::layout::LayoutStore>, String> {
+    state
+        .layout
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())
+}
+
+#[tauri::command]
+pub fn get_workspace_catalog(
+    state: State<'_, AppState>,
+) -> Result<crate::settings::workspaces::WorkspaceCatalogView, String> {
+    let layout = workspace_now(&state)?;
+    crate::settings::workspaces::catalog_view(&state.storage, &layout.get())
+}
+
+#[tauri::command]
+pub fn switch_workspace(
+    state: State<'_, AppState>,
+    req: SwitchWorkspaceRequest,
+) -> Result<crate::settings::workspaces::WorkspaceSwitchOutcome, String> {
+    let mut layout = workspace_now(&state)?;
+    let now = chrono::Utc::now().timestamp();
+    crate::settings::workspaces::switch_workspace(
+        &state.storage,
+        &mut layout,
+        &req.target_id,
+        req.current_layout,
+        now,
+    )
+}
+
+#[tauri::command]
+pub fn create_workspace(
+    state: State<'_, AppState>,
+    req: CreateWorkspaceRequest,
+) -> Result<crate::settings::workspaces::WorkspaceSwitchOutcome, String> {
+    let mut layout = workspace_now(&state)?;
+    let now = chrono::Utc::now().timestamp();
+    crate::settings::workspaces::create_workspace(
+        &state.storage,
+        &mut layout,
+        &req.name,
+        req.current_layout,
+        now,
+    )
+}
+
+#[tauri::command]
+pub fn rename_workspace(
+    state: State<'_, AppState>,
+    req: RenameWorkspaceRequest,
+) -> Result<crate::settings::workspaces::WorkspaceCatalogView, String> {
+    let layout = workspace_now(&state)?;
+    let now = chrono::Utc::now().timestamp();
+    crate::settings::workspaces::rename_workspace(
+        &state.storage,
+        &layout.get(),
+        &req.workspace_id,
+        &req.name,
+        now,
+    )
+}
+
+#[tauri::command]
+pub fn delete_workspace(
+    state: State<'_, AppState>,
+    req: DeleteWorkspaceRequest,
+) -> Result<crate::settings::workspaces::WorkspaceCatalogView, String> {
+    let layout = workspace_now(&state)?;
+    let now = chrono::Utc::now().timestamp();
+    crate::settings::workspaces::delete_workspace(
+        &state.storage,
+        &layout.get(),
+        &req.workspace_id,
+        now,
+    )
 }
 
 #[tauri::command]
@@ -4902,6 +6320,17 @@ pub async fn send_ai_chat_message_with_sink(
     .await
 }
 
+#[cfg(test)]
+pub static TEST_PRE_CONSUME_HOOK: std::sync::RwLock<
+    Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+> = std::sync::RwLock::new(None);
+
+#[cfg(test)]
+pub fn set_test_pre_consume_hook(hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+    let mut guard = TEST_PRE_CONSUME_HOOK.write().unwrap();
+    *guard = hook;
+}
+
 pub async fn send_ai_chat_message_with_runner<F, Fut>(
     _sink: &dyn crate::assistant::streaming::AiEventSink,
     state: &AppState,
@@ -4914,7 +6343,40 @@ where
 {
     let now = chrono::Utc::now().timestamp();
 
-    // 1. Handle explicit demo mode
+    // 1. Fail closed immediately on explicit log field presence before demo or fallback branches
+    let has_log_fields = request.log_snapshot_id.is_some() || request.log_approval_token.is_some();
+    if has_log_fields {
+        if request.is_demo {
+            return Err("演示模式不支持挂载真实远端日志快照".to_string());
+        }
+        match (&request.log_snapshot_id, &request.log_approval_token) {
+            (Some(s), Some(a)) => {
+                if s.trim().is_empty() || a.trim().is_empty() {
+                    return Err("日志快照标识或审批凭据不能为空".to_string());
+                }
+            }
+            _ => {
+                return Err("日志上下文缺少完整的快照标识或审批凭据".to_string());
+            }
+        }
+        if request
+            .host_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+            || request
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return Err("包含日志上下文的请求必须绑定真实活动会话与主机".to_string());
+        }
+    }
+
+    // 2. Handle explicit demo mode for regular chat without log fields
     if request.is_demo {
         let mut broker = state
             .broker
@@ -4927,7 +6389,7 @@ where
         return assistant.process_demo_prompt(&mut broker, request, now);
     }
 
-    // 2. Production AI mode: strictly validate host_id and session_id binding
+    // 3. Production AI mode: strictly validate host_id and session_id binding
     let host_id_opt = request
         .host_id
         .as_deref()
@@ -4942,10 +6404,32 @@ where
     let (is_conversation_only, host_id_str, session_id_str, snapshot_gen) =
         match (host_id_opt, session_id_opt) {
             (None, None) => (true, String::new(), String::new(), 0u64),
-            (Some(_), None) | (None, Some(_)) => {
-                return Err(
-                    "生产 AI 请求必须同时提供主机 ID 和会话 ID，或者均不提供进行纯对话".to_string(),
-                );
+            (None, Some(_)) => {
+                return Err("生产 AI 请求不能仅提供会话 ID 而缺少主机 ID".to_string());
+            }
+            (Some(hid), None) => {
+                if hid.len() > 64
+                    || !hid
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    return Err("invalid_host_id".to_string());
+                }
+                let hosts = state
+                    .hosts
+                    .lock()
+                    .map_err(|_| "internal_concurrency_error".to_string())?;
+                match hosts.get(hid) {
+                    Some(host) => {
+                        if host.is_demo {
+                            return Err("生产 AI 请求不能绑定演示主机".to_string());
+                        }
+                    }
+                    None => {
+                        return Err("未找到指定主机".to_string());
+                    }
+                }
+                (true, hid.to_string(), String::new(), 0u64)
             }
             (Some(hid), Some(sid)) => {
                 if hid.len() > 64
@@ -4962,6 +6446,16 @@ where
                 {
                     return Err("invalid_session_id".to_string());
                 }
+
+                let hosts = state
+                    .hosts
+                    .lock()
+                    .map_err(|_| "internal_concurrency_error".to_string())?;
+                let host = hosts.get(hid).ok_or_else(|| "未找到指定主机".to_string())?;
+                if host.is_demo {
+                    return Err("生产 AI 请求不能绑定演示主机".to_string());
+                }
+                drop(hosts);
 
                 let session = state
                     .sessions
@@ -4986,8 +6480,8 @@ where
             }
         };
 
-    // 3. Resolve selected or default provider configuration and secret key
-    let (provider_config, api_key_opt) = {
+    // 4. Resolve selected or default provider configuration
+    let (mut provider_config, mut api_key_opt) = {
         let settings = state
             .settings
             .lock()
@@ -5008,11 +6502,7 @@ where
         (provider, key)
     };
 
-    // 4. Fetch the real terminal tail if requested (disabled/rejected for conversation-only)
-    //
-    // Sourced from the session's bounded output ring, i.e. the bytes the PTY
-    // actually produced for the current generation. Falls back to nothing rather
-    // than to a reconstruction, so an empty excerpt means "no real output yet".
+    // 5. Fetch the real terminal tail if requested (disabled/rejected for conversation-only)
     let owned_terminal_text: Option<String> =
         if !is_conversation_only && request.include_terminal_buffer {
             let max_lines = crate::assistant::context::MAX_SNIPPET_LINES;
@@ -5025,34 +6515,177 @@ where
             None
         };
 
-    // 5. Assemble and redact context (conversation-only strips terminal buffer and IDs)
-    let mut modified_request = request.clone();
-    if is_conversation_only {
-        modified_request.include_terminal_buffer = false;
-        modified_request.host_id = None;
-        modified_request.session_id = None;
-    }
-    let assembled = crate::assistant::context::assemble_and_redact_context(
-        &modified_request,
-        owned_terminal_text.as_deref(),
-        None,
-    )?;
-
     // 6. Request and conversation IDs
     let request_id = request
         .request_id
         .clone()
         .unwrap_or_else(|| format!("req-{}", uuid::Uuid::new_v4()));
-    let conversation_id = request
-        .conversation_id
-        .clone()
-        .unwrap_or_else(|| format!("conv-{}", uuid::Uuid::new_v4()));
 
-    // 7. Execute streaming completion via runner seam
+    let conversation_id = match request.conversation_id.as_deref() {
+        Some(cid) if !cid.trim().is_empty() => {
+            let cid_trimmed = cid.trim();
+            let assistant = state
+                .assistant
+                .lock()
+                .map_err(|_| "internal_concurrency_error".to_string())?;
+            match assistant.conversations().get(cid_trimmed) {
+                Some(existing) => {
+                    if existing.host_id != host_id_str {
+                        return Err(format!(
+                            "对话所属主机 ({}) 与目标主机 ({}) 不匹配",
+                            existing.host_id, host_id_str
+                        ));
+                    }
+                    cid_trimmed.to_string()
+                }
+                None => {
+                    return Err("未找到指定会话".to_string());
+                }
+            }
+        }
+        _ => {
+            let mut assistant = state
+                .assistant
+                .lock()
+                .map_err(|_| "internal_concurrency_error".to_string())?;
+            assistant.conversations_mut().create(&host_id_str, now).id
+        }
+    };
+
+    // 7. Resolve prompt to dispatch: either approved body with defense-in-depth redaction,
+    // or newly assembled standard prompt
+    let prompt_to_dispatch = if has_log_fields {
+        #[cfg(test)]
+        {
+            let hook = {
+                let guard = TEST_PRE_CONSUME_HOOK.read().unwrap();
+                guard.clone()
+            };
+            if let Some(h) = hook {
+                h();
+            }
+        }
+
+        // Selected-log consume/dispatch linearization point:
+        // Acquire log_context Mutex as the authoritative consume lock.
+        // Then re-verify host, session/generation, and settings fingerprint after all blocking steps.
+        let mut log_store = state
+            .log_context
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+
+        // Re-verify host existence and non-demo ownership after blocking steps
+        {
+            let hosts = state
+                .hosts
+                .lock()
+                .map_err(|_| "internal_concurrency_error".to_string())?;
+            let h = hosts
+                .get(&host_id_str)
+                .ok_or_else(|| "未找到指定主机".to_string())?;
+            if h.is_demo {
+                return Err("生产 AI 请求不能绑定演示主机".to_string());
+            }
+        }
+
+        // Re-verify session live status and generation after blocking steps
+        let current_gen = state.sessions.get_session_generation(&session_id_str);
+        if current_gen == 0 || current_gen != snapshot_gen {
+            return Err("会话代次已失效，请重新建立连接".to_string());
+        }
+        let session = state
+            .sessions
+            .get_session(&session_id_str)
+            .ok_or_else(|| "未找到指定会话".to_string())?;
+        if session.status != SessionStatus::Connected {
+            return Err("会话未处于已连接状态".to_string());
+        }
+        if session.is_demo {
+            return Err("生产 AI 请求不能绑定演示会话".to_string());
+        }
+
+        // Re-verify settings and authoritative config fingerprint at consume boundary
+        let (verified_provider, verified_key, verified_fingerprint) = {
+            let settings = state
+                .settings
+                .lock()
+                .map_err(|_| "internal_concurrency_error".to_string())?;
+            let pid = match request.provider_id.as_ref() {
+                Some(id) if !id.trim().is_empty() => id.clone(),
+                _ => {
+                    let settings_snapshot = settings.get_settings();
+                    match settings_snapshot.default_ai_provider_id.as_ref() {
+                        Some(id) if !id.trim().is_empty() => id.clone(),
+                        _ => "deepseek".to_string(),
+                    }
+                }
+            };
+            let (provider, key, _canonical) = settings.get_verified_provider_and_key(&pid)?;
+            let fp = crate::assistant::log_context::compute_provider_config_fingerprint(&provider);
+            (provider, key, fp)
+        };
+        provider_config = verified_provider;
+        api_key_opt = verified_key;
+        let config_fingerprint = verified_fingerprint;
+
+        use sha2::Digest;
+        let draft_digest = hex::encode(sha2::Sha256::digest(request.prompt.trim().as_bytes()));
+        let req_conv_id = request.conversation_id.as_deref().unwrap_or("").trim();
+        let log_snap_id = request.log_snapshot_id.as_deref().unwrap_or("").trim();
+        let log_app_token = request.log_approval_token.as_deref().unwrap_or("").trim();
+
+        let dispatch_now = chrono::Utc::now().timestamp();
+
+        let approved_body = log_store.consume_approval(
+            log_app_token,
+            log_snap_id,
+            &host_id_str,
+            &session_id_str,
+            current_gen,
+            &draft_digest,
+            request.include_terminal_buffer,
+            req_conv_id,
+            &provider_config.id,
+            &config_fingerprint,
+            dispatch_now,
+        )?;
+        drop(log_store);
+
+        // Mandatory final defense-in-depth redaction and capping
+        let final_defense = crate::security::redaction::redact_and_limit_context(
+            None,
+            &approved_body,
+            crate::security::redaction::DEFAULT_MAX_TOTAL_BYTES,
+            500,
+        );
+        if final_defense.clean_text != approved_body {
+            return Err("最终安全审查检测到内容变动，为保证安全请重新审查并确认".to_string());
+        }
+        approved_body
+    } else {
+        let mut modified_request = request.clone();
+        if is_conversation_only {
+            modified_request.include_terminal_buffer = false;
+            modified_request.session_id = None;
+            if host_id_str.is_empty() {
+                modified_request.host_id = None;
+            } else {
+                modified_request.host_id = Some(host_id_str.clone());
+            }
+        }
+        let assembled = crate::assistant::context::assemble_and_redact_context(
+            &modified_request,
+            owned_terminal_text.as_deref(),
+            None,
+        )?;
+        assembled.final_prompt
+    };
+
+    // 8. Execute streaming completion via runner seam
     let full_assistant_text = stream_runner(
         &provider_config,
         api_key_opt.as_deref(),
-        &assembled.final_prompt,
+        &prompt_to_dispatch,
         &request_id,
         &conversation_id,
     )
@@ -5119,7 +6752,7 @@ where
             None,
             proposed_op,
             now,
-        )
+        )?
     };
 
     Ok(assistant_msg)
@@ -9100,6 +10733,8 @@ mod tests {
             include_terminal_buffer: true, // conversation-only must ignore this!
             include_nginx_log: false,
             custom_context: vec![],
+            log_snapshot_id: None,
+            log_approval_token: None,
         };
 
         // Simulate an LLM attempting to propose an operation in a pure conversation context
@@ -9146,6 +10781,8 @@ mod tests {
             include_terminal_buffer: false,
             include_nginx_log: false,
             custom_context: vec![],
+            log_snapshot_id: None,
+            log_approval_token: None,
         };
 
         let res1 = send_ai_chat_message_with_runner(
@@ -9156,7 +10793,7 @@ mod tests {
         )
         .await;
         assert!(res1.is_err());
-        assert!(res1.unwrap_err().contains("必须同时提供主机 ID 和会话 ID"));
+        assert!(res1.unwrap_err().contains("未找到指定主机"));
 
         // Session ID provided, but host ID missing
         let req2 = AiChatRequest {
@@ -9170,6 +10807,8 @@ mod tests {
             include_terminal_buffer: false,
             include_nginx_log: false,
             custom_context: vec![],
+            log_snapshot_id: None,
+            log_approval_token: None,
         };
 
         let res2 = send_ai_chat_message_with_runner(
@@ -9180,7 +10819,388 @@ mod tests {
         )
         .await;
         assert!(res2.is_err());
-        assert!(res2.unwrap_err().contains("必须同时提供主机 ID 和会话 ID"));
+        assert!(res2.unwrap_err().contains("不能仅提供会话 ID"));
+    }
+
+    #[tokio::test]
+    async fn test_host_only_chat_persistence_under_correct_host() {
+        let sink = crate::assistant::streaming::MockAiEventSink::new();
+        let temp_dir =
+            std::env::temp_dir().join(format!("shellaxon_host_chat_{}", uuid::Uuid::new_v4()));
+        let storage = StorageManager::new(&temp_dir);
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::try_new(secrets, Some(storage)).expect("state");
+        let now = 1700000000;
+
+        let host = HostProfile {
+            id: "host-prod-real".to_string(),
+            name: "Host Prod Real".to_string(),
+            host: "10.0.0.1".to_string(),
+            port: 22,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "root".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            key_path: None,
+            group: "Production".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 10,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state.hosts.lock().unwrap().save(host, now).unwrap();
+
+        let req = AiChatRequest {
+            prompt: "What services are standard on this system?".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some("host-prod-real".to_string()),
+            session_id: None, // Host-only disconnected pure chat!
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: None,
+            log_approval_token: None,
+        };
+
+        let msg = send_ai_chat_message_with_runner(
+            &sink,
+            &state,
+            req,
+            |_config, _key, prompt, _req_id, _conv_id| {
+                assert!(prompt.contains("【关联目标主机】: host-prod-real"));
+                async move { Ok("Standard services are sshd, systemd, etc.".to_string()) }
+            },
+        )
+        .await
+        .expect("host-only ai chat succeeded");
+
+        assert_eq!(msg.role, "assistant");
+        assert!(msg.content.contains("Standard services"));
+
+        // Verify conversation is persisted under host-prod-real, NOT empty string ""
+        let assistant = state.assistant.lock().unwrap();
+        let host_convs = assistant.conversations().list(Some("host-prod-real"));
+        assert_eq!(host_convs.len(), 1);
+        assert_eq!(host_convs[0].host_id, "host-prod-real");
+        assert_eq!(host_convs[0].message_count, 2);
+
+        // Verify no conversation was created under empty host ID
+        let empty_convs = assistant.conversations().list(Some(""));
+        assert_eq!(empty_convs.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_production_ai_chat_rejects_demo_host_profile() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let sink = crate::assistant::streaming::MockAiEventSink::new();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = 1700000000;
+
+        let demo_host = HostProfile {
+            id: "host-demo-test".to_string(),
+            name: "Host Demo Test".to_string(),
+            host: "10.0.0.99".to_string(),
+            port: 22,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "root".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            key_path: None,
+            group: "Demo".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: true,
+            latency_ms: 5,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state.hosts.lock().unwrap().save(demo_host, now).unwrap();
+
+        let provider_invoked = Arc::new(AtomicBool::new(false));
+        let provider_invoked_clone = provider_invoked.clone();
+
+        // Production request (is_demo: false) targeting a demo host profile
+        let req = AiChatRequest {
+            prompt: "What is this server?".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some("host-demo-test".to_string()),
+            session_id: None,
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: None,
+            log_approval_token: None,
+        };
+
+        let res = send_ai_chat_message_with_runner(
+            &sink,
+            &state,
+            req,
+            |_config, _key, _prompt, _req_id, _conv_id| {
+                let invoked = provider_invoked_clone.clone();
+                async move {
+                    invoked.store(true, Ordering::SeqCst);
+                    Ok("Should never be called".to_string())
+                }
+            },
+        )
+        .await;
+
+        assert!(res.is_err());
+        let err_msg = res.unwrap_err();
+        assert!(
+            err_msg.contains("不能绑定演示主机"),
+            "Unexpected error: {err_msg}"
+        );
+        assert!(
+            !provider_invoked.load(Ordering::SeqCst),
+            "Provider mock was invoked for demo host in production chat!"
+        );
+
+        // Invariant: no conversation was created or mutated
+        let assistant = state.assistant.lock().unwrap();
+        assert_eq!(
+            assistant.conversations().list(Some("host-demo-test")).len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wrong_host_conversation_id_rejected_before_provider_mock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let sink = crate::assistant::streaming::MockAiEventSink::new();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = 1700000000;
+
+        // Save two distinct hosts
+        for hid in ["host-alpha", "host-beta"] {
+            let host = HostProfile {
+                id: hid.to_string(),
+                name: hid.to_string(),
+                host: "10.0.0.2".to_string(),
+                port: 22,
+                protocol: crate::hosts::model::HostProtocol::Ssh,
+                username: "root".to_string(),
+                auth_method: crate::hosts::model::AuthMethod::Password,
+                key_path: None,
+                group: "Group".to_string(),
+                os: "Linux".to_string(),
+                notes: "".to_string(),
+                is_favorite: false,
+                is_demo: false,
+                latency_ms: 10,
+                created_at_utc: now,
+                updated_at_utc: now,
+            };
+            state.hosts.lock().unwrap().save(host, now).unwrap();
+        }
+
+        // Create a conversation explicitly belonging to host-alpha
+        let conv_alpha_id = {
+            let mut assistant = state.assistant.lock().unwrap();
+            assistant.conversations_mut().create("host-alpha", now).id
+        };
+
+        let provider_invoked = Arc::new(AtomicBool::new(false));
+        let provider_invoked_clone = provider_invoked.clone();
+
+        // Attempt to send a chat for host-beta while supplying host-alpha's conversation ID
+        let req = AiChatRequest {
+            prompt: "Cross-host contamination attempt".to_string(),
+            conversation_id: Some(conv_alpha_id.clone()),
+            request_id: None,
+            host_id: Some("host-beta".to_string()),
+            session_id: None,
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: None,
+            log_approval_token: None,
+        };
+
+        let res = send_ai_chat_message_with_runner(
+            &sink,
+            &state,
+            req,
+            |_config, _key, _prompt, _req_id, _conv_id| {
+                let invoked = provider_invoked_clone.clone();
+                async move {
+                    invoked.store(true, Ordering::SeqCst);
+                    Ok("Should never be called".to_string())
+                }
+            },
+        )
+        .await;
+
+        // Explicit error returned
+        assert!(res.is_err());
+        let err_msg = res.unwrap_err();
+        assert!(err_msg.contains("不匹配"), "Unexpected error: {err_msg}");
+
+        // Invariant: Provider mock MUST NOT be invoked
+        assert!(
+            !provider_invoked.load(Ordering::SeqCst),
+            "Provider mock was invoked despite foreign conversation ID!"
+        );
+
+        // Invariant: No persisted cross-host mutation
+        let assistant = state.assistant.lock().unwrap();
+        let conv_alpha = assistant.conversations().get(&conv_alpha_id).unwrap();
+        assert_eq!(conv_alpha.messages.len(), 0);
+        let beta_convs = assistant.conversations().list(Some("host-beta"));
+        assert_eq!(beta_convs.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_unknown_conversation_id_rejected_before_provider_mock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let sink = crate::assistant::streaming::MockAiEventSink::new();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = 1700000000;
+
+        let host = HostProfile {
+            id: "host-single".to_string(),
+            name: "host-single".to_string(),
+            host: "10.0.0.3".to_string(),
+            port: 22,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "root".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            key_path: None,
+            group: "Group".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 10,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state.hosts.lock().unwrap().save(host, now).unwrap();
+
+        let provider_invoked = Arc::new(AtomicBool::new(false));
+        let provider_invoked_clone = provider_invoked.clone();
+
+        let req = AiChatRequest {
+            prompt: "Message with non-existent conversation ID".to_string(),
+            conversation_id: Some("conv-does-not-exist-999".to_string()),
+            request_id: None,
+            host_id: Some("host-single".to_string()),
+            session_id: None,
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: None,
+            log_approval_token: None,
+        };
+
+        let res = send_ai_chat_message_with_runner(
+            &sink,
+            &state,
+            req,
+            |_config, _key, _prompt, _req_id, _conv_id| {
+                let invoked = provider_invoked_clone.clone();
+                async move {
+                    invoked.store(true, Ordering::SeqCst);
+                    Ok("Should never be called".to_string())
+                }
+            },
+        )
+        .await;
+
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("未找到指定会话"));
+        assert!(
+            !provider_invoked.load(Ordering::SeqCst),
+            "Provider mock was invoked despite unknown conversation ID!"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_host_only_pure_chat_lacks_terminal_context_and_proposals() {
+        let sink = crate::assistant::streaming::MockAiEventSink::new();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = 1700000000;
+
+        let host = HostProfile {
+            id: "host-pure-test".to_string(),
+            name: "host-pure-test".to_string(),
+            host: "10.0.0.4".to_string(),
+            port: 22,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "root".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            key_path: None,
+            group: "Group".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 10,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state.hosts.lock().unwrap().save(host, now).unwrap();
+
+        let req = AiChatRequest {
+            prompt: "Pure chat test without terminal or proposals".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some("host-pure-test".to_string()),
+            session_id: None,
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: true, // Must be ignored / stripped!
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: None,
+            log_approval_token: None,
+        };
+
+        let fake_ai_output = "Pure chat reply.\n```shellaxon-proposal\n{\"capability_type\":\"process_terminate\",\"target\":\"4321\",\"summary\":\"Kill process\"}\n```\nAll clear.";
+
+        let msg = send_ai_chat_message_with_runner(
+            &sink,
+            &state,
+            req,
+            |_config, _key, prompt, _req_id, _conv_id| {
+                // Must NOT contain terminal excerpt
+                assert!(!prompt.contains("终端活动历史片断"));
+                let output = fake_ai_output.to_string();
+                async move { Ok(output) }
+            },
+        )
+        .await
+        .expect("ai message succeeded");
+
+        // Envelope must be stripped
+        assert!(!msg.content.contains("shellaxon-proposal"));
+        assert!(!msg.content.contains("process_terminate"));
+        assert!(msg.content.contains("Pure chat reply."));
+        assert!(msg.proposed_operation.is_none());
+
+        // Broker pending proposals count must remain 0
+        let broker = state.broker.lock().unwrap();
+        assert_eq!(broker.pending_proposals_count(), 0);
     }
 
     #[tokio::test]
@@ -9247,6 +11267,8 @@ mod tests {
             include_terminal_buffer: false,
             include_nginx_log: false,
             custom_context: vec![],
+            log_snapshot_id: None,
+            log_approval_token: None,
         };
 
         let fake_ai_output = "I will restart the container.\n```shellaxon-proposal\n{\"capability_type\":\"docker_restart\",\"target\":\"1a2b3c4d5e01\",\"summary\":\"Restart web\"}\n```\nDone.";
@@ -10134,6 +12156,7 @@ mod tests {
 
         let now = chrono::Utc::now().timestamp();
         let ticket = crate::session::sftp::TextTicket {
+            original_revision: None,
             ticket_id: generate_os_random_id("txt").unwrap(),
             proposal_id: ProposalId::new(&eval.proposal_id),
             session_id: DEMO_SESSION_ID.to_string(),
@@ -10199,6 +12222,7 @@ mod tests {
             .tickets()
             .insert(
                 crate::session::sftp::BackendTicket::Text(crate::session::sftp::TextTicket {
+                    original_revision: None,
                     ticket_id: "tampered-text".to_string(),
                     proposal_id: ProposalId::new(&eval.proposal_id),
                     session_id: DEMO_SESSION_ID.to_string(),
@@ -10240,4 +12264,3920 @@ mod tests {
             .iter()
             .any(|entry| entry.name == "hash-bound.txt"));
     }
+
+    #[tokio::test]
+    async fn test_read_remote_log_tail_impl_guards_and_boundaries() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("shellaxon_log_tail_{}", uuid::Uuid::new_v4()));
+        let storage = StorageManager::new(&temp_dir);
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::try_new(secrets, Some(storage)).expect("state");
+        let now = chrono::Utc::now().timestamp();
+
+        // 1. Missing session fails closed
+        let missing_req = RemoteLogTailRequest {
+            host_id: "host-missing".to_string(),
+            session_id: "sess-missing".to_string(),
+            generation: 1,
+            path: "/var/log/app.log".to_string(),
+            max_bytes: None,
+            since_offset: None,
+        };
+        let err_missing = read_remote_log_tail_impl(&state, missing_req)
+            .await
+            .unwrap_err();
+        assert!(err_missing.contains("未找到指定会话"));
+
+        // 2. Demo session fails closed for production log viewer
+        let demo_host = HostProfile {
+            id: DEMO_HOST_ID.to_string(),
+            name: "Demo Host".to_string(),
+            host: "demo.shellaxon.internal".to_string(),
+            port: 22,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "demo".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            key_path: None,
+            group: "Demo".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: true,
+            latency_ms: 1,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(demo_host.clone(), now)
+            .unwrap();
+        let demo_sess = state.sessions.connect_host(&demo_host, now).await;
+        assert!(demo_sess.is_demo);
+
+        let demo_req = RemoteLogTailRequest {
+            host_id: DEMO_HOST_ID.to_string(),
+            session_id: demo_sess.session_id.clone(),
+            generation: 1,
+            path: "/var/log/nginx/error.log".to_string(),
+            max_bytes: None,
+            since_offset: None,
+        };
+        let err_demo = read_remote_log_tail_impl(&state, demo_req)
+            .await
+            .unwrap_err();
+        assert!(err_demo.contains("Demo 会话不支持生产级远端日志查看"));
+
+        // 3. Setup a disconnected host/session
+        let disc_host_id = "test-log-disc-01".to_string();
+        let disc_host = HostProfile {
+            id: disc_host_id.clone(),
+            name: "Disc Host".to_string(),
+            host: "10.0.0.1".to_string(),
+            port: 22,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "root".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(disc_host.clone(), now)
+            .unwrap();
+        let disc_sess = state.sessions.connect_host(&disc_host, now).await;
+        let disc_sess_id = disc_sess.session_id.clone();
+        state
+            .sessions
+            .disconnect_session(&disc_sess_id, now + 1)
+            .await
+            .unwrap();
+
+        // 4. Host ID mismatch fails closed
+        let mismatch_req = RemoteLogTailRequest {
+            host_id: "other-host-id".to_string(),
+            session_id: disc_sess_id.clone(),
+            generation: 1,
+            path: "/var/log/app.log".to_string(),
+            max_bytes: None,
+            since_offset: None,
+        };
+        let err_mismatch = read_remote_log_tail_impl(&state, mismatch_req)
+            .await
+            .unwrap_err();
+        assert!(err_mismatch.contains("不匹配"));
+
+        // 5. Disconnected session fails closed
+        let disc_req = RemoteLogTailRequest {
+            host_id: disc_host_id.clone(),
+            session_id: disc_sess_id.clone(),
+            generation: 1,
+            path: "/var/log/app.log".to_string(),
+            max_bytes: None,
+            since_offset: None,
+        };
+        let err_disc = read_remote_log_tail_impl(&state, disc_req)
+            .await
+            .unwrap_err();
+        assert!(err_disc.contains("未连接活动 SSH 会话") || err_disc.contains("未处于连接状态"));
+
+        // 6. Path validation: relative path and directory traversal fail closed
+        let invalid_path_req = RemoteLogTailRequest {
+            host_id: disc_host_id.clone(),
+            session_id: disc_sess_id.clone(),
+            generation: 1,
+            path: "../etc/shadow".to_string(),
+            max_bytes: None,
+            since_offset: None,
+        };
+        let err_path = read_remote_log_tail_impl(&state, invalid_path_req)
+            .await
+            .unwrap_err();
+        assert!(err_path.contains("绝对路径") || err_path.contains("路径穿越"));
+    }
+
+    #[test]
+    fn test_validate_log_session_binding_pure_checks() {
+        // 1. Success case: fully matching connected real session
+        assert!(validate_log_session_binding(
+            "srv-01",
+            3,
+            "srv-01",
+            false,
+            &SessionStatus::Connected,
+            3,
+            Some(false),
+        )
+        .is_ok());
+
+        // 2. Host mismatch
+        let err_host = validate_log_session_binding(
+            "srv-01",
+            3,
+            "srv-02",
+            false,
+            &SessionStatus::Connected,
+            3,
+            Some(false),
+        )
+        .unwrap_err();
+        assert!(err_host.contains("不匹配"));
+
+        // 3. Demo session
+        let err_demo = validate_log_session_binding(
+            "srv-01",
+            3,
+            "srv-01",
+            true,
+            &SessionStatus::Connected,
+            3,
+            Some(false),
+        )
+        .unwrap_err();
+        assert!(err_demo.contains("Demo 会话不支持"));
+
+        // 4. Session status transitions: disconnected, error, connecting
+        let err_disc = validate_log_session_binding(
+            "srv-01",
+            3,
+            "srv-01",
+            false,
+            &SessionStatus::Disconnected,
+            3,
+            Some(false),
+        )
+        .unwrap_err();
+        assert!(err_disc.contains("未连接活动 SSH 会话"));
+
+        let err_err = validate_log_session_binding(
+            "srv-01",
+            3,
+            "srv-01",
+            false,
+            &SessionStatus::Error,
+            3,
+            Some(false),
+        )
+        .unwrap_err();
+        assert!(err_err.contains("未连接活动 SSH 会话"));
+
+        // 5. Generation mismatch (session was reconnected)
+        let err_gen = validate_log_session_binding(
+            "srv-01",
+            3,
+            "srv-01",
+            false,
+            &SessionStatus::Connected,
+            4,
+            Some(false),
+        )
+        .unwrap_err();
+        assert!(err_gen.contains("会话代次已失效"));
+
+        // 6. Handle disconnected
+        let err_handle = validate_log_session_binding(
+            "srv-01",
+            3,
+            "srv-01",
+            false,
+            &SessionStatus::Connected,
+            3,
+            Some(true),
+        )
+        .unwrap_err();
+        assert!(err_handle.contains("已断开连接"));
+    }
+
+    struct TestFixtureGuard {
+        dir: std::path::PathBuf,
+    }
+
+    impl TestFixtureGuard {
+        fn new(name: &str) -> Self {
+            let base = if let Ok(custom) = std::env::var("SHELLAXON_TEST_FIXTURES_DIR") {
+                let trimmed = custom.trim();
+                if !trimmed.is_empty() {
+                    let path = std::path::PathBuf::from(trimmed);
+                    std::fs::create_dir_all(&path)
+                        .expect("failed to create custom test fixtures root");
+                    path
+                } else {
+                    std::env::temp_dir()
+                }
+            } else {
+                std::env::temp_dir()
+            };
+            let dir = base.join(format!("layout_api_{}_{}", name, uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("failed to create test fixture directory");
+            Self { dir }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.dir
+        }
+    }
+
+    impl Drop for TestFixtureGuard {
+        fn drop(&mut self) {
+            if self.dir.is_dir() {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+    }
+
+    #[test]
+    fn test_save_workspace_layout_propagates_storage_error_and_preserves_confirmed_state() {
+        let fixture = TestFixtureGuard::new("persist");
+        let temp_dir = fixture.path();
+
+        let storage = StorageManager::new(temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::try_new(secret_store, Some(storage.clone())).expect("state");
+
+        // 1. Initial confirmed layout save succeeds
+        let initial_layout = crate::settings::layout::WorkspaceLayout {
+            host_panel_width: 280,
+            ai_panel_width: 360,
+            sftp_panel_height: 220,
+            open_host_ids: vec!["host-1".to_string()],
+            active_host_id: Some("host-1".to_string()),
+            ..crate::settings::layout::WorkspaceLayout::default()
+        };
+        let saved =
+            save_workspace_layout_impl(&state, initial_layout.clone()).expect("initial save");
+        assert_eq!(saved.host_panel_width, 280);
+        assert_eq!(state.layout.lock().unwrap().get(), saved);
+
+        let target_file = temp_dir.join(crate::settings::layout::LAYOUT_FILE);
+        assert!(target_file.exists());
+        let prior_bytes = std::fs::read(&target_file).expect("read prior bytes");
+
+        // 2. Block persistence with directory at tmp file path
+        let tmp_path = temp_dir.join(format!("{}.tmp", crate::settings::layout::LAYOUT_FILE));
+        std::fs::create_dir_all(&tmp_path).expect("create blocking tmp dir");
+
+        let failing_layout = crate::settings::layout::WorkspaceLayout {
+            host_panel_width: 480,
+            ai_panel_width: 520,
+            sftp_panel_height: 280,
+            open_host_ids: vec!["host-2".to_string()],
+            active_host_id: Some("host-2".to_string()),
+            ..crate::settings::layout::WorkspaceLayout::default()
+        };
+
+        // 3. Command boundary returns Err (not Ok)
+        let err_res = save_workspace_layout_impl(&state, failing_layout.clone());
+        assert!(
+            err_res.is_err(),
+            "command must return Err on storage write failure"
+        );
+        let err_msg = err_res.unwrap_err();
+        assert!(
+            err_msg.contains("Failed to create temporary file"),
+            "concise non-secret failure description expected, got: {}",
+            err_msg
+        );
+
+        // 4. Confirmed in-memory state and disk bytes remain untouched
+        assert_eq!(
+            state.layout.lock().unwrap().get(),
+            saved,
+            "in-memory state must not advance on persistence failure"
+        );
+        let bytes_after_fail = std::fs::read(&target_file).expect("read after fail");
+        assert_eq!(bytes_after_fail, prior_bytes);
+
+        // 5. Restore writability and retry succeeds
+        std::fs::remove_dir(&tmp_path).expect("remove blocking tmp directory");
+        let retried = save_workspace_layout_impl(&state, failing_layout).expect("retry succeeds");
+        assert_eq!(retried.host_panel_width, 480);
+        assert_eq!(retried.open_host_ids, vec!["host-2".to_string()]);
+        assert_eq!(state.layout.lock().unwrap().get(), retried);
+    }
+
+    #[test]
+    fn test_log_ai_context_read_mints_authoritative_snapshot_with_redaction() {
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = 1700000000;
+
+        let raw = "2026-10-13 10:00:00 [info] worker starting\npassword = 'DatabaseSecret999!'\n[error] upstream timed out\n";
+        let mut store = state.log_context.lock().unwrap();
+        let (snap_id_opt, status) = store.record_snapshot_if_eligible(
+            "host-prod-01",
+            "sess-01",
+            1,
+            "/var/log/app.log",
+            raw,
+            120,
+            120,
+            false,
+            false,
+            3,
+            now,
+        );
+
+        assert!(snap_id_opt.is_some());
+        assert_eq!(status.as_deref(), Some("ready"));
+        let snap_id = snap_id_opt.unwrap();
+        let snap = store.get_snapshot(&snap_id, now).unwrap();
+        assert_eq!(snap.canonical_path, "/var/log/app.log");
+        assert!(!snap.sanitized_excerpt.contains("DatabaseSecret999!"));
+        assert!(snap.sanitized_excerpt.contains("[REDACTED_SECRET]"));
+        assert!(snap.sanitized_excerpt.contains("upstream timed out"));
+    }
+
+    #[test]
+    fn test_log_ai_context_read_excludes_sensitive_file_no_snapshot() {
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = 1700000000;
+
+        let mut store = state.log_context.lock().unwrap();
+        let (snap_id_opt, status) = store.record_snapshot_if_eligible(
+            "host-prod-01",
+            "sess-01",
+            1,
+            "/etc/shadow",
+            "root:$6$rounds=656000$salt$hash:19000:0:99999:7:::\n",
+            50,
+            50,
+            false,
+            false,
+            1,
+            now,
+        );
+
+        assert!(snap_id_opt.is_none());
+        assert!(status.unwrap().contains("excluded"));
+        assert_eq!(store.snapshot_count(), 0);
+    }
+
+    #[test]
+    fn test_log_ai_context_read_empty_file_no_snapshot() {
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = 1700000000;
+
+        let mut store = state.log_context.lock().unwrap();
+        let (snap_id_opt, status) = store.record_snapshot_if_eligible(
+            "host-prod-01",
+            "sess-01",
+            1,
+            "/var/log/empty.log",
+            "   ",
+            0,
+            0,
+            false,
+            true,
+            0,
+            now,
+        );
+
+        assert!(snap_id_opt.is_none());
+        assert_eq!(status.as_deref(), Some("empty"));
+        assert_eq!(store.snapshot_count(), 0);
+    }
+
+    async fn setup_connected_test_host(
+        state: &AppState,
+        host_id: &str,
+        now: i64,
+    ) -> (
+        crate::session::model::SessionInfo,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (port, server_pubkey, _, _, _, _, shutdown) =
+            crate::session::transport::tests::start_test_ssh_server_custom(
+                "Pass123!",
+                Some(Arc::new(|_| {
+                    crate::session::transport::tests::TestExecResponse::default()
+                })),
+            )
+            .await;
+        let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
+        state
+            .secret_store()
+            .set_secret(&host_password_key(host_id), "Pass123!")
+            .unwrap();
+        state
+            .sessions
+            .insert_trusted_host_key_for_test("127.0.0.1", port, &fingerprint, "ssh-ed25519", now)
+            .unwrap();
+
+        let host = HostProfile {
+            id: host_id.to_string(),
+            name: "Test Server".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "admin".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            key_path: None,
+            group: "Production".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 10,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
+        let sess = state.sessions.connect_host(&host, now).await;
+        assert_eq!(sess.status, SessionStatus::Connected);
+        (sess, shutdown)
+    }
+
+    #[tokio::test]
+    async fn test_log_ai_context_preview_and_send_success_with_injected_runner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sink = crate::assistant::streaming::MockAiEventSink::new();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = chrono::Utc::now().timestamp();
+
+        let host_id = "srv-log-test".to_string();
+        let (sess, _shutdown) = setup_connected_test_host(&state, &host_id, now).await;
+
+        // Record eligible log snapshot
+        let snap_id = {
+            let mut store = state.log_context.lock().unwrap();
+            let (id_opt, _) = store.record_snapshot_if_eligible(
+                &host_id,
+                &sess.session_id,
+                sess.generation,
+                "/var/log/nginx/error.log",
+                "2026-10-13 connect() failed (111: Connection refused)\npassword = 'AdminPassword123!'",
+                75,
+                75,
+                false,
+                false,
+                2,
+                now,
+            );
+            id_opt.expect("snapshot recorded")
+        };
+
+        // 1. Preview AI context with log snapshot
+        let preview_req = AiContextPreviewRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            prompt: "分析此连接拒绝错误".to_string(),
+            include_terminal_buffer: false,
+            log_snapshot_id: Some(snap_id.clone()),
+            conversation_id: None,
+            provider_id: Some("ollama".to_string()),
+        };
+
+        let preview_res = preview_ai_context_impl(&state, preview_req).expect("preview succeeded");
+        assert_eq!(
+            preview_res.log_snapshot_id.as_deref(),
+            Some(snap_id.as_str())
+        );
+        assert!(preview_res.log_approval_token.is_some());
+        assert_eq!(
+            preview_res.log_path.as_deref(),
+            Some("/var/log/nginx/error.log")
+        );
+        assert!(preview_res
+            .redacted_text
+            .contains("【远端日志快照 (不可信诊断数据 · 路径: /var/log/nginx/error.log)】:"));
+        assert!(preview_res
+            .redacted_text
+            .contains("connect() failed (111: Connection refused)"));
+        assert!(!preview_res.redacted_text.contains("AdminPassword123!"));
+        assert!(preview_res.redacted_text.contains("[REDACTED_SECRET]"));
+
+        let approval_token = preview_res.log_approval_token.unwrap();
+        let preview_exact_text = preview_res.redacted_text.clone();
+
+        // 2. Dispatch chat with log snapshot + token
+        let runner_call_count = Arc::new(AtomicUsize::new(0));
+        let runner_count_clone = runner_call_count.clone();
+        let captured_prompt = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_prompt_clone = captured_prompt.clone();
+
+        let chat_req = AiChatRequest {
+            prompt: "分析此连接拒绝错误".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some(host_id.clone()),
+            session_id: Some(sess.session_id.clone()),
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: Some(snap_id.clone()),
+            log_approval_token: Some(approval_token),
+        };
+
+        let msg = send_ai_chat_message_with_runner(
+            &sink,
+            &state,
+            chat_req,
+            |_config, _key, prompt, _req_id, _conv_id| {
+                runner_count_clone.fetch_add(1, Ordering::SeqCst);
+                *captured_prompt_clone.lock().unwrap() = prompt.to_string();
+                async move {
+                    Ok("诊断建议：请检查上游服务端口监听状态。".to_string())
+                }
+            },
+        )
+        .await
+        .expect("chat dispatch succeeded");
+
+        assert_eq!(runner_call_count.load(Ordering::SeqCst), 1);
+        assert_eq!(msg.role, "assistant");
+        assert!(msg.content.contains("诊断建议"));
+        // Dispatch prompt must exactly match approved body
+        assert_eq!(*captured_prompt.lock().unwrap(), preview_exact_text);
+    }
+
+    #[tokio::test]
+    async fn test_log_ai_context_send_rejects_missing_or_invalid_approval_token_runner_zero() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sink = crate::assistant::streaming::MockAiEventSink::new();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = 1700000000;
+
+        let host_id = "srv-invalid-token".to_string();
+        let (sess, _shutdown) = setup_connected_test_host(&state, &host_id, now).await;
+
+        let runner_call_count = Arc::new(AtomicUsize::new(0));
+        let runner_count_clone = runner_call_count.clone();
+
+        // 1. Missing approval token with snapshot id provided
+        let chat_req1 = AiChatRequest {
+            prompt: "分析日志".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some(host_id.clone()),
+            session_id: Some(sess.session_id.clone()),
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: Some("snap-fake-123".to_string()),
+            log_approval_token: None,
+        };
+
+        let res1 =
+            send_ai_chat_message_with_runner(&sink, &state, chat_req1, |_c, _k, _p, _r, _co| {
+                runner_count_clone.fetch_add(1, Ordering::SeqCst);
+                async move { Ok("ok".to_string()) }
+            })
+            .await;
+
+        assert!(res1.is_err());
+        assert_eq!(runner_call_count.load(Ordering::SeqCst), 0);
+
+        // 2. Fake / unknown approval token
+        let chat_req2 = AiChatRequest {
+            prompt: "分析日志".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some(host_id.clone()),
+            session_id: Some(sess.session_id.clone()),
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: Some("snap-fake-123".to_string()),
+            log_approval_token: Some("appr-log-fake-456".to_string()),
+        };
+
+        let res2 =
+            send_ai_chat_message_with_runner(&sink, &state, chat_req2, |_c, _k, _p, _r, _co| {
+                runner_count_clone.fetch_add(1, Ordering::SeqCst);
+                async move { Ok("ok".to_string()) }
+            })
+            .await;
+
+        assert!(res2.is_err());
+        assert_eq!(runner_call_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_log_ai_context_send_rejects_replayed_token_runner_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sink = crate::assistant::streaming::MockAiEventSink::new();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = chrono::Utc::now().timestamp();
+
+        let host_id = "srv-replay-test".to_string();
+        let (sess, _shutdown) = setup_connected_test_host(&state, &host_id, now).await;
+
+        let snap_id = {
+            let mut store = state.log_context.lock().unwrap();
+            let (id_opt, _) = store.record_snapshot_if_eligible(
+                &host_id,
+                &sess.session_id,
+                sess.generation,
+                "/var/log/syslog",
+                "system error report",
+                19,
+                19,
+                false,
+                false,
+                1,
+                now,
+            );
+            id_opt.unwrap()
+        };
+
+        let preview_req = AiContextPreviewRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            prompt: "排查系统错误".to_string(),
+            include_terminal_buffer: false,
+            log_snapshot_id: Some(snap_id.clone()),
+            conversation_id: None,
+            provider_id: Some("ollama".to_string()),
+        };
+        let preview_res = preview_ai_context_impl(&state, preview_req).unwrap();
+        let approval_token = preview_res.log_approval_token.unwrap();
+
+        let runner_call_count = Arc::new(AtomicUsize::new(0));
+        let runner_count_clone = runner_call_count.clone();
+
+        let chat_req = AiChatRequest {
+            prompt: "排查系统错误".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some(host_id.clone()),
+            session_id: Some(sess.session_id.clone()),
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: Some(snap_id.clone()),
+            log_approval_token: Some(approval_token.clone()),
+        };
+
+        // First send succeeds
+        let res1 = send_ai_chat_message_with_runner(
+            &sink,
+            &state,
+            chat_req.clone(),
+            |_c, _k, _p, _r, _co| {
+                runner_count_clone.fetch_add(1, Ordering::SeqCst);
+                async move { Ok("first response".to_string()) }
+            },
+        )
+        .await;
+        assert!(res1.is_ok());
+        assert_eq!(runner_call_count.load(Ordering::SeqCst), 1);
+
+        // Replay of same consumed token fails immediately, runner count remains 1
+        let res2 =
+            send_ai_chat_message_with_runner(&sink, &state, chat_req, |_c, _k, _p, _r, _co| {
+                runner_count_clone.fetch_add(1, Ordering::SeqCst);
+                async move { Ok("second response".to_string()) }
+            })
+            .await;
+        assert!(res2.is_err());
+        assert!(res2.unwrap_err().contains("已过期或已被使用"));
+        assert_eq!(runner_call_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_log_ai_context_send_rejects_mismatched_draft_prompt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sink = crate::assistant::streaming::MockAiEventSink::new();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = chrono::Utc::now().timestamp();
+
+        let host_id = "srv-draft-mismatch".to_string();
+        let (sess, _shutdown) = setup_connected_test_host(&state, &host_id, now).await;
+        let snap_id = {
+            let mut store = state.log_context.lock().unwrap();
+            let (id_opt, _) = store.record_snapshot_if_eligible(
+                &host_id,
+                &sess.session_id,
+                sess.generation,
+                "/var/log/syslog",
+                "app failure",
+                11,
+                11,
+                false,
+                false,
+                1,
+                now,
+            );
+            id_opt.unwrap()
+        };
+
+        let preview_req = AiContextPreviewRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            prompt: "分析此失败".to_string(),
+            include_terminal_buffer: false,
+            log_snapshot_id: Some(snap_id.clone()),
+            conversation_id: None,
+            provider_id: Some("ollama".to_string()),
+        };
+        let preview_res = preview_ai_context_impl(&state, preview_req).unwrap();
+        let approval_token = preview_res.log_approval_token.unwrap();
+
+        let runner_call_count = Arc::new(AtomicUsize::new(0));
+        let runner_count_clone = runner_call_count.clone();
+
+        // Modified prompt draft
+        let chat_req = AiChatRequest {
+            prompt: "完全不同的篡改问题草稿".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some(host_id.clone()),
+            session_id: Some(sess.session_id.clone()),
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: Some(snap_id),
+            log_approval_token: Some(approval_token),
+        };
+
+        let res =
+            send_ai_chat_message_with_runner(&sink, &state, chat_req, |_c, _k, _p, _r, _co| {
+                runner_count_clone.fetch_add(1, Ordering::SeqCst);
+                async move { Ok("ok".to_string()) }
+            })
+            .await;
+
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("草稿内容已被修改"));
+        assert_eq!(runner_call_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_log_ai_context_read_provenance_mints_only_on_successful_post_io_binding() {
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = chrono::Utc::now().timestamp();
+
+        let host_id = "srv-provenance-test".to_string();
+        let (sess, _shutdown) = setup_connected_test_host(&state, &host_id, now).await;
+
+        // 1. Successful read through test seam mints snapshot ID with post-I/O binding
+        let ok_req = RemoteLogTailRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            generation: sess.generation,
+            path: "/var/log/nginx/access.log".to_string(),
+            max_bytes: None,
+            since_offset: None,
+        };
+
+        let res_ok = read_remote_log_tail_with_reader(
+            &state,
+            ok_req,
+            |_handle, _sess, _gen, _path, _max| async move {
+                Ok(crate::session::sftp::RawLogTailResult {
+                    content: "2026-10-13 GET /api/v1/status 200\npassword='ShouldBeRedacted'\n"
+                        .to_string(),
+                    total_bytes: 60,
+                    read_bytes: 60,
+                    truncated: false,
+                    is_empty: false,
+                    line_count: 2,
+                })
+            },
+        )
+        .await
+        .expect("read should succeed");
+
+        assert!(res_ok.snapshot_id.is_some());
+        assert_eq!(res_ok.snapshot_status.as_deref(), Some("ready"));
+        assert!(res_ok.expires_at_utc.is_some());
+        let snap_id = res_ok.snapshot_id.unwrap();
+        {
+            let mut store = state.log_context.lock().unwrap();
+            let snap = store
+                .get_snapshot(&snap_id, now)
+                .expect("snapshot in store");
+            assert_eq!(snap.canonical_path, "/var/log/nginx/access.log");
+            assert_eq!(snap.host_id, host_id);
+            assert_eq!(snap.session_id, sess.session_id);
+            assert_eq!(snap.generation, sess.generation);
+            assert_eq!(snap.redaction_count, 1);
+            assert!(snap.sanitized_excerpt.contains("[REDACTED_SECRET]"));
+        }
+
+        // 2. Failed I/O read must return Err and NOT mint any snapshot
+        let initial_count = state.log_context.lock().unwrap().snapshot_count();
+        let fail_req = RemoteLogTailRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            generation: sess.generation,
+            path: "/var/log/error.log".to_string(),
+            max_bytes: None,
+            since_offset: None,
+        };
+
+        let res_fail =
+            read_remote_log_tail_with_reader(&state, fail_req, |_h, _s, _g, _p, _m| async move {
+                Err("SFTP read error: remote file not found".to_string())
+            })
+            .await;
+
+        assert!(res_fail.is_err());
+        assert_eq!(
+            state.log_context.lock().unwrap().snapshot_count(),
+            initial_count
+        );
+
+        // 3. Excluded file (.env) read succeeds but NEVER mints sendable snapshot
+        let excluded_req = RemoteLogTailRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            generation: sess.generation,
+            path: "/var/app/.env".to_string(),
+            max_bytes: None,
+            since_offset: None,
+        };
+
+        let res_excl = read_remote_log_tail_with_reader(
+            &state,
+            excluded_req,
+            |_h, _s, _g, _p, _m| async move {
+                Ok(crate::session::sftp::RawLogTailResult {
+                    content: "SECRET_KEY=123456789\n".to_string(),
+                    total_bytes: 20,
+                    read_bytes: 20,
+                    truncated: false,
+                    is_empty: false,
+                    line_count: 1,
+                })
+            },
+        )
+        .await
+        .expect("read returns response");
+
+        assert!(res_excl.snapshot_id.is_none());
+        assert!(res_excl.snapshot_status.unwrap().contains("excluded"));
+
+        // 4. Empty log file read succeeds but NEVER mints sendable snapshot
+        let empty_req = RemoteLogTailRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            generation: sess.generation,
+            path: "/var/log/empty.log".to_string(),
+            max_bytes: None,
+            since_offset: None,
+        };
+
+        let res_empty =
+            read_remote_log_tail_with_reader(&state, empty_req, |_h, _s, _g, _p, _m| async move {
+                Ok(crate::session::sftp::RawLogTailResult {
+                    content: "".to_string(),
+                    total_bytes: 0,
+                    read_bytes: 0,
+                    truncated: false,
+                    is_empty: true,
+                    line_count: 0,
+                })
+            })
+            .await
+            .expect("read returns response");
+
+        assert!(res_empty.snapshot_id.is_none());
+        assert_eq!(res_empty.snapshot_status.as_deref(), Some("empty"));
+
+        // 5. Post-I/O session invalidation inside injected reader => no mint
+        let initial_snap_count = state.log_context.lock().unwrap().snapshot_count();
+        let invalidation_req = RemoteLogTailRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            generation: sess.generation,
+            path: "/var/log/post_invalidation.log".to_string(),
+            max_bytes: None,
+            since_offset: None,
+        };
+        let sessions_clone = state.sessions.clone();
+        let sess_id_clone = sess.session_id.clone();
+
+        let res_stale = read_remote_log_tail_with_reader(
+            &state,
+            invalidation_req,
+            |_h, _s, _g, _p, _m| async move {
+                // Invalidate session generation during I/O read
+                let _ = sessions_clone
+                    .disconnect_session(&sess_id_clone, chrono::Utc::now().timestamp())
+                    .await;
+                Ok(crate::session::sftp::RawLogTailResult {
+                    content: "post invalidation log output\n".to_string(),
+                    total_bytes: 28,
+                    read_bytes: 28,
+                    truncated: false,
+                    is_empty: false,
+                    line_count: 1,
+                })
+            },
+        )
+        .await;
+
+        assert!(
+            res_stale.is_err(),
+            "Must reject when session was invalidated during I/O"
+        );
+        assert_eq!(
+            state.log_context.lock().unwrap().snapshot_count(),
+            initial_snap_count,
+            "Must not mint snapshot when post-I/O validation fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_log_ai_context_send_rejects_provider_same_id_changed_config() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sink = crate::assistant::streaming::MockAiEventSink::new();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = chrono::Utc::now().timestamp();
+
+        let host_id = "srv-cfg-mismatch".to_string();
+        let (sess, _shutdown) = setup_connected_test_host(&state, &host_id, now).await;
+        let snap_id = {
+            let mut store = state.log_context.lock().unwrap();
+            let (id_opt, _) = store.record_snapshot_if_eligible(
+                &host_id,
+                &sess.session_id,
+                sess.generation,
+                "/var/log/syslog",
+                "auth failure",
+                12,
+                12,
+                false,
+                false,
+                1,
+                now,
+            );
+            id_opt.unwrap()
+        };
+
+        let preview_req = AiContextPreviewRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            prompt: "分析此认证错误".to_string(),
+            include_terminal_buffer: false,
+            log_snapshot_id: Some(snap_id.clone()),
+            conversation_id: None,
+            provider_id: Some("ollama".to_string()),
+        };
+        let preview_res = preview_ai_context_impl(&state, preview_req).unwrap();
+        let approval_token = preview_res.log_approval_token.unwrap();
+
+        // Mutate provider configuration (same ID 'ollama', changed model to 'ollama-mutated-model')
+        {
+            let mut settings = state.settings.lock().unwrap();
+            let prov = settings.get_provider_mut("ollama").unwrap();
+            prov.model = "ollama-mutated-model".to_string();
+        }
+
+        let runner_call_count = Arc::new(AtomicUsize::new(0));
+        let runner_count_clone = runner_call_count.clone();
+
+        let chat_req = AiChatRequest {
+            prompt: "分析此认证错误".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some(host_id.clone()),
+            session_id: Some(sess.session_id.clone()),
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: Some(snap_id),
+            log_approval_token: Some(approval_token),
+        };
+
+        let res =
+            send_ai_chat_message_with_runner(&sink, &state, chat_req, |_c, _k, _p, _r, _co| {
+                runner_count_clone.fetch_add(1, Ordering::SeqCst);
+                async move { Ok("ok".to_string()) }
+            })
+            .await;
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("AI 提供商配置已被修改"));
+        assert_eq!(runner_call_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_log_ai_context_preview_and_send_rejects_conversation_mismatch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sink = crate::assistant::streaming::MockAiEventSink::new();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = chrono::Utc::now().timestamp();
+
+        let host_id = "srv-conv-test".to_string();
+        let (sess, _shutdown) = setup_connected_test_host(&state, &host_id, now).await;
+
+        // Create conversation belonging to different host
+        let other_conv_id = {
+            let mut assistant = state.assistant.lock().unwrap();
+            assistant
+                .conversations_mut()
+                .create("other-host-99", now)
+                .id
+        };
+
+        let snap_id = {
+            let mut store = state.log_context.lock().unwrap();
+            let (id_opt, _) = store.record_snapshot_if_eligible(
+                &host_id,
+                &sess.session_id,
+                sess.generation,
+                "/var/log/syslog",
+                "crash",
+                5,
+                5,
+                false,
+                false,
+                1,
+                now,
+            );
+            id_opt.unwrap()
+        };
+
+        // 1. Preview with mismatched conversation fails
+        let preview_req = AiContextPreviewRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            prompt: "排查崩溃".to_string(),
+            include_terminal_buffer: false,
+            log_snapshot_id: Some(snap_id.clone()),
+            conversation_id: Some(other_conv_id.clone()),
+            provider_id: Some("ollama".to_string()),
+        };
+        let preview_err = preview_ai_context_impl(&state, preview_req);
+        assert!(preview_err.is_err());
+        assert!(preview_err.unwrap_err().contains("不匹配"));
+
+        // 2. Preview with nonexistent conversation fails
+        let preview_req_nonexistent = AiContextPreviewRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            prompt: "排查崩溃".to_string(),
+            include_terminal_buffer: false,
+            log_snapshot_id: Some(snap_id.clone()),
+            conversation_id: Some("nonexistent-conv-id".to_string()),
+            provider_id: Some("ollama".to_string()),
+        };
+        assert!(preview_ai_context_impl(&state, preview_req_nonexistent).is_err());
+
+        // 3. Normal preview without conversation succeeds
+        let valid_preview_req = AiContextPreviewRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            prompt: "排查崩溃".to_string(),
+            include_terminal_buffer: false,
+            log_snapshot_id: Some(snap_id.clone()),
+            conversation_id: None,
+            provider_id: Some("ollama".to_string()),
+        };
+        let preview_res = preview_ai_context_impl(&state, valid_preview_req).unwrap();
+        let token = preview_res.log_approval_token.unwrap();
+
+        // 4. Send with mismatched conversation fails, runner 0
+        let runner_call_count = Arc::new(AtomicUsize::new(0));
+        let runner_count_clone = runner_call_count.clone();
+
+        let chat_req = AiChatRequest {
+            prompt: "排查崩溃".to_string(),
+            conversation_id: Some(other_conv_id),
+            request_id: None,
+            host_id: Some(host_id.clone()),
+            session_id: Some(sess.session_id.clone()),
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: Some(snap_id),
+            log_approval_token: Some(token),
+        };
+
+        let send_res =
+            send_ai_chat_message_with_runner(&sink, &state, chat_req, |_c, _k, _p, _r, _co| {
+                runner_count_clone.fetch_add(1, Ordering::SeqCst);
+                async move { Ok("ok".to_string()) }
+            })
+            .await;
+
+        assert!(send_res.is_err());
+        assert_eq!(runner_call_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_log_ai_context_send_rejects_deleted_host() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sink = crate::assistant::streaming::MockAiEventSink::new();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = chrono::Utc::now().timestamp();
+
+        let host_id = "srv-to-be-deleted".to_string();
+        let (sess, _shutdown) = setup_connected_test_host(&state, &host_id, now).await;
+        let snap_id = {
+            let mut store = state.log_context.lock().unwrap();
+            let (id_opt, _) = store.record_snapshot_if_eligible(
+                &host_id,
+                &sess.session_id,
+                sess.generation,
+                "/var/log/syslog",
+                "app error",
+                9,
+                9,
+                false,
+                false,
+                1,
+                now,
+            );
+            id_opt.unwrap()
+        };
+
+        let preview_req = AiContextPreviewRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            prompt: "分析错误".to_string(),
+            include_terminal_buffer: false,
+            log_snapshot_id: Some(snap_id.clone()),
+            conversation_id: None,
+            provider_id: Some("ollama".to_string()),
+        };
+        let preview_res = preview_ai_context_impl(&state, preview_req).unwrap();
+        let token = preview_res.log_approval_token.unwrap();
+
+        // Delete host from store
+        state.hosts.lock().unwrap().delete(&host_id).unwrap();
+
+        let runner_call_count = Arc::new(AtomicUsize::new(0));
+        let runner_count_clone = runner_call_count.clone();
+
+        let chat_req = AiChatRequest {
+            prompt: "分析错误".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some(host_id.clone()),
+            session_id: Some(sess.session_id.clone()),
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: Some(snap_id),
+            log_approval_token: Some(token),
+        };
+
+        let res =
+            send_ai_chat_message_with_runner(&sink, &state, chat_req, |_c, _k, _p, _r, _co| {
+                runner_count_clone.fetch_add(1, Ordering::SeqCst);
+                async move { Ok("ok".to_string()) }
+            })
+            .await;
+
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("未找到指定主机"));
+        assert_eq!(runner_call_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_log_ai_context_send_rejects_disconnected_or_changed_generation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sink = crate::assistant::streaming::MockAiEventSink::new();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = chrono::Utc::now().timestamp();
+
+        let host_id = "srv-disc-test".to_string();
+        let (sess, _shutdown) = setup_connected_test_host(&state, &host_id, now).await;
+        let snap_id = {
+            let mut store = state.log_context.lock().unwrap();
+            let (id_opt, _) = store.record_snapshot_if_eligible(
+                &host_id,
+                &sess.session_id,
+                sess.generation,
+                "/var/log/syslog",
+                "app error",
+                9,
+                9,
+                false,
+                false,
+                1,
+                now,
+            );
+            id_opt.unwrap()
+        };
+
+        let preview_req = AiContextPreviewRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            prompt: "分析错误".to_string(),
+            include_terminal_buffer: false,
+            log_snapshot_id: Some(snap_id.clone()),
+            conversation_id: None,
+            provider_id: Some("ollama".to_string()),
+        };
+        let preview_res = preview_ai_context_impl(&state, preview_req).unwrap();
+        let token = preview_res.log_approval_token.unwrap();
+
+        // Disconnect session
+        state
+            .sessions
+            .disconnect_session(&sess.session_id, now + 1)
+            .await
+            .unwrap();
+
+        let runner_call_count = Arc::new(AtomicUsize::new(0));
+        let runner_count_clone = runner_call_count.clone();
+
+        let chat_req = AiChatRequest {
+            prompt: "分析错误".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some(host_id.clone()),
+            session_id: Some(sess.session_id.clone()),
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: Some(snap_id),
+            log_approval_token: Some(token),
+        };
+
+        let res =
+            send_ai_chat_message_with_runner(&sink, &state, chat_req, |_c, _k, _p, _r, _co| {
+                runner_count_clone.fetch_add(1, Ordering::SeqCst);
+                async move { Ok("ok".to_string()) }
+            })
+            .await;
+
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("未处于已连接状态"));
+        assert_eq!(runner_call_count.load(Ordering::SeqCst), 0);
+
+        // 2. Changed session generation
+        let host_id2 = "srv-gen-test".to_string();
+        let (sess2, _shutdown2) = setup_connected_test_host(&state, &host_id2, now).await;
+        let snap_id2 = {
+            let mut store = state.log_context.lock().unwrap();
+            let (id_opt, _) = store.record_snapshot_if_eligible(
+                &host_id2,
+                &sess2.session_id,
+                sess2.generation,
+                "/var/log/syslog",
+                "app error 2",
+                11,
+                11,
+                false,
+                false,
+                1,
+                now,
+            );
+            id_opt.unwrap()
+        };
+
+        let preview_req2 = AiContextPreviewRequest {
+            host_id: host_id2.clone(),
+            session_id: sess2.session_id.clone(),
+            prompt: "分析错误 2".to_string(),
+            include_terminal_buffer: false,
+            log_snapshot_id: Some(snap_id2.clone()),
+            conversation_id: None,
+            provider_id: Some("ollama".to_string()),
+        };
+        let preview_res2 = preview_ai_context_impl(&state, preview_req2).unwrap();
+        let token2 = preview_res2.log_approval_token.unwrap();
+
+        // Invalidate generation by disconnecting the session
+        let _ = state
+            .sessions
+            .disconnect_session(&sess2.session_id, now + 1)
+            .await;
+        // Reconnect host to establish a new session generation
+        let host_profile = state.hosts.lock().unwrap().get(&host_id2).unwrap().clone();
+        let _sess_reconnected = state.sessions.connect_host(&host_profile, now + 2).await;
+
+        let chat_req2 = AiChatRequest {
+            prompt: "分析错误 2".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some(host_id2.clone()),
+            session_id: Some(sess2.session_id.clone()),
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: Some(snap_id2),
+            log_approval_token: Some(token2),
+        };
+
+        let res2 =
+            send_ai_chat_message_with_runner(&sink, &state, chat_req2, |_c, _k, _p, _r, _co| {
+                runner_count_clone.fetch_add(1, Ordering::SeqCst);
+                async move { Ok("ok".to_string()) }
+            })
+            .await;
+
+        assert!(res2.is_err());
+        let err2 = res2.unwrap_err();
+        assert!(
+            err2.contains("未找到指定会话")
+                || err2.contains("未处于已连接状态")
+                || err2.contains("会话代次")
+        );
+        assert_eq!(runner_call_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_log_ai_context_send_rejects_demo_mode_or_demo_host_with_log_fields() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sink = crate::assistant::streaming::MockAiEventSink::new();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+
+        let runner_call_count = Arc::new(AtomicUsize::new(0));
+        let runner_count_clone = runner_call_count.clone();
+
+        // 1. is_demo: true with log fields
+        let req1 = AiChatRequest {
+            prompt: "分析错误".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some("demo-server-01".to_string()),
+            session_id: Some("sess-demo-01".to_string()),
+            is_demo: true,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: Some("snap-123".to_string()),
+            log_approval_token: Some("appr-123".to_string()),
+        };
+
+        let res1 = send_ai_chat_message_with_runner(&sink, &state, req1, |_c, _k, _p, _r, _co| {
+            runner_count_clone.fetch_add(1, Ordering::SeqCst);
+            async move { Ok("ok".to_string()) }
+        })
+        .await;
+
+        assert!(res1.is_err());
+        assert!(res1
+            .unwrap_err()
+            .contains("演示模式不支持挂载真实远端日志快照"));
+        assert_eq!(runner_call_count.load(Ordering::SeqCst), 0);
+
+        // 2. Blank snapshot ID fails closed before any fallback
+        let req2 = AiChatRequest {
+            prompt: "分析错误".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some("srv-real".to_string()),
+            session_id: Some("sess-real".to_string()),
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: Some("   ".to_string()),
+            log_approval_token: Some("appr-123".to_string()),
+        };
+
+        let res2 = send_ai_chat_message_with_runner(&sink, &state, req2, |_c, _k, _p, _r, _co| {
+            runner_count_clone.fetch_add(1, Ordering::SeqCst);
+            async move { Ok("ok".to_string()) }
+        })
+        .await;
+
+        assert!(res2.is_err());
+        assert!(res2.unwrap_err().contains("不能为空"));
+        assert_eq!(runner_call_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_log_ai_context_send_rejects_terminal_option_mismatch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sink = crate::assistant::streaming::MockAiEventSink::new();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = chrono::Utc::now().timestamp();
+
+        let host_id = "srv-opt-mismatch".to_string();
+        let (sess, _shutdown) = setup_connected_test_host(&state, &host_id, now).await;
+        let snap_id = {
+            let mut store = state.log_context.lock().unwrap();
+            let (id_opt, _) = store.record_snapshot_if_eligible(
+                &host_id,
+                &sess.session_id,
+                sess.generation,
+                "/var/log/syslog",
+                "app error",
+                9,
+                9,
+                false,
+                false,
+                1,
+                now,
+            );
+            id_opt.unwrap()
+        };
+
+        // Preview with terminal buffer FALSE
+        let preview_req = AiContextPreviewRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            prompt: "分析错误".to_string(),
+            include_terminal_buffer: false,
+            log_snapshot_id: Some(snap_id.clone()),
+            conversation_id: None,
+            provider_id: Some("ollama".to_string()),
+        };
+        let preview_res = preview_ai_context_impl(&state, preview_req).unwrap();
+        let token = preview_res.log_approval_token.unwrap();
+
+        // Send with terminal buffer TRUE
+        let runner_call_count = Arc::new(AtomicUsize::new(0));
+        let runner_count_clone = runner_call_count.clone();
+
+        let chat_req = AiChatRequest {
+            prompt: "分析错误".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some(host_id.clone()),
+            session_id: Some(sess.session_id.clone()),
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: true,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: Some(snap_id),
+            log_approval_token: Some(token),
+        };
+
+        let res =
+            send_ai_chat_message_with_runner(&sink, &state, chat_req, |_c, _k, _p, _r, _co| {
+                runner_count_clone.fetch_add(1, Ordering::SeqCst);
+                async move { Ok("ok".to_string()) }
+            })
+            .await;
+
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("终端上下文选项已被修改"));
+        assert_eq!(runner_call_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_log_ai_context_parallel_same_token_race_runner_called_exactly_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sink = Arc::new(crate::assistant::streaming::MockAiEventSink::new());
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = Arc::new(AppState::new(secrets, None));
+        let now = chrono::Utc::now().timestamp();
+
+        let host_id = "srv-race-token".to_string();
+        let (sess, _shutdown) = setup_connected_test_host(&state, &host_id, now).await;
+        let snap_id = {
+            let mut store = state.log_context.lock().unwrap();
+            let (id_opt, _) = store.record_snapshot_if_eligible(
+                &host_id,
+                &sess.session_id,
+                sess.generation,
+                "/var/log/syslog",
+                "race condition test error",
+                25,
+                25,
+                false,
+                false,
+                1,
+                now,
+            );
+            id_opt.unwrap()
+        };
+
+        let preview_req = AiContextPreviewRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            prompt: "并发测试".to_string(),
+            include_terminal_buffer: false,
+            log_snapshot_id: Some(snap_id.clone()),
+            conversation_id: None,
+            provider_id: Some("ollama".to_string()),
+        };
+        let preview_res = preview_ai_context_impl(&state, preview_req).unwrap();
+        let token = preview_res.log_approval_token.unwrap();
+
+        let runner_call_count = Arc::new(AtomicUsize::new(0));
+
+        let make_req = || AiChatRequest {
+            prompt: "并发测试".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some(host_id.clone()),
+            session_id: Some(sess.session_id.clone()),
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: Some(snap_id.clone()),
+            log_approval_token: Some(token.clone()),
+        };
+
+        let state1 = state.clone();
+        let sink1 = sink.clone();
+        let count1 = runner_call_count.clone();
+        let req1 = make_req();
+        let task1 = tokio::spawn(async move {
+            send_ai_chat_message_with_runner(
+                sink1.as_ref(),
+                &state1,
+                req1,
+                |_c, _k, _p, _r, _co| {
+                    count1.fetch_add(1, Ordering::SeqCst);
+                    async move { Ok("response from task 1".to_string()) }
+                },
+            )
+            .await
+        });
+
+        let state2 = state.clone();
+        let sink2 = sink.clone();
+        let count2 = runner_call_count.clone();
+        let req2 = make_req();
+        let task2 = tokio::spawn(async move {
+            send_ai_chat_message_with_runner(
+                sink2.as_ref(),
+                &state2,
+                req2,
+                |_c, _k, _p, _r, _co| {
+                    count2.fetch_add(1, Ordering::SeqCst);
+                    async move { Ok("response from task 2".to_string()) }
+                },
+            )
+            .await
+        });
+
+        let (r1, r2) = tokio::join!(task1, task2);
+        let res1 = r1.unwrap();
+        let res2 = r2.unwrap();
+
+        // Exactly one task succeeded, and exactly one task failed
+        let successes = (res1.is_ok() as usize) + (res2.is_ok() as usize);
+        let failures = (res1.is_err() as usize) + (res2.is_err() as usize);
+        assert_eq!(successes, 1, "Exactly one parallel request must succeed");
+        assert_eq!(failures, 1, "Exactly one parallel request must fail");
+        assert_eq!(
+            runner_call_count.load(Ordering::SeqCst),
+            1,
+            "Runner must be called exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_log_ai_context_pure_chat_and_terminal_compatibility_unaffected() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sink = crate::assistant::streaming::MockAiEventSink::new();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = chrono::Utc::now().timestamp();
+
+        let host_id = "srv-compat-test".to_string();
+        let (sess, _shutdown) = setup_connected_test_host(&state, &host_id, now).await;
+
+        let runner_call_count = Arc::new(AtomicUsize::new(0));
+
+        // 1. Pure chat (no log fields, no session, host only)
+        let pure_req = AiChatRequest {
+            prompt: "纯文本提问".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some(host_id.clone()),
+            session_id: None,
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: None,
+            log_approval_token: None,
+        };
+
+        let c1 = runner_call_count.clone();
+        let res_pure =
+            send_ai_chat_message_with_runner(&sink, &state, pure_req, |_c, _k, _p, _r, _co| {
+                c1.fetch_add(1, Ordering::SeqCst);
+                async move { Ok("pure response".to_string()) }
+            })
+            .await;
+
+        assert!(res_pure.is_ok());
+        assert_eq!(runner_call_count.load(Ordering::SeqCst), 1);
+
+        // 2. Terminal-only context without logs
+        let term_req = AiChatRequest {
+            prompt: "分析终端输出".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some(host_id.clone()),
+            session_id: Some(sess.session_id.clone()),
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: true,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: None,
+            log_approval_token: None,
+        };
+
+        let c2 = runner_call_count.clone();
+        let res_term =
+            send_ai_chat_message_with_runner(&sink, &state, term_req, |_c, _k, _p, _r, _co| {
+                c2.fetch_add(1, Ordering::SeqCst);
+                async move { Ok("terminal response".to_string()) }
+            })
+            .await;
+
+        assert!(res_term.is_ok());
+        assert_eq!(runner_call_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_log_ai_context_conversation_ownership_rejects_no_host_request_for_host_owned_conversation(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sink = crate::assistant::streaming::MockAiEventSink::new();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = chrono::Utc::now().timestamp();
+
+        let host_id = "srv-owned-conv".to_string();
+        let conv = state
+            .assistant
+            .lock()
+            .unwrap()
+            .conversations_mut()
+            .create(&host_id, now);
+        let conv_id = conv.id.clone();
+
+        let runner_call_count = Arc::new(AtomicUsize::new(0));
+        let runner_count_clone = runner_call_count.clone();
+
+        // Request with NO host attempting to use real-host-owned conversation
+        let no_host_req = AiChatRequest {
+            prompt: "未绑定主机提问".to_string(),
+            conversation_id: Some(conv_id),
+            request_id: None,
+            host_id: None,
+            session_id: None,
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: None,
+            log_approval_token: None,
+        };
+
+        let res =
+            send_ai_chat_message_with_runner(&sink, &state, no_host_req, |_c, _k, _p, _r, _co| {
+                runner_count_clone.fetch_add(1, Ordering::SeqCst);
+                async move { Ok("should not run".to_string()) }
+            })
+            .await;
+
+        assert!(
+            res.is_err(),
+            "Must reject no-host request targeting host-owned conversation"
+        );
+        assert!(res.unwrap_err().contains("不匹配"));
+        assert_eq!(
+            runner_call_count.load(Ordering::SeqCst),
+            0,
+            "Runner must NOT be invoked when conversation host check fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_log_ai_context_conversation_ownership_positives() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sink = crate::assistant::streaming::MockAiEventSink::new();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = chrono::Utc::now().timestamp();
+
+        let runner_call_count = Arc::new(AtomicUsize::new(0));
+
+        // 1. Genuine empty-host pure conversation
+        let pure_conv = state
+            .assistant
+            .lock()
+            .unwrap()
+            .conversations_mut()
+            .create("", now);
+        let pure_conv_id = pure_conv.id.clone();
+
+        let c1 = runner_call_count.clone();
+        let pure_req = AiChatRequest {
+            prompt: "全局纯文本对话".to_string(),
+            conversation_id: Some(pure_conv_id),
+            request_id: None,
+            host_id: None,
+            session_id: None,
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: None,
+            log_approval_token: None,
+        };
+
+        let res_pure =
+            send_ai_chat_message_with_runner(&sink, &state, pure_req, |_c, _k, _p, _r, _co| {
+                c1.fetch_add(1, Ordering::SeqCst);
+                async move { Ok("pure conv response".to_string()) }
+            })
+            .await;
+
+        assert!(res_pure.is_ok(), "Pure global conversation must succeed");
+        assert_eq!(runner_call_count.load(Ordering::SeqCst), 1);
+
+        // 2. Selected-host sessionless pure chat
+        let host_id = "srv-sessionless-pure".to_string();
+        let host_profile = HostProfile {
+            id: host_id.clone(),
+            name: "Test Host".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 22,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "root".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            key_path: None,
+            group: "Default".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 10,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state.hosts.lock().unwrap().save(host_profile, now).unwrap();
+        let host_conv = state
+            .assistant
+            .lock()
+            .unwrap()
+            .conversations_mut()
+            .create(&host_id, now);
+        let host_conv_id = host_conv.id.clone();
+
+        let c2 = runner_call_count.clone();
+        let host_pure_req = AiChatRequest {
+            prompt: "选定主机纯文本对话".to_string(),
+            conversation_id: Some(host_conv_id),
+            request_id: None,
+            host_id: Some(host_id.clone()),
+            session_id: None,
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: None,
+            log_approval_token: None,
+        };
+
+        let res_host_pure = send_ai_chat_message_with_runner(
+            &sink,
+            &state,
+            host_pure_req,
+            |_c, _k, _p, _r, _co| {
+                c2.fetch_add(1, Ordering::SeqCst);
+                async move { Ok("host pure response".to_string()) }
+            },
+        )
+        .await;
+
+        assert!(
+            res_host_pure.is_ok(),
+            "Selected-host sessionless pure chat must succeed"
+        );
+        assert_eq!(runner_call_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_terminal_only_preview_without_ai_key_succeeds() {
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = chrono::Utc::now().timestamp();
+
+        let host_id = "srv-no-key-preview".to_string();
+        let (sess, _shutdown) = setup_connected_test_host(&state, &host_id, now).await;
+
+        // Terminal-only preview request without log_snapshot_id
+        let preview_req = AiContextPreviewRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            prompt: "终端输出预览".to_string(),
+            include_terminal_buffer: true,
+            log_snapshot_id: None,
+            conversation_id: None,
+            provider_id: None,
+        };
+
+        let res = preview_ai_context_impl(&state, preview_req);
+        assert!(
+            res.is_ok(),
+            "Terminal-only preview must succeed without configured AI provider key"
+        );
+        let preview = res.unwrap();
+        assert!(preview.included_terminal);
+        assert!(preview.log_snapshot_id.is_none());
+        assert!(preview.log_approval_token.is_none());
+        assert!(
+            preview.provider_config_fingerprint.is_none(),
+            "No fingerprint for no-log preview"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_preview_ai_context_rejects_blank_snapshot_id() {
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = chrono::Utc::now().timestamp();
+
+        let host_id = "srv-blank-snap-preview".to_string();
+        let (sess, _shutdown) = setup_connected_test_host(&state, &host_id, now).await;
+
+        // Blank snapshot ID must fail closed rather than falling through to log-free preview
+        let preview_req = AiContextPreviewRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            prompt: "空白快照预览".to_string(),
+            include_terminal_buffer: false,
+            log_snapshot_id: Some("   ".to_string()),
+            conversation_id: None,
+            provider_id: Some("ollama".to_string()),
+        };
+
+        let res = preview_ai_context_impl(&state, preview_req);
+        assert!(
+            res.is_err(),
+            "Blank snapshot ID in preview must fail closed"
+        );
+        assert!(res.unwrap_err().contains("日志快照标识无效"));
+    }
+
+    #[tokio::test]
+    async fn test_log_ai_context_send_delayed_config_mutation_yields_runner0() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sink = crate::assistant::streaming::MockAiEventSink::new();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, None);
+        let now = chrono::Utc::now().timestamp();
+
+        let host_id = "srv-delayed-cfg".to_string();
+        let (sess, _shutdown) = setup_connected_test_host(&state, &host_id, now).await;
+        let snap_id = {
+            let mut store = state.log_context.lock().unwrap();
+            let (id_opt, _) = store.record_snapshot_if_eligible(
+                &host_id,
+                &sess.session_id,
+                sess.generation,
+                "/var/log/syslog",
+                "delayed transition error",
+                24,
+                24,
+                false,
+                false,
+                1,
+                now,
+            );
+            id_opt.unwrap()
+        };
+
+        let preview_req = AiContextPreviewRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            prompt: "延迟变更测试".to_string(),
+            include_terminal_buffer: false,
+            log_snapshot_id: Some(snap_id.clone()),
+            conversation_id: None,
+            provider_id: Some("ollama".to_string()),
+        };
+        let preview_res = preview_ai_context_impl(&state, preview_req).unwrap();
+        let token = preview_res.log_approval_token.unwrap();
+
+        let runner_call_count = Arc::new(AtomicUsize::new(0));
+        let runner_count_clone = runner_call_count.clone();
+
+        let state_arc = Arc::new(state);
+        let state_for_hook = state_arc.clone();
+
+        // Register test hook that pauses/mutates AFTER send has actually started and passed initial checks
+        set_test_pre_consume_hook(Some(Arc::new(move || {
+            let mut settings = state_for_hook.settings.lock().unwrap();
+            let prov = settings.get_provider_mut("ollama").unwrap();
+            prov.model = "ollama-mutated-model".to_string();
+        })));
+
+        let chat_req = AiChatRequest {
+            prompt: "延迟变更测试".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some(host_id.clone()),
+            session_id: Some(sess.session_id.clone()),
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: Some(snap_id.clone()),
+            log_approval_token: Some(token),
+        };
+
+        let res =
+            send_ai_chat_message_with_runner(&sink, &state_arc, chat_req, |_c, _k, _p, _r, _co| {
+                runner_count_clone.fetch_add(1, Ordering::SeqCst);
+                async move { Ok("ok".to_string()) }
+            })
+            .await;
+
+        set_test_pre_consume_hook(None);
+
+        assert!(res.is_err(), "Must reject when provider config was mutated while send was waiting at consume boundary");
+        assert_eq!(
+            runner_call_count.load(Ordering::SeqCst),
+            0,
+            "Runner must NOT be called on delayed config mismatch"
+        );
+
+        // Keep valid concurrent token runner1:
+        // Issue fresh preview for the current mutated config and dispatch without hook mutation
+        let preview_req2 = AiContextPreviewRequest {
+            host_id: host_id.clone(),
+            session_id: sess.session_id.clone(),
+            prompt: "有效并发令牌测试".to_string(),
+            include_terminal_buffer: false,
+            log_snapshot_id: Some(snap_id.clone()),
+            conversation_id: None,
+            provider_id: Some("ollama".to_string()),
+        };
+        let preview_res2 = preview_ai_context_impl(&state_arc, preview_req2).unwrap();
+        let token2 = preview_res2.log_approval_token.unwrap();
+
+        let chat_req2 = AiChatRequest {
+            prompt: "有效并发令牌测试".to_string(),
+            conversation_id: None,
+            request_id: None,
+            host_id: Some(host_id.clone()),
+            session_id: Some(sess.session_id.clone()),
+            is_demo: false,
+            provider_id: Some("ollama".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            log_snapshot_id: Some(snap_id),
+            log_approval_token: Some(token2),
+        };
+
+        let runner2_count = Arc::new(AtomicUsize::new(0));
+        let runner2_count_clone = runner2_count.clone();
+
+        let res2 = send_ai_chat_message_with_runner(
+            &sink,
+            &state_arc,
+            chat_req2,
+            |_c, _k, _p, _r, _co| {
+                runner2_count_clone.fetch_add(1, Ordering::SeqCst);
+                async move { Ok("ok".to_string()) }
+            },
+        )
+        .await;
+
+        assert!(
+            res2.is_ok(),
+            "Valid token matching current config must succeed"
+        );
+        assert_eq!(
+            runner2_count.load(Ordering::SeqCst),
+            1,
+            "Runner must be invoked exactly once for valid token"
+        );
+    }
+
+    use crate::hosts::{AuthMethod, HostProtocol};
+    use crate::session::manager::OwnedTestChild;
+
+    struct TokioTaskGuard<T> {
+        handle: Option<tokio::task::JoinHandle<T>>,
+    }
+
+    impl<T> TokioTaskGuard<T> {
+        fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+            Self {
+                handle: Some(handle),
+            }
+        }
+
+        async fn join_bounded(mut self, timeout: std::time::Duration) -> Result<T, String> {
+            let mut handle = self
+                .handle
+                .take()
+                .ok_or_else(|| "task already taken".to_string())?;
+            tokio::select! {
+                res = &mut handle => {
+                    res.map_err(|e| format!("task join error: {:?}", e))
+                }
+                _ = tokio::time::sleep(timeout) => {
+                    handle.abort();
+                    // Tasks synchronously blocked in std::sync locks cannot be interrupted by abort.
+                    match tokio::time::timeout(std::time::Duration::from_millis(500), &mut handle).await {
+                        Ok(Ok(val)) => Ok(val),
+                        Ok(Err(e)) => Err(format!("task aborted or failed: {:?}", e)),
+                        Err(_) => Err(format!("task timed out after {:?} and abort did not complete within bounded wait (synchronous lock block)", timeout)),
+                    }
+                }
+            }
+        }
+    }
+
+    impl<T> Drop for TokioTaskGuard<T> {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    fn reset_probe<T>(mutex: &std::sync::Mutex<Option<T>>) {
+        match mutex.lock() {
+            Ok(mut guard) => *guard = None,
+            Err(poisoned) => *poisoned.into_inner() = None,
+        }
+    }
+
+    struct ProbeGuard;
+    impl Drop for ProbeGuard {
+        fn drop(&mut self) {
+            reset_probe(&TEST_QUALIFY_COMMIT_PROBE);
+            reset_probe(&TEST_RECENCY_COMMIT_PROBE);
+            reset_probe(&TEST_LIST_RECENT_HOSTS_ATTEMPT_PROBE);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_recent_hosts_empty_on_startup_and_persists_on_connection() {
+        let fixture = TestFixtureGuard::new("recent_empty_and_persist");
+        let temp_dir = fixture.path();
+        let storage = StorageManager::new(temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::try_new(secret_store.clone(), Some(storage.clone())).expect("state");
+
+        // Fresh install: starts empty, no demo fabrication
+        let initial = list_recent_hosts_impl(&state).expect("list");
+        assert!(initial.entries.is_empty(), "Fresh store must be empty");
+        assert!(initial.last_error.is_none());
+
+        // Save a test host
+        let test_host = HostProfile {
+            id: "node-prod-01".to_string(),
+            name: "Production Node 01".to_string(),
+            host: "10.0.1.20".to_string(),
+            port: 22,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::KeyFile,
+            key_path: None,
+            group: "生产".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 10,
+            created_at_utc: 1700000000,
+            updated_at_utc: 1700000000,
+        };
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(test_host.clone(), 1700000000)
+            .unwrap();
+
+        // Record confirmed success through store test seam
+        {
+            let mut recent = state.recent_hosts.lock().unwrap();
+            recent
+                .record_success(&test_host.id, 1700000500, false)
+                .expect("record success");
+        }
+
+        let listed = list_recent_hosts_impl(&state).expect("list");
+        assert_eq!(listed.entries.len(), 1);
+        assert_eq!(listed.entries[0].host_id, "node-prod-01");
+        assert_eq!(listed.entries[0].connected_at_utc, 1700000500);
+        assert!(!listed.entries[0].is_demo);
+
+        // Restart application: restored from storage
+        let state2 = AppState::try_new(secret_store, Some(storage)).expect("state2");
+        // Also save the host in state2 hosts store so it is in the inventory
+        state2
+            .hosts
+            .lock()
+            .unwrap()
+            .save(test_host, 1700000000)
+            .unwrap();
+
+        let restored = list_recent_hosts_impl(&state2).expect("list restored");
+        assert_eq!(restored.entries.len(), 1);
+        assert_eq!(restored.entries[0].host_id, "node-prod-01");
+        assert_eq!(restored.entries[0].connected_at_utc, 1700000500);
+    }
+
+    #[tokio::test]
+    async fn test_recent_hosts_ordering_and_tie_breaking() {
+        let fixture = TestFixtureGuard::new("recent_ordering_tie_break");
+        let temp_dir = fixture.path();
+        let storage = StorageManager::new(temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::try_new(secret_store, Some(storage)).expect("state");
+
+        let make_host = |id: &str| HostProfile {
+            id: id.to_string(),
+            name: id.to_string(),
+            host: "10.0.0.1".to_string(),
+            port: 22,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::KeyFile,
+            key_path: None,
+            group: "Group".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 5,
+            created_at_utc: 100,
+            updated_at_utc: 100,
+        };
+
+        for id in &["host-beta", "host-alpha", "host-gamma", "host-delta"] {
+            state
+                .hosts
+                .lock()
+                .unwrap()
+                .save(make_host(id), 100)
+                .unwrap();
+        }
+
+        {
+            let mut recent = state.recent_hosts.lock().unwrap();
+            // host-delta: timestamp 500
+            recent.record_success("host-delta", 500, false).unwrap();
+            // host-beta and host-alpha: same timestamp 400
+            recent.record_success("host-beta", 400, false).unwrap();
+            recent.record_success("host-alpha", 400, false).unwrap();
+            // host-gamma: timestamp 300
+            recent.record_success("host-gamma", 300, false).unwrap();
+        }
+
+        let listed = list_recent_hosts_impl(&state).expect("list");
+        assert_eq!(listed.entries.len(), 4);
+        assert_eq!(listed.entries[0].host_id, "host-delta");
+        // Tie break between alpha and beta: alphabetical ascending by host_id
+        assert_eq!(listed.entries[1].host_id, "host-alpha");
+        assert_eq!(listed.entries[2].host_id, "host-beta");
+        assert_eq!(listed.entries[3].host_id, "host-gamma");
+    }
+
+    #[tokio::test]
+    async fn test_recent_hosts_stale_out_of_order_rollback_prevented() {
+        let fixture = TestFixtureGuard::new("recent_no_stale_rollback");
+        let temp_dir = fixture.path();
+        let storage = StorageManager::new(temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::try_new(secret_store, Some(storage)).expect("state");
+
+        let host = HostProfile {
+            id: "node-x".to_string(),
+            name: "Node X".to_string(),
+            host: "10.0.0.2".to_string(),
+            port: 22,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::KeyFile,
+            key_path: None,
+            group: "".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 5,
+            created_at_utc: 100,
+            updated_at_utc: 100,
+        };
+        state.hosts.lock().unwrap().save(host, 100).unwrap();
+
+        {
+            let mut recent = state.recent_hosts.lock().unwrap();
+            recent.record_success("node-x", 800, false).unwrap();
+            // An out-of-order older completion event arrives with timestamp 600
+            recent.record_success("node-x", 600, false).unwrap();
+        }
+
+        let listed = list_recent_hosts_impl(&state).expect("list");
+        assert_eq!(listed.entries.len(), 1);
+        assert_eq!(
+            listed.entries[0].connected_at_utc, 800,
+            "Must not roll back to older timestamp"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_delete_host_removes_recency_record() {
+        let fixture = TestFixtureGuard::new("recent_delete_removal");
+        let temp_dir = fixture.path();
+        let storage = StorageManager::new(temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::try_new(secret_store, Some(storage)).expect("state");
+
+        let host = HostProfile {
+            id: "node-delete-me".to_string(),
+            name: "Node Delete Me".to_string(),
+            host: "10.0.0.9".to_string(),
+            port: 22,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::KeyFile,
+            key_path: None,
+            group: "".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 5,
+            created_at_utc: 100,
+            updated_at_utc: 100,
+        };
+        state.hosts.lock().unwrap().save(host, 100).unwrap();
+
+        {
+            let mut recent = state.recent_hosts.lock().unwrap();
+            recent.record_success("node-delete-me", 900, false).unwrap();
+        }
+
+        assert_eq!(list_recent_hosts_impl(&state).unwrap().entries.len(), 1);
+
+        // Delete through delete_host_with_report_impl
+        let del_report = delete_host_with_report_impl(&state, "node-delete-me".to_string(), None)
+            .await
+            .expect("delete");
+        assert!(del_report.host_record_removed);
+
+        let listed = list_recent_hosts_impl(&state).expect("list after delete");
+        assert!(
+            listed.entries.is_empty(),
+            "Deleted host must be removed from recency"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_connect_session_demo_host_records_recency_and_no_reuse_bump() {
+        let fixture = TestFixtureGuard::new("recent_demo_connect");
+        let temp_dir = fixture.path();
+        let storage = StorageManager::new(temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::try_new(secret_store, Some(storage)).expect("state");
+
+        let demo_host = HostProfile {
+            id: DEMO_HOST_ID.to_string(),
+            name: "web-prod-01".to_string(),
+            host: "10.0.1.12".to_string(),
+            port: 22,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::KeyFile,
+            key_path: None,
+            group: "生产".to_string(),
+            os: "Ubuntu".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: true,
+            latency_ms: 10,
+            created_at_utc: 1700000000,
+            updated_at_utc: 1700000000,
+        };
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(demo_host, 1700000000)
+            .unwrap();
+
+        // Fresh state: recency is empty initially
+        assert!(list_recent_hosts_impl(&state).unwrap().entries.is_empty());
+
+        // Connect session to demo host (web-prod-01)
+        let sess = connect_session_impl(&state, DEMO_HOST_ID.to_string())
+            .await
+            .expect("connect demo host");
+        assert_eq!(sess.status, crate::session::model::SessionStatus::Connected);
+        assert!(sess.is_demo);
+
+        let listed = list_recent_hosts_impl(&state).expect("list after connect");
+        assert_eq!(listed.entries.len(), 1);
+        assert_eq!(listed.entries[0].host_id, DEMO_HOST_ID);
+        assert!(listed.entries[0].is_demo);
+        let first_timestamp = listed.entries[0].connected_at_utc;
+
+        // Calling connect again reuses active session -> does NOT bump recency
+        let sess2 = connect_session_impl(&state, DEMO_HOST_ID.to_string())
+            .await
+            .expect("reuse demo host session");
+        assert_eq!(sess2.session_id, sess.session_id);
+
+        let listed2 = list_recent_hosts_impl(&state).expect("list after reuse");
+        assert_eq!(listed2.entries.len(), 1);
+        assert_eq!(listed2.entries[0].connected_at_utc, first_timestamp);
+    }
+
+    #[tokio::test]
+    async fn test_qualify_and_record_recent_connection_late_deletion_and_mutation() {
+        let fixture = TestFixtureGuard::new("recent_qualification_seam");
+        let temp_dir = fixture.path();
+        let storage = StorageManager::new(temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::try_new(secret_store, Some(storage)).expect("state");
+
+        let host = HostProfile {
+            id: "node-qual-test".to_string(),
+            name: "Qual Test Node".to_string(),
+            host: "10.0.0.88".to_string(),
+            port: 22,
+            protocol: HostProtocol::Ssh,
+            username: "admin".to_string(),
+            auth_method: AuthMethod::KeyFile,
+            key_path: None,
+            group: "".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: true,
+            latency_ms: 5,
+            created_at_utc: 100,
+            updated_at_utc: 100,
+        };
+        state.hosts.lock().unwrap().save(host.clone(), 100).unwrap();
+
+        // Connect demo host in SessionManager -> real connected session in manager
+        let (sess_info, is_new) = state.sessions.connect_host_detailed(&host, 200).await;
+        assert_eq!(
+            sess_info.status,
+            crate::session::model::SessionStatus::Connected
+        );
+        assert!(is_new);
+        let session = sess_info;
+
+        // 1. Genuine eligible success qualifies
+        let qualified = qualify_and_record_recent_connection(&state, &host, &session, true, 200);
+        assert!(qualified);
+        assert_eq!(list_recent_hosts_impl(&state).unwrap().entries.len(), 1);
+
+        // 2. Session reuse (is_new_successful_connection = false) does NOT qualify
+        let reuse_qualified =
+            qualify_and_record_recent_connection(&state, &host, &session, false, 250);
+        assert!(!reuse_qualified);
+
+        // 3. Late deletion via hosts_being_deleted does NOT qualify
+        state
+            .hosts_being_deleted
+            .lock()
+            .unwrap()
+            .insert(host.id.clone());
+        let late_del_qualified =
+            qualify_and_record_recent_connection(&state, &host, &session, true, 300);
+        assert!(!late_del_qualified);
+        state.hosts_being_deleted.lock().unwrap().remove(&host.id);
+
+        // 4. Same-second mutation (username changed) does NOT qualify
+        let mut mutated_host = host.clone();
+        mutated_host.username = "root".to_string();
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(mutated_host.clone(), 100)
+            .unwrap(); // Same-second updated_at_utc = 100!
+        let mutated_qualified = qualify_and_record_recent_connection(
+            &state, &host, // originating host had username "admin"
+            &session, true, 350,
+        );
+        assert!(!mutated_qualified);
+
+        // 5. Superseded generation does NOT qualify
+        let superseded_session = SessionInfo {
+            generation: session.generation + 999, // Superseded!
+            ..session.clone()
+        };
+        let superseded_qualified = qualify_and_record_recent_connection(
+            &state,
+            &mutated_host,
+            &superseded_session,
+            true,
+            400,
+        );
+        assert!(!superseded_qualified);
+    }
+
+    async fn run_qualify_and_recency_deterministic_interleavings_body() {
+        let fixture = TestFixtureGuard::new("qualify_interleavings");
+        let temp_dir = fixture.path();
+        let storage = StorageManager::new(temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = Arc::new(AppState::try_new(secret_store, Some(storage)).expect("state"));
+
+        let host_a = HostProfile {
+            id: "host-alpha".to_string(),
+            name: "Alpha".to_string(),
+            host: "192.168.1.10".to_string(),
+            port: 22,
+            protocol: HostProtocol::Ssh,
+            username: "admin".to_string(),
+            auth_method: AuthMethod::KeyFile,
+            key_path: None,
+            group: "".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: true,
+            latency_ms: 10,
+            created_at_utc: 100,
+            updated_at_utc: 100,
+        };
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(host_a.clone(), 100)
+            .unwrap();
+
+        // 1. Connect host A in real SessionManager
+        let (sess_a, is_new_a) = state.sessions.connect_host_detailed(&host_a, 200).await;
+        assert!(is_new_a);
+        assert_eq!(
+            sess_a.status,
+            crate::session::model::SessionStatus::Connected
+        );
+
+        // Disconnect session via real production SessionManager helper before qualification commit
+        let disconnected = state
+            .sessions
+            .disconnect_session(&sess_a.session_id, 250)
+            .await
+            .unwrap();
+        assert!(disconnected);
+
+        // Calling qualify_and_record_recent_connection with the disconnected session MUST return false
+        // because SessionManager::with_active_session observes disconnected status / bumped generation
+        let disconnected_qualify =
+            qualify_and_record_recent_connection(&state, &host_a, &sess_a, true, 260);
+        assert!(!disconnected_qualify);
+        assert_eq!(list_recent_hosts_impl(&state).unwrap().entries.len(), 0);
+
+        // 2. Re-connect host A (new generation allocated by SessionManager)
+        let (sess_a2, is_new_a2) = state.sessions.connect_host_detailed(&host_a, 300).await;
+        assert!(is_new_a2);
+        assert!(sess_a2.generation > sess_a.generation);
+
+        // Stale attempt using old session generation MUST fail against real SessionManager
+        let stale_gen_qualify = qualify_and_record_recent_connection(
+            &state, &host_a, &sess_a, // old generation!
+            true, 310,
+        );
+        assert!(!stale_gen_qualify);
+        assert_eq!(list_recent_hosts_impl(&state).unwrap().entries.len(), 0);
+
+        // Current session generation qualifies and commits
+        let current_gen_qualify =
+            qualify_and_record_recent_connection(&state, &host_a, &sess_a2, true, 320);
+        assert!(current_gen_qualify);
+        assert_eq!(list_recent_hosts_impl(&state).unwrap().entries.len(), 1);
+
+        // 3. Multi-threaded controlled handshakes:
+        // Test actual commit versus concurrent reader/writer and disconnect interleaving.
+        // Controlled handshake forces true concurrency across worker threads.
+        let host_b = HostProfile {
+            id: "host-beta".to_string(),
+            name: "Beta".to_string(),
+            host: "192.168.1.20".to_string(),
+            port: 22,
+            protocol: HostProtocol::Ssh,
+            username: "admin".to_string(),
+            auth_method: AuthMethod::KeyFile,
+            key_path: None,
+            group: "".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: true,
+            latency_ms: 12,
+            created_at_utc: 400,
+            updated_at_utc: 400,
+        };
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(host_b.clone(), 400)
+            .unwrap();
+        let (sess_b, is_new_b) = state.sessions.connect_host_detailed(&host_b, 410).await;
+        assert!(is_new_b);
+
+        // 3. Forced snapshot / qualification overlap using deterministic probe handshake:
+        let _probe_guard = ProbeGuard;
+        let (writer_holding_locks_tx, writer_holding_locks_rx) = std::sync::mpsc::channel();
+        let (release_writer_commit_tx, release_writer_commit_rx) = std::sync::mpsc::channel();
+
+        let writer_holding_cell =
+            std::sync::Arc::new(std::sync::Mutex::new(Some(writer_holding_locks_tx)));
+        let release_rx_cell =
+            std::sync::Arc::new(std::sync::Mutex::new(Some(release_writer_commit_rx)));
+
+        let state_for_commit_probe = state.clone();
+        *TEST_RECENCY_COMMIT_PROBE.lock().unwrap() =
+            Some(Box::new(move |_host_id, _completed_at, _is_demo| {
+                // PROVABLY OBSERVE GUARDS AT ACTUAL RECORD COMMIT CALL:
+                // sessions.read and gens.read are actively held across validation AND record_success!
+                assert!(
+                !state_for_commit_probe.sessions.test_sessions_try_write(),
+                "sessions write lock must be blocked by active read guard at actual commit call"
+            );
+                assert!(
+                !state_for_commit_probe.sessions.test_generations_try_write(),
+                "generations write lock must be blocked by active read guard at actual commit call"
+            );
+                assert!(
+                    state_for_commit_probe.recent_hosts.try_lock().is_err(),
+                    "recent_hosts lock MUST be held during actual record_success"
+                );
+                assert!(
+                    state_for_commit_probe.hosts.try_lock().is_err(),
+                    "hosts lock MUST be held during actual record_success"
+                );
+                assert!(
+                    state_for_commit_probe
+                        .hosts_being_deleted
+                        .try_lock()
+                        .is_err(),
+                    "hosts_being_deleted lock MUST be held during actual record_success"
+                );
+
+                if let Some(tx) = writer_holding_cell.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx_cell.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                }
+            }));
+
+        let mut release_writer_guard = ReleaseOnDrop(Some(release_writer_commit_tx));
+        let state_writer = state.clone();
+        let host_b_clone = host_b.clone();
+        let sess_b_clone = sess_b.clone();
+
+        // Spawn concurrent qualification writer
+        let writer_guard = TokioTaskGuard::new(tokio::spawn(async move {
+            qualify_and_record_recent_connection(
+                &state_writer,
+                &host_b_clone,
+                &sess_b_clone,
+                true,
+                420,
+            )
+        }));
+
+        // Await deterministic signal that writer is actively holding recent_hosts and session locks at actual commit call
+        writer_holding_locks_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("writer must enter guarded commit boundary at actual record_success");
+
+        // PROVE LOCK COLLISION: while writer holds recent_hosts lock, reader try_lock MUST fail
+        assert!(
+            state.recent_hosts.try_lock().is_err(),
+            "recent_hosts lock MUST be held during qualification commit"
+        );
+
+        // Set up observable attempt probe for reader before spawning
+        let (reader_attempt_tx, reader_attempt_rx) = std::sync::mpsc::channel();
+        *TEST_LIST_RECENT_HOSTS_ATTEMPT_PROBE.lock().unwrap() = Some(Box::new(move || {
+            let _ = reader_attempt_tx.send(());
+        }));
+
+        // Spawn reader task attempting list_recent_hosts_impl concurrently
+        let state_reader = state.clone();
+        let reader_guard = TokioTaskGuard::new(tokio::spawn(async move {
+            list_recent_hosts_impl(&state_reader)
+        }));
+
+        // Await deterministic observable signal that reader has actually invoked list_recent_hosts_impl
+        reader_attempt_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("reader must observably attempt list_recent_hosts_impl before writer release");
+
+        // Release writer to complete record_success and release recent_hosts lock
+        if let Some(tx) = release_writer_guard.0.take() {
+            let _ = tx.send(());
+        }
+
+        let writer_res = writer_guard
+            .join_bounded(std::time::Duration::from_secs(5))
+            .await
+            .expect("writer join");
+        assert!(writer_res);
+
+        let reader_res = reader_guard
+            .join_bounded(std::time::Duration::from_secs(5))
+            .await
+            .expect("reader join")
+            .expect("reader result");
+        assert!(!reader_res.entries.is_empty());
+
+        // Clear probes for next stage
+        reset_probe(&TEST_RECENCY_COMMIT_PROBE);
+        reset_probe(&TEST_LIST_RECENT_HOSTS_ATTEMPT_PROBE);
+
+        // Final list MUST include both host A and host B — host B was NEVER pruned!
+        let final_list = list_recent_hosts_impl(&state).unwrap();
+        assert_eq!(final_list.entries.len(), 2);
+        let ids: HashSet<String> = final_list.entries.into_iter().map(|e| e.host_id).collect();
+        assert!(ids.contains("host-alpha"));
+        assert!(ids.contains("host-beta"));
+
+        // 4. Controlled commit vs disconnect handshake:
+        // Host C connects. We test that concurrent disconnect racing during guarded qualification
+        // cannot slip into an unguarded validation-to-record gap.
+        let host_c = HostProfile {
+            id: "host-gamma".to_string(),
+            name: "Gamma".to_string(),
+            host: "192.168.1.30".to_string(),
+            port: 22,
+            protocol: HostProtocol::Ssh,
+            username: "admin".to_string(),
+            auth_method: AuthMethod::KeyFile,
+            key_path: None,
+            group: "".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: true,
+            latency_ms: 5,
+            created_at_utc: 450,
+            updated_at_utc: 450,
+        };
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(host_c.clone(), 450)
+            .unwrap();
+        let (sess_c, is_new_c) = state.sessions.connect_host_detailed(&host_c, 460).await;
+        assert!(is_new_c);
+
+        let (c_in_locks_tx, c_in_locks_rx) = std::sync::mpsc::channel();
+        let (c_release_tx, c_release_rx) = std::sync::mpsc::channel();
+        let c_in_locks_cell = std::sync::Arc::new(std::sync::Mutex::new(Some(c_in_locks_tx)));
+        let c_release_cell = std::sync::Arc::new(std::sync::Mutex::new(Some(c_release_rx)));
+
+        let state_for_c_probe = state.clone();
+        *TEST_RECENCY_COMMIT_PROBE.lock().unwrap() =
+            Some(Box::new(move |_host_id, _completed_at, _is_demo| {
+                // PROVABLY OBSERVE GUARDS AT ACTUAL RECORD COMMIT CALL:
+                // sessions.read and gens.read are actively held across validation and record_success!
+                assert!(
+                    !state_for_c_probe.sessions.test_sessions_try_write(),
+                    "sessions write lock must be blocked by active read guard during actual commit"
+                );
+                assert!(
+                !state_for_c_probe.sessions.test_generations_try_write(),
+                "generations write lock must be blocked by active read guard during actual commit"
+            );
+                assert!(
+                    state_for_c_probe.recent_hosts.try_lock().is_err(),
+                    "recent_hosts lock must be held during actual record_success"
+                );
+                assert!(
+                    state_for_c_probe.hosts.try_lock().is_err(),
+                    "hosts lock must be held during actual record_success"
+                );
+                assert!(
+                    state_for_c_probe.hosts_being_deleted.try_lock().is_err(),
+                    "hosts_being_deleted lock must be held during actual record_success"
+                );
+
+                if let Some(tx) = c_in_locks_cell.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = c_release_cell.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                }
+            }));
+
+        let mut release_c_guard = ReleaseOnDrop(Some(c_release_tx));
+        let state_c = state.clone();
+        let host_c_clone = host_c.clone();
+        let sess_c_clone = sess_c.clone();
+
+        // Spawn qualification task for Host C
+        let qualify_c_guard = TokioTaskGuard::new(tokio::spawn(async move {
+            qualify_and_record_recent_connection(&state_c, &host_c_clone, &sess_c_clone, true, 465)
+        }));
+
+        // Await signal that qualification is inside with_active_session holding locks at actual commit call
+        c_in_locks_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("qualification must enter guarded commit boundary at actual record_success");
+
+        // Set up observable attempt hook for disconnect on session manager
+        let (disc_attempt_tx, disc_attempt_rx) = std::sync::mpsc::channel();
+        state
+            .sessions
+            .test_hooks
+            .on_disconnect_attempt
+            .set(move || {
+                let _ = disc_attempt_tx.send(());
+            });
+
+        // Spawn concurrent disconnect task: must block on sessions.write until record_success completes
+        let state_disc = state.clone();
+        let sid_c = sess_c.session_id.clone();
+        let disc_guard = TokioTaskGuard::new(tokio::spawn(async move {
+            state_disc.sessions.disconnect_session(&sid_c, 470).await
+        }));
+
+        // Await deterministic observable signal that disconnect has actually attempted disconnect_session
+        disc_attempt_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("disconnect must observably attempt disconnect_session before qualification release");
+
+        // Release qualification probe to complete record_success
+        if let Some(tx) = release_c_guard.0.take() {
+            let _ = tx.send(());
+        }
+
+        let qualify_c_res = qualify_c_guard
+            .join_bounded(std::time::Duration::from_secs(5))
+            .await
+            .expect("qualify_c join");
+        assert!(
+            qualify_c_res,
+            "Guarded qualification while connected must succeed"
+        );
+
+        let disc_res = disc_guard
+            .join_bounded(std::time::Duration::from_secs(5))
+            .await
+            .expect("disconnect join")
+            .expect("disconnect result");
+        assert!(
+            disc_res,
+            "Disconnect must complete after qualification releases locks"
+        );
+
+        // Clear probes and hooks
+        reset_probe(&TEST_RECENCY_COMMIT_PROBE);
+        state.sessions.test_hooks.clear();
+
+        // Qualification AFTER disconnect is complete MUST fail
+        let post_disc_qualify =
+            qualify_and_record_recent_connection(&state, &host_c, &sess_c, true, 480);
+        assert!(!post_disc_qualify);
+        let list_after_gamma = list_recent_hosts_impl(&state).unwrap();
+        assert_eq!(list_after_gamma.entries.len(), 3); // alpha, beta, gamma
+        let gamma_ids: HashSet<String> = list_after_gamma
+            .entries
+            .into_iter()
+            .map(|e| e.host_id)
+            .collect();
+        assert!(gamma_ids.contains("host-gamma"));
+
+        // Delete host C -> atomic removal from hosts & recency
+        let del_report_c =
+            delete_host_with_report_impl(&state, "host-gamma".to_string(), Some(false))
+                .await
+                .unwrap();
+        assert_eq!(del_report_c.host_id, "host-gamma");
+
+        // 5. Deletion interleaving:
+        // Delete host A via delete_host_with_report_impl -> atomic removal from hosts & recency
+        let del_report =
+            delete_host_with_report_impl(&state, "host-alpha".to_string(), Some(false))
+                .await
+                .unwrap();
+        assert_eq!(del_report.host_id, "host-alpha");
+
+        let post_del_list = list_recent_hosts_impl(&state).unwrap();
+        assert_eq!(post_del_list.entries.len(), 1);
+        assert_eq!(post_del_list.entries[0].host_id, "host-beta");
+
+        // Attempting to qualify old session for deleted host A returns false
+        let deleted_qualify =
+            qualify_and_record_recent_connection(&state, &host_a, &sess_a2, true, 500);
+        assert!(!deleted_qualify);
+
+        println!("TEST_QUALIFY_INTERLEAVINGS_BODY_COMPLETED");
+    }
+
+    #[test]
+    fn test_qualify_and_recency_deterministic_interleavings() {
+        let child = OwnedTestChild::spawn(
+            "qualify_interleavings",
+            "api::tests::test_recent_hosts_child_scenario_entry",
+        )
+        .expect("spawn qualify_interleavings child");
+        let output = child
+            .wait_bounded(std::time::Duration::from_secs(25))
+            .expect("wait bounded");
+        assert!(
+            !output.timed_out,
+            "Unexpected timeout in qualify_interleavings child"
+        );
+        assert!(
+            output.status.success(),
+            "qualify_interleavings child failed with status {:?}:\n[stderr]\n{}",
+            output.status,
+            output.stderr
+        );
+        assert!(
+            output
+                .stdout
+                .contains("TEST_QUALIFY_INTERLEAVINGS_BODY_COMPLETED"),
+            "qualify_interleavings child missing body completion marker:\n{}",
+            output.stdout
+        );
+    }
+
+    #[tokio::test]
+    async fn test_recent_hosts_qualification_fails_if_commit_outside_active_session_guard() {
+        use std::sync::atomic::Ordering;
+        let fixture = TestFixtureGuard::new("recent_commit_boundary");
+        let temp_dir = fixture.path();
+        let storage = StorageManager::new(temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = Arc::new(
+            AppState::try_new(secret_store.clone(), Some(storage.clone())).expect("state"),
+        );
+
+        let host = HostProfile {
+            id: "host-guard-test".to_string(),
+            name: "Guard Test Host".to_string(),
+            host: "10.0.2.10".to_string(),
+            port: 22,
+            protocol: HostProtocol::Ssh,
+            username: "tester".to_string(),
+            auth_method: AuthMethod::KeyFile,
+            key_path: None,
+            group: "".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: true,
+            latency_ms: 10,
+            created_at_utc: 100,
+            updated_at_utc: 100,
+        };
+        state.hosts.lock().unwrap().save(host.clone(), 100).unwrap();
+        let (sess, is_new) = state.sessions.connect_host_detailed(&host, 110).await;
+        assert!(is_new);
+
+        // Prove that while with_active_session holds read guard, test_sessions_try_write is false
+        let inside_saw_locked = state
+            .sessions
+            .with_active_session(&sess.session_id, &host.id, sess.generation, |_| {
+                !state.sessions.test_sessions_try_write()
+            })
+            .unwrap_or(false);
+        assert!(
+            inside_saw_locked,
+            "sessions lock must be held inside with_active_session"
+        );
+
+        // Prove that outside with_active_session, write lock CAN be acquired
+        assert!(
+            state.sessions.test_sessions_try_write(),
+            "outside with_active_session, sessions read guard is dropped"
+        );
+
+        // Verification: in qualify_and_record_recent_connection, the commit probe MUST see the read guard active
+        let commit_observed_guard = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let commit_observed_clone = Arc::clone(&commit_observed_guard);
+        let state_for_probe = state.clone();
+
+        let _probe_guard = ProbeGuard;
+        *TEST_RECENCY_COMMIT_PROBE.lock().unwrap() =
+            Some(Box::new(move |_host_id, _completed_at, _is_demo| {
+                // Verify read guard is actively held at the exact moment commit_recent_host_record executes
+                let guard_active = !state_for_probe.sessions.test_sessions_try_write()
+                    && !state_for_probe.sessions.test_generations_try_write()
+                    && state_for_probe.recent_hosts.try_lock().is_err();
+                commit_observed_clone.store(guard_active, Ordering::SeqCst);
+            }));
+
+        let qualify_res = qualify_and_record_recent_connection(&state, &host, &sess, true, 120);
+        assert!(qualify_res);
+        assert!(
+            commit_observed_guard.load(Ordering::SeqCst),
+            "Actual record_success call must occur while sessions and recent_hosts locks are actively held"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_recent_hosts_read_error_recovery_and_prune() {
+        let fixture = TestFixtureGuard::new("recent_retry_prune");
+        let temp_dir = fixture.path();
+        let storage = StorageManager::new(temp_dir);
+        let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+
+        let file_path = temp_dir.join(crate::hosts::recency::RECENT_HOSTS_FILE);
+        // Create corrupted recency file
+        std::fs::write(&file_path, b"corrupted JSON data").unwrap();
+
+        let state = AppState::try_new(secret_store, Some(storage.clone())).expect("state");
+
+        let host = HostProfile {
+            id: "node-prune-test".to_string(),
+            name: "Prune Test Node".to_string(),
+            host: "10.0.0.99".to_string(),
+            port: 22,
+            protocol: HostProtocol::Ssh,
+            username: "admin".to_string(),
+            auth_method: AuthMethod::KeyFile,
+            key_path: None,
+            group: "".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 5,
+            created_at_utc: 100,
+            updated_at_utc: 100,
+        };
+        state.hosts.lock().unwrap().save(host, 100).unwrap();
+
+        // 1. Initial list reports read error
+        let res1 = list_recent_hosts_impl(&state).unwrap();
+        assert!(res1.last_error.is_some());
+        assert!(res1.entries.is_empty());
+
+        // 2. Repair file on disk with one known host and one unknown ghost host
+        let valid_records = vec![
+            crate::hosts::recency::HostRecencyRecord {
+                host_id: "node-prune-test".to_string(),
+                connected_at_utc: 1700000100,
+                is_demo: false,
+            },
+            crate::hosts::recency::HostRecencyRecord {
+                host_id: "unknown-ghost-node".to_string(),
+                connected_at_utc: 1700000050,
+                is_demo: false,
+            },
+        ];
+        let envelope = crate::storage::PersistedEnvelope::new(valid_records, 1700000100);
+        storage
+            .save_envelope(crate::hosts::recency::RECENT_HOSTS_FILE, &envelope)
+            .unwrap();
+
+        // 3. UI retry calls list_recent_hosts_impl -> recovers, clears error, prunes ghost host
+        let res2 = list_recent_hosts_impl(&state).unwrap();
+        assert!(res2.last_error.is_none());
+        assert_eq!(res2.entries.len(), 1);
+        assert_eq!(res2.entries[0].host_id, "node-prune-test");
+
+        // Ghost host pruned from store memory
+        assert_eq!(state.recent_hosts.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    #[ignore = "owned test child scenario runner"]
+    fn test_recent_hosts_child_scenario_entry() {
+        let role = match std::env::var("SHELLAXON_TEST_CHILD_ROLE") {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        match role.as_str() {
+            "qualify_interleavings" => {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("multi_thread 2 runtime for qualify interleavings child");
+                rt.block_on(async {
+                    run_qualify_and_recency_deterministic_interleavings_body().await;
+                });
+            }
+            "normal_completion" => {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("rt");
+                rt.block_on(async {
+                    let fixture = TestFixtureGuard::new("child_normal");
+                    let temp_dir = fixture.path();
+                    let storage = StorageManager::new(temp_dir);
+                    let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+                    let state = AppState::try_new(secret_store, Some(storage)).expect("state");
+
+                    let test_host = HostProfile {
+                        id: "child-host-normal".to_string(),
+                        name: "Child Normal Host".to_string(),
+                        host: "10.0.0.1".to_string(),
+                        port: 22,
+                        protocol: HostProtocol::Ssh,
+                        username: "tester".to_string(),
+                        auth_method: AuthMethod::Password,
+                        key_path: None,
+                        group: "ChildGroup".to_string(),
+                        os: "Linux".to_string(),
+                        notes: "".to_string(),
+                        is_favorite: false,
+                        is_demo: true,
+                        latency_ms: 10,
+                        created_at_utc: 1000,
+                        updated_at_utc: 1000,
+                    };
+                    state
+                        .hosts
+                        .lock()
+                        .unwrap()
+                        .save(test_host.clone(), 1000)
+                        .unwrap();
+
+                    let (sess, is_new) =
+                        state.sessions.connect_host_detailed(&test_host, 1000).await;
+                    assert!(is_new);
+
+                    let qualified =
+                        qualify_and_record_recent_connection(&state, &test_host, &sess, true, 1005);
+                    assert!(qualified, "Actual qualification in child must succeed");
+
+                    let recents = list_recent_hosts_impl(&state).expect("list");
+                    assert_eq!(recents.entries.len(), 1);
+                    assert_eq!(recents.entries[0].host_id, test_host.id);
+                    println!("CHILD_NORMAL_COMPLETION_SUCCESS");
+                });
+            }
+            "probe_panic_poison" => {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("rt");
+                rt.block_on(async {
+                    let fixture = TestFixtureGuard::new("child_probe_panic");
+                    let temp_dir = fixture.path();
+                    let storage = StorageManager::new(temp_dir);
+                    let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+                    let state = AppState::try_new(secret_store, Some(storage)).expect("state");
+
+                    let test_host = HostProfile {
+                        id: "child-host-panic".to_string(),
+                        name: "Child Panic Host".to_string(),
+                        host: "10.0.0.2".to_string(),
+                        port: 22,
+                        protocol: HostProtocol::Ssh,
+                        username: "tester".to_string(),
+                        auth_method: AuthMethod::Password,
+                        key_path: None,
+                        group: "ChildGroup".to_string(),
+                        os: "Linux".to_string(),
+                        notes: "".to_string(),
+                        is_favorite: false,
+                        is_demo: true,
+                        latency_ms: 10,
+                        created_at_utc: 1000,
+                        updated_at_utc: 1000,
+                    };
+                    state
+                        .hosts
+                        .lock()
+                        .unwrap()
+                        .save(test_host.clone(), 1000)
+                        .unwrap();
+
+                    let (sess, is_new) =
+                        state.sessions.connect_host_detailed(&test_host, 1000).await;
+                    assert!(is_new);
+
+                    let _probe_guard = ProbeGuard;
+                    *TEST_RECENCY_COMMIT_PROBE.lock().unwrap() =
+                        Some(Box::new(|_host_id, _completed_at, _is_demo| {
+                            panic!("INTENTIONAL_PROBE_PANIC_TRIGGERED");
+                        }));
+
+                    let _ =
+                        qualify_and_record_recent_connection(&state, &test_host, &sess, true, 1005);
+                });
+            }
+            "blocked_child_timeout" => {
+                use std::io::Write;
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("rt");
+                rt.block_on(async {
+                    let fixture = TestFixtureGuard::new("child_blocked");
+                    let temp_dir = fixture.path();
+                    let storage = StorageManager::new(temp_dir);
+                    let secret_store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+                    let state = AppState::try_new(secret_store, Some(storage)).expect("state");
+
+                    let test_host = HostProfile {
+                        id: "child-host-blocked".to_string(),
+                        name: "Child Blocked Host".to_string(),
+                        host: "10.0.0.3".to_string(),
+                        port: 22,
+                        protocol: HostProtocol::Ssh,
+                        username: "tester".to_string(),
+                        auth_method: AuthMethod::Password,
+                        key_path: None,
+                        group: "ChildGroup".to_string(),
+                        os: "Linux".to_string(),
+                        notes: "".to_string(),
+                        is_favorite: false,
+                        is_demo: true,
+                        latency_ms: 10,
+                        created_at_utc: 1000,
+                        updated_at_utc: 1000,
+                    };
+                    state
+                        .hosts
+                        .lock()
+                        .unwrap()
+                        .save(test_host.clone(), 1000)
+                        .unwrap();
+
+                    let (sess, is_new) =
+                        state.sessions.connect_host_detailed(&test_host, 1000).await;
+                    assert!(is_new);
+
+                    let _probe_guard = ProbeGuard;
+                    *TEST_RECENCY_COMMIT_PROBE.lock().unwrap() =
+                        Some(Box::new(|_host_id, _completed_at, _is_demo| {
+                            println!("[CHILD_READY] BLOCKED_AT_RECENCY_COMMIT_PROBE");
+                            let _ = std::io::stdout().flush();
+                            let (_block_tx, block_rx) = std::sync::mpsc::channel::<()>();
+                            let _ = block_rx.recv();
+                        }));
+
+                    let _ =
+                        qualify_and_record_recent_connection(&state, &test_host, &sess, true, 1005);
+                });
+            }
+            "early_return_drop" => {
+                use std::io::Write;
+                println!("[CHILD_READY] EARLY_RETURN_READY");
+                let _ = std::io::stdout().flush();
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
+            other => panic!("Unknown child scenario role: {}", other),
+        }
+    }
+
+    #[test]
+    fn test_recent_hosts_child_lifecycle_normal_completion() {
+        let child = OwnedTestChild::spawn(
+            "normal_completion",
+            "api::tests::test_recent_hosts_child_scenario_entry",
+        )
+        .expect("spawn normal completion child");
+        let output = child
+            .wait_bounded(std::time::Duration::from_secs(15))
+            .expect("wait bounded");
+        assert!(
+            !output.timed_out,
+            "Child must complete within bounded window"
+        );
+        assert!(output.status.success(), "Child must exit with success (0)");
+        assert!(
+            output.stdout.contains("CHILD_NORMAL_COMPLETION_SUCCESS"),
+            "Must contain expected success output"
+        );
+    }
+
+    #[test]
+    fn test_recent_hosts_child_lifecycle_probe_panic_poison() {
+        let child = OwnedTestChild::spawn(
+            "probe_panic_poison",
+            "api::tests::test_recent_hosts_child_scenario_entry",
+        )
+        .expect("spawn probe panic child");
+        let output = child
+            .wait_bounded(std::time::Duration::from_secs(15))
+            .expect("wait bounded");
+        assert!(!output.timed_out, "Child must terminate without hanging");
+        assert!(!output.status.success(), "Child must fail due to panic");
+        assert!(
+            output.stderr.contains("INTENTIONAL_PROBE_PANIC_TRIGGERED"),
+            "Child stderr must contain expected panic marker, got: {}",
+            output.stderr
+        );
+        assert!(
+            TEST_RECENCY_COMMIT_PROBE.lock().is_ok(),
+            "Parent probe mutex must remain unpoisoned"
+        );
+    }
+
+    #[test]
+    fn test_recent_hosts_child_lifecycle_blocked_child_timeout() {
+        let child = OwnedTestChild::spawn(
+            "blocked_child_timeout",
+            "api::tests::test_recent_hosts_child_scenario_entry",
+        )
+        .expect("spawn blocked child");
+        let ready = child
+            .wait_for_ready(std::time::Duration::from_secs(10))
+            .expect("child must reach blocked callback state");
+        assert!(ready.contains("BLOCKED_AT_RECENCY_COMMIT_PROBE"));
+        let output = child
+            .wait_bounded(std::time::Duration::from_millis(1500))
+            .expect("wait bounded");
+        assert!(output.timed_out, "Child must be reported as timed out");
+        assert!(
+            !output.status.success(),
+            "Killed child must report non-zero / terminated status"
+        );
+        assert!(
+            output
+                .stdout
+                .contains("[CHILD_READY] BLOCKED_AT_RECENCY_COMMIT_PROBE"),
+            "Stdout must record the ready marker before termination"
+        );
+    }
+
+    #[test]
+    fn test_recent_hosts_child_lifecycle_early_return_drop() {
+        let mut child = OwnedTestChild::spawn(
+            "early_return_drop",
+            "api::tests::test_recent_hosts_child_scenario_entry",
+        )
+        .expect("spawn early return child");
+        let receipt = child.cleanup_receipt();
+        assert!(
+            !receipt.is_reaped(),
+            "Child must not be marked reaped before Drop"
+        );
+        assert!(
+            !receipt.is_stdout_drained(),
+            "Stdout must not be marked drained before Drop"
+        );
+        assert!(
+            !receipt.is_stderr_drained(),
+            "Stderr must not be marked drained before Drop"
+        );
+
+        let ready = child
+            .wait_for_ready(std::time::Duration::from_secs(10))
+            .expect("child must reach ready state");
+        assert!(ready.contains("EARLY_RETURN_READY"));
+        assert!(child.is_running(), "Child should be running once ready");
+        drop(child);
+
+        assert!(receipt.is_reaped(), "Child process must be reaped by Drop");
+        assert!(
+            receipt.is_stdout_drained(),
+            "Stdout pipe must be drained and joined by Drop"
+        );
+        assert!(
+            receipt.is_stderr_drained(),
+            "Stderr pipe must be drained and joined by Drop"
+        );
+        assert!(
+            receipt.is_fully_cleaned_up(),
+            "Full cleanup must be confirmed complete"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_agent_auth_rejected_in_isolated_trial_before_io() {
+        let unique_id = format!("trial-test-{}", uuid::Uuid::new_v4());
+        let base_dir = std::path::PathBuf::from(
+            std::env::var("SHELLAXON_TEST_FIXTURES_DIR").expect(
+                "SHELLAXON_TEST_FIXTURES_DIR environment variable must be explicitly provided by the test runner",
+            ),
+        );
+        let trial_dir = base_dir.join(&unique_id);
+        std::fs::create_dir_all(&trial_dir).unwrap();
+
+        let profile = crate::runtime_profile::RuntimeProfile::initialize(&trial_dir)
+            .expect("init trial profile");
+        let state = AppState::try_for_profile(Some(&profile)).expect("appstate for trial");
+        assert!(state.runtime_profile.is_isolated_trial);
+
+        // Bind owned ephemeral listener on loopback to guarantee port ownership and observe zero I/O
+        let agent_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        agent_listener.set_nonblocking(true).unwrap();
+        let agent_port = agent_listener.local_addr().unwrap().port();
+
+        let now = chrono::Utc::now().timestamp();
+        let agent_host = HostProfile {
+            id: "agent-trial-host-01".to_string(),
+            name: "Agent Host in Trial".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: agent_port,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "testuser".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 0,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(agent_host.clone(), now)
+            .unwrap();
+
+        // Bounded call ensures policy rejection happens synchronously before I/O without hanging
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            connect_session_impl(&state, "agent-trial-host-01".to_string()),
+        )
+        .await
+        .expect("connection policy gate must reject synchronously without timing out");
+
+        assert!(res.is_err());
+        let err_msg = res.unwrap_err();
+        assert!(
+            err_msg.contains("隔离试用模式下禁用 SSH Agent 认证"),
+            "Expected isolated trial agent rejection error, got: {}",
+            err_msg
+        );
+
+        // Verify native gate prevented session creation: zero active sessions
+        assert!(state.sessions.list_sessions().is_empty());
+
+        // Non-blocking zero-accept assertion confirms zero transport I/O occurred
+        match agent_listener.accept() {
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!(
+                "Expected zero accepted connections on agent listener, got: {:?}",
+                other
+            ),
+        }
+        // RAII disposal closes listener upon drop
+    }
+
+    #[tokio::test]
+    async fn test_jump_agent_auth_rejected_in_isolated_trial_before_io() {
+        let unique_id = format!("trial-jump-agent-test-{}", uuid::Uuid::new_v4());
+        let base_dir = std::path::PathBuf::from(
+            std::env::var("SHELLAXON_TEST_FIXTURES_DIR").expect(
+                "SHELLAXON_TEST_FIXTURES_DIR environment variable must be explicitly provided by the test runner",
+            ),
+        );
+        let trial_dir = base_dir.join(&unique_id);
+        std::fs::create_dir_all(&trial_dir).unwrap();
+
+        let profile = crate::runtime_profile::RuntimeProfile::initialize(&trial_dir)
+            .expect("init trial profile");
+        let state = AppState::try_for_profile(Some(&profile)).expect("appstate for trial");
+        assert!(state.runtime_profile.is_isolated_trial);
+
+        // Bind owned ephemeral listeners on loopback for both target and jump endpoints
+        let target_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target_listener.set_nonblocking(true).unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+
+        let jump_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        jump_listener.set_nonblocking(true).unwrap();
+        let jump_port = jump_listener.local_addr().unwrap().port();
+
+        let now = chrono::Utc::now().timestamp();
+        // Target host uses Password authentication (non-agent) on owned ephemeral loopback
+        let target_host = HostProfile {
+            id: "target-host-trial-01".to_string(),
+            name: "Target Host in Trial".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: target_port,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "targetuser".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 0,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        // Jump host uses Agent authentication on owned ephemeral loopback
+        let jump_host = HostProfile {
+            id: "jump-agent-host-trial-01".to_string(),
+            name: "Jump Agent Host in Trial".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: jump_port,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "jumpuser".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 0,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(target_host.clone(), now)
+            .unwrap();
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(jump_host.clone(), now)
+            .unwrap();
+
+        state
+            .jump_links
+            .lock()
+            .unwrap()
+            .set(&target_host.id, Some(&jump_host.id), now)
+            .unwrap();
+
+        // Bounded call ensures policy rejection happens synchronously before I/O without hanging
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            connect_session_impl(&state, "target-host-trial-01".to_string()),
+        )
+        .await
+        .expect("connection policy gate must reject synchronously without timing out");
+
+        assert!(
+            res.is_err(),
+            "Expected connection rejection due to jump agent auth in isolated trial"
+        );
+        let err_msg = res.unwrap_err();
+        assert!(
+            err_msg.contains("隔离试用模式下禁用 SSH Agent 认证"),
+            "Expected isolated trial agent rejection error, got: {}",
+            err_msg
+        );
+
+        // Verify native gate prevented session creation: zero active sessions
+        assert!(state.sessions.list_sessions().is_empty());
+
+        // Non-blocking zero-accept assertions confirm zero transport / Agent activity
+        match target_listener.accept() {
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!(
+                "Expected zero accepted connections on target listener, got: {:?}",
+                other
+            ),
+        }
+        match jump_listener.accept() {
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!(
+                "Expected zero accepted connections on jump listener, got: {:?}",
+                other
+            ),
+        }
+        // RAII disposal closes listeners upon drop
+    }
+
+    #[test]
+    fn test_connection_auth_policy_gate_matrix() {
+        let make_host = |id: &str, auth: crate::hosts::model::AuthMethod| HostProfile {
+            id: id.to_string(),
+            name: id.to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 22,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "user".to_string(),
+            auth_method: auth,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 0,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        use crate::hosts::model::AuthMethod;
+        let auth_methods = [AuthMethod::Password, AuthMethod::KeyFile, AuthMethod::Agent];
+        let jump_options = [
+            None,
+            Some(AuthMethod::Password),
+            Some(AuthMethod::KeyFile),
+            Some(AuthMethod::Agent),
+        ];
+
+        let expected_err = "隔离试用模式下禁用 SSH Agent 认证，以防止外部凭据泄露或未授权签名";
+
+        for target_auth in auth_methods {
+            let target = make_host("target", target_auth);
+            for jump_opt in jump_options {
+                let jump_host = jump_opt.map(|j_auth| make_host("jump", j_auth));
+
+                // 1. ISOLATED TRIAL MODE (is_isolated_trial = true)
+                let trial_res = validate_connection_auth_policy(&target, jump_host.as_ref(), true);
+                let should_reject =
+                    target_auth == AuthMethod::Agent || jump_opt == Some(AuthMethod::Agent);
+                if should_reject {
+                    assert_eq!(
+                        trial_res.unwrap_err(),
+                        expected_err,
+                        "Failed isolated trial rejection for target={:?}, jump={:?}",
+                        target_auth,
+                        jump_opt
+                    );
+                } else {
+                    assert!(
+                        trial_res.is_ok(),
+                        "Failed isolated trial acceptance for target={:?}, jump={:?}",
+                        target_auth,
+                        jump_opt
+                    );
+                }
+
+                // 2. NORMAL RUNTIME MODE (is_isolated_trial = false)
+                // In normal runtime mode, all auth combinations must pass this policy gate without calling Agent
+                let normal_res =
+                    validate_connection_auth_policy(&target, jump_host.as_ref(), false);
+                assert!(
+                    normal_res.is_ok(),
+                    "Failed normal mode acceptance for target={:?}, jump={:?}",
+                    target_auth,
+                    jump_opt
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_auth_allowed_past_native_gate_in_normal_runtime() {
+        use crate::session::agent::set_test_agent_connector;
+        use crate::session::agent::tests::{FakeAgentBehavior, FakeSshAgent};
+        use crate::session::transport::compute_public_key_fingerprint;
+        use crate::session::transport::tests::{run_scoped_agent_scenario, OwnedMockSshServer};
+
+        let unique_id = format!("prod-test-{}", uuid::Uuid::new_v4());
+        let base_dir = std::path::PathBuf::from(
+            std::env::var("SHELLAXON_TEST_FIXTURES_DIR").expect(
+                "SHELLAXON_TEST_FIXTURES_DIR environment variable must be explicitly provided by the test runner",
+            ),
+        );
+        let prod_dir = base_dir.join(&unique_id);
+        std::fs::create_dir_all(&prod_dir).unwrap();
+
+        let storage = StorageManager::new(&prod_dir);
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, Some(storage));
+        assert!(!state.runtime_profile.is_isolated_trial);
+
+        let mut rng = ssh_key::rand_core::OsRng;
+        let sk_priv = ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).unwrap();
+        let openssh_str = sk_priv.to_openssh(ssh_key::LineEnding::LF).unwrap();
+        let priv_key =
+            Arc::new(russh::keys::decode_secret_key(openssh_str.as_str(), None).unwrap());
+        let (connector, agent_handle) = FakeSshAgent::new(FakeAgentBehavior::Normal {
+            keys: vec![priv_key.clone()],
+        })
+        .spawn_connector();
+        let _agent_guard = set_test_agent_connector(connector);
+
+        let mock_server =
+            OwnedMockSshServer::start("any", Some(Arc::new(move |_| true)), None, None).await;
+        let mock_port = mock_server.port;
+        let server_fp = compute_public_key_fingerprint(&mock_server.public_key);
+
+        let now = chrono::Utc::now().timestamp();
+        state
+            .sessions
+            .known_hosts()
+            .trust_host_key("127.0.0.1", mock_port, &server_fp, "ssh-ed25519", now)
+            .unwrap();
+
+        let agent_host = HostProfile {
+            id: "agent-prod-host-01".to_string(),
+            name: "Agent Host in Prod".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: mock_port,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "testuser".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 0,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(agent_host.clone(), now)
+            .unwrap();
+
+        run_scoped_agent_scenario(agent_handle, mock_server, move || async move {
+            let res = connect_session_impl(&state, "agent-prod-host-01".to_string()).await;
+            assert!(res.is_ok(), "Expected Ok(session) in normal runtime");
+            let session = res.unwrap();
+            assert_ne!(
+                session.error_message.as_deref().unwrap_or(""),
+                "隔离试用模式下禁用 SSH Agent 认证，以防止外部凭据泄露或未授权签名"
+            );
+            assert_eq!(session.status, SessionStatus::Connected);
+
+            let _ = state.sessions.close_session(&session.session_id, now).await;
+        })
+        .await;
+        // Physical fixture removal is managed exclusively by outer PowerShell guarded cleanup
+    }
+    #[tokio::test]
+    #[cfg(not(windows))]
+    async fn test_agent_auth_past_native_gate_rejected_by_transport_on_non_windows() {
+        let unique_id = format!("prod-test-nonwin-{}", uuid::Uuid::new_v4());
+        let base_dir = std::path::PathBuf::from(
+            std::env::var("SHELLAXON_TEST_FIXTURES_DIR").expect(
+                "SHELLAXON_TEST_FIXTURES_DIR environment variable must be explicitly provided by the test runner",
+            ),
+        );
+        let prod_dir = base_dir.join(&unique_id);
+        std::fs::create_dir_all(&prod_dir).unwrap();
+
+        let storage = StorageManager::new(&prod_dir);
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let state = AppState::new(secrets, Some(storage));
+        assert!(!state.runtime_profile.is_isolated_trial);
+
+        let now = chrono::Utc::now().timestamp();
+        let agent_host = HostProfile {
+            id: "agent-prod-nonwin-01".to_string(),
+            name: "Agent Host in NonWin Prod".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 22,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "testuser".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 0,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(agent_host.clone(), now)
+            .unwrap();
+
+        let res = connect_session_impl(&state, "agent-prod-nonwin-01".to_string()).await;
+        assert!(res.is_ok(), "Expected Ok(session) returning session object");
+        let session = res.unwrap();
+        assert_eq!(session.status, SessionStatus::Error);
+        assert!(session
+            .error_message
+            .unwrap_or_default()
+            .contains("仅在 Windows 平台受支持"));
+    }
 }
+
+#[cfg(test)]
+mod sftp_save_feedback_tests {
+    use super::*;
+    use crate::session::sftp_atomic::writer::{
+        AtomicWriteError, ConfirmedCommitReceipt, PreflightRefusalReason, TempCleanupOutcome,
+    };
+    use crate::session::sftp_atomic_runtime::{
+        SftpAtomicCoordinatorOutcome as O, SftpAtomicRuntimeError,
+    };
+    fn feedback(outcome: O) -> SftpTextSaveResult {
+        SftpTextSaveResult::from_outcome(&outcome, "host", "session", 4, "/var/file.txt")
+    }
+    #[test]
+    fn test_save_feedback_confirmed_serialization_has_owner_without_payload() {
+        let result = feedback(O::ConfirmedCommit(ConfirmedCommitReceipt {
+            destination: "/var/file.txt".into(),
+            bytes_written: 3,
+            sha256_hex: "a".repeat(64),
+        }));
+        assert_eq!(result.status, SftpTextSaveStatus::Confirmed);
+        assert!(
+            !result.reconnect_required && result.reread_required && result.temporary_path.is_none()
+        );
+        let json = serde_json::to_value(result).unwrap();
+        assert_eq!(json["status"], "confirmed");
+        assert_eq!(json["hostId"], "host");
+        assert_eq!(json["sessionId"], "session");
+        assert_eq!(json["generation"], 4);
+        assert_eq!(json["path"], "/var/file.txt");
+        assert_eq!(json["reconnectRequired"], false);
+        assert_eq!(json["temporaryPath"], serde_json::Value::Null);
+        assert_eq!(
+            json.as_object().unwrap().len(),
+            8,
+            "no original token/content or new payload exposed"
+        );
+    }
+    #[test]
+    fn test_save_feedback_original_and_precommit_conflicts() {
+        for outcome in [
+            O::PreflightRefusal {
+                destination: "/var/file.txt".into(),
+                reason: PreflightRefusalReason::OriginalRevisionConflict("changed".into()),
+            },
+            O::PreCommitFailure {
+                destination: "/var/file.txt".into(),
+                error: AtomicWriteError::TargetFingerprintChanged {
+                    reason: "changed".into(),
+                },
+                cleanup_outcome: TempCleanupOutcome::CleanlyRemoved {
+                    temp_path: "/var/temp".into(),
+                },
+            },
+        ] {
+            let result = feedback(outcome);
+            assert_eq!(result.status, SftpTextSaveStatus::Conflict);
+            assert!(
+                !result.reconnect_required
+                    && result.reread_required
+                    && result.temporary_path.is_none()
+            );
+        }
+    }
+    #[test]
+    fn test_save_feedback_retained_temp_failure_keeps_reconnect_and_path() {
+        let result = feedback(O::PreCommitFailure {
+            destination: "/var/file.txt".into(),
+            error: AtomicWriteError::ContextInvalidated("disconnected".into()),
+            cleanup_outcome: TempCleanupOutcome::Retained {
+                temp_path: "/var/.owned-temp".into(),
+                reason: "no connection".into(),
+            },
+        });
+        assert_eq!(result.status, SftpTextSaveStatus::Failed);
+        assert!(result.reconnect_required);
+        assert_eq!(result.temporary_path.as_deref(), Some("/var/.owned-temp"));
+    }
+    #[test]
+    fn test_save_feedback_uncertainty_never_becomes_success() {
+        for outcome in [
+            O::CommitDispatchedUncertain {
+                destination: "/var/file.txt".into(),
+                temp_path: "/var/.temp".into(),
+                reason: "ack lost".into(),
+            },
+            O::InFlightInterruption {
+                destination: "/var/file.txt".into(),
+                reason: "deadline".into(),
+            },
+        ] {
+            assert!(!describe_sftp_text_save_outcome(&outcome).0);
+            let result = feedback(outcome);
+            assert_eq!(result.status, SftpTextSaveStatus::Uncertain);
+            assert!(result.reconnect_required && result.reread_required);
+        }
+    }
+    #[test]
+    fn test_save_feedback_pre_dispatch_uncertainty_is_refusal_with_reconnect() {
+        let result = feedback(O::AcquisitionFailure(
+            SftpAtomicRuntimeError::PendingOpenUncertainty("no ack".into()),
+        ));
+        assert_eq!(result.status, SftpTextSaveStatus::Refused);
+        assert!(result.reconnect_required);
+        assert!(result.temporary_path.is_none());
+    }
+    #[test]
+    fn test_save_feedback_optional_field_keeps_other_approval_contracts() {
+        let ordinary = DemoApprovalResponse {
+            success: true,
+            message: "ok".into(),
+            demo_only: true,
+            audit_recorded: true,
+            native_broker_verified: true,
+            sftp_save_result: None,
+        };
+        let json = serde_json::to_value(&ordinary).unwrap();
+        assert!(json.get("sftp_save_result").is_none());
+        assert!(serde_json::from_value::<DemoApprovalResponse>(json)
+            .unwrap()
+            .sftp_save_result
+            .is_none());
+    }
+}
+
+#[cfg(test)]
+mod docker_atomic_save_tests;

@@ -19,6 +19,18 @@ export interface HostItem {
   keyPath?: string | null;
   isDemo?: boolean;
   notes?: string;
+  lastConnectedAtUtc?: number | null;
+}
+
+export interface HostRecencyEntry {
+  hostId: string;
+  connectedAtUtc: number;
+  isDemo: boolean;
+}
+
+export interface RecentHostsResponse {
+  entries: HostRecencyEntry[];
+  lastError: string | null;
 }
 
 export interface HostCredentialStatus {
@@ -111,10 +123,37 @@ export type TerminalLifecycleState =
 export interface TerminalStateEvent {
   sessionId: string;
   generation: number;
-  sequence?: number;
+  sequence: number;
   state: TerminalLifecycleState;
   exitStatus?: number | null;
   errorMessage?: string | null;
+  timestampUtc: number;
+}
+
+export type HostLifecycleKind =
+  | 'connecting'
+  | 'connected'
+  | 'first_trust_required'
+  | 'host_key_changed'
+  | 'clean_exit'
+  | 'nonzero_exit'
+  | 'eof'
+  | 'abnormal_disconnect'
+  | 'disconnected'
+  | 'error';
+
+export interface HostLifecycleSummary {
+  hostId: string;
+  sessionId: string;
+  generation: number;
+  sequence: number;
+  state: TerminalLifecycleState;
+  exitStatus: number | null;
+  errorMessage: string | null;
+  kind: HostLifecycleKind;
+  label: string;
+  tooltip: string;
+  isBenign: boolean;
   timestampUtc: number;
 }
 
@@ -158,6 +197,76 @@ export interface PortForwardRule {
   totalConnections?: number;
   bytesSent?: number;
   bytesReceived?: number;
+  errorMessage?: string;
+}
+
+/**
+ * Strict tagged ownership discriminant for a persisted port forward definition.
+ */
+export type SavedPortForwardOwner =
+  | { kind: 'host'; hostId: string }
+  | { kind: 'reservation' };
+
+/**
+ * Static persistent configuration definition for a saved port forward rule.
+ * Runtime and session/credential fields are strictly excluded.
+ */
+export interface SavedPortForwardDefinition {
+  id: string;
+  owner: SavedPortForwardOwner;
+  forwardType: 'local';
+  localPort: number;
+  remoteTarget: string;
+  description: string;
+}
+
+/**
+ * Live runtime state of an active or paused port forward rule.
+ */
+export interface SavedPortForwardRuntime {
+  id: string;
+  forwardType: 'local';
+  localPort: number;
+  remoteTarget: string;
+  description: string;
+  status: 'active' | 'paused' | 'error';
+  errorMessage?: string | null;
+  sessionId: string;
+  sessionGeneration: number;
+  isTunnel: boolean;
+  activeConnections: number;
+  totalConnections: number;
+  bytesSent: number;
+  bytesReceived: number;
+}
+
+/**
+ * Individual saved port forward row combining persisted definition and optional runtime state.
+ */
+export interface SavedPortForwardRuleItem {
+  definition: SavedPortForwardDefinition;
+  runtime: SavedPortForwardRuntime | null;
+  ownerAvailable: boolean;
+  hostName: string | null;
+}
+
+/**
+ * Snapshot of persisted port forward rules, readiness, and storage status.
+ */
+export interface SavedPortForwardsSnapshot {
+  rules: SavedPortForwardRuleItem[];
+  isReady: boolean;
+  loadError: string | null;
+  lastUpdatedAtUtc: number | null;
+}
+
+/**
+ * Request payload for explicitly starting a saved port forward rule.
+ */
+export interface StartSavedPortForwardRequest {
+  ruleId: string;
+  sessionId?: string | null;
+  sessionGeneration?: number | null;
 }
 
 export interface HostProcessItem {
@@ -322,4 +431,110 @@ export interface AuditEventItem {
   detailSummary: string;
   previousEventHash: string;
   eventHash: string;
+}
+
+export interface RemoteLogTailRequest {
+  hostId: string;
+  sessionId: string;
+  generation: number;
+  path: string;
+  maxBytes?: number;
+  sinceOffset?: number;
+}
+
+export interface RemoteLogTailResponse {
+  hostId: string;
+  sessionId: string;
+  generation: number;
+  path: string;
+  content: string;
+  totalBytes: number;
+  readBytes: number;
+  truncated: boolean;
+  isEmpty: boolean;
+  lineCount: number;
+  timestampUtc: number;
+  snapshotId?: string | null;
+  snapshotStatus?: string | null;
+  expiresAtUtc?: number | null;
+  redactionCount?: number;
+  sourceTimestampUtc?: number;
+  sanitizedExcerptBytes?: number;
+  sanitizedExcerptLines?: number;
+  excerptTruncated?: boolean;
+  follow?: string | null;
+  endOffset?: number | null;
+}
+
+export interface RemoteLogContextAttachment {
+  snapshotId: string;
+  hostId: string;
+  sessionId: string;
+  generation: number;
+  path: string;
+  truncated: boolean;
+  stagedAt: number;
+  expiresAtUtc?: number | null;
+  redactionCount?: number;
+  lineCount?: number;
+  readBytes?: number;
+  totalBytes?: number;
+  sourceTimestampUtc?: number;
+  sanitizedExcerptBytes?: number;
+  sanitizedExcerptLines?: number;
+  excerptTruncated?: boolean;
+}
+
+export type HostToolTab = 'sftp' | 'ports' | 'processes' | 'docker' | 'snippets' | 'tasks';
+
+export const VALID_HOST_TOOL_TABS: readonly HostToolTab[] = [
+  'sftp',
+  'ports',
+  'processes',
+  'docker',
+  'snippets',
+  'tasks',
+] as const;
+
+export const DEFAULT_HOST_TOOL_TAB: HostToolTab = 'sftp';
+
+export function normalizeHostToolTab(raw: unknown): HostToolTab {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (
+      trimmed === 'sftp' ||
+      trimmed === 'ports' ||
+      trimmed === 'processes' ||
+      trimmed === 'docker' ||
+      trimmed === 'snippets' ||
+      trimmed === 'tasks'
+    ) {
+      return trimmed as HostToolTab;
+    }
+  }
+  return DEFAULT_HOST_TOOL_TAB;
+}
+
+export interface RuntimeProfileStatus {
+  isIsolatedTrial: boolean;
+  profileDir?: string | null;
+  dataDir?: string | null;
+  stagingDir?: string | null;
+  webview2Dir?: string | null;
+  memoryOnlyCredentials: boolean;
+  sshAgentSupported: boolean;
+}
+
+export interface LocalDataFile {
+  filename: string;
+  description: string;
+  exists: boolean;
+  sizeBytes: number;
+}
+
+export interface LocalDataInventory {
+  dataDirectory: string;
+  files: LocalDataFile[];
+  hostsWithCredentials: string[];
+  credentialQueryFailed: boolean;
 }

@@ -67,6 +67,18 @@ export interface DemoApprovalResult {
   demoOnly: boolean;
   auditRecorded: boolean;
   nativeBrokerVerified: boolean;
+  sftpSaveResult?: SftpTextSaveResult;
+}
+
+export interface SftpTextSaveResult {
+  status: 'confirmed' | 'conflict' | 'refused' | 'failed' | 'uncertain';
+  hostId: string;
+  sessionId: string;
+  generation: number;
+  path: string;
+  reconnectRequired: boolean;
+  rereadRequired: boolean;
+  temporaryPath: string | null;
 }
 
 export interface SecurityPolicySummary {

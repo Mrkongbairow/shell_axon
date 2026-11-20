@@ -67,7 +67,7 @@ impl DiagnosticEngine {
         let summary = self.conversations.create(crate::api::DEMO_HOST_ID, now);
         let conversation_id = summary.id;
 
-        self.conversations.record_exchange(
+        let _ = self.conversations.record_exchange(
             Some(&conversation_id),
             crate::api::DEMO_HOST_ID,
             "帮我排查这台服务器的 502 错误",
@@ -102,7 +102,7 @@ impl DiagnosticEngine {
         evidence: Option<Vec<String>>,
         proposed_operation: Option<ProposedOperationCard>,
         now_utc: i64,
-    ) -> AiChatMessage {
+    ) -> Result<AiChatMessage, String> {
         // Redact the user prompt before it is persisted, so a pasted secret never
         // reaches disk.
         let clean_prompt = ProviderDispatcher::sanitize_prompt(user_prompt);
@@ -384,7 +384,7 @@ impl DiagnosticEngine {
             evidence,
             proposed_op,
             now_utc,
-        );
+        )?;
 
         Ok(assistant_msg)
     }
@@ -457,6 +457,8 @@ mod tests {
             provider_id: None,
             request_id: None,
             conversation_id: None,
+            log_snapshot_id: None,
+            log_approval_token: None,
         };
 
         let err = engine
@@ -488,6 +490,8 @@ mod tests {
             provider_id: None,
             request_id: None,
             conversation_id: None,
+            log_snapshot_id: None,
+            log_approval_token: None,
         };
 
         let res = engine
@@ -538,6 +542,8 @@ mod tests {
             provider_id: None,
             request_id: None,
             conversation_id: None,
+            log_snapshot_id: None,
+            log_approval_token: None,
         };
 
         let res = engine.process_prompt(&mut broker, req, 1700000000);
@@ -568,6 +574,8 @@ mod tests {
             provider_id: None,
             request_id: None,
             conversation_id: None,
+            log_snapshot_id: None,
+            log_approval_token: None,
         };
         engine
             .process_prompt(&mut broker, req, 1700000000)

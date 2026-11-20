@@ -1,38 +1,49 @@
-/* Shellaxon Dark Design System */
+/* Shellaxon Dark Design System - Dark Slate & Restrained Teal */
 :root {
-  --bg-app: #0c1017;
+  /* 背景与表面层级 */
+  --bg-page: #05070a;
+  --bg-app: #0b0e14;
   --bg-sidebar: #0f141d;
   --bg-panel: #131924;
   --bg-surface: #18202d;
   --bg-surface-elevated: #1e2736;
   --bg-surface-hover: #242f40;
-  --bg-terminal: #0b0f15;
-  --bg-input: #121822;
+  --bg-terminal: #07090e;
+  --bg-input: #10151f;
 
-  --border-subtle: #212c3b;
-  --border-strong: #2d3b4e;
+  /* 分割线与边框 */
+  --border-subtle: #1c2636;
+  --border-default: #253347;
+  --border-strong: #33445d;
   --border-focus: #10b981;
 
+  /* 语义状态色彩 */
   --accent-teal: #10b981;
-  --accent-teal-soft: rgba(16, 185, 129, 0.15);
+  --accent-teal-soft: rgba(16, 185, 129, 0.14);
   --accent-teal-hover: #059669;
+
+  --accent-indigo: #6366f1;
+  --accent-indigo-soft: rgba(99, 102, 241, 0.14);
 
   --accent-purple: #8b5cf6;
   --accent-purple-soft: rgba(139, 92, 246, 0.15);
   --accent-purple-hover: #7c3aed;
 
   --status-green: #10b981;
+  --status-warn: #f59e0b;
+  --status-danger: #ef4444;
   --status-red: #ef4444;
   --status-amber: #f59e0b;
   --status-blue: #3b82f6;
 
-  --text-primary: #f1f5f9;
+  /* 文字阶梯 */
+  --text-primary: #f8fafc;
   --text-secondary: #94a3b8;
   --text-muted: #64748b;
-  --text-inverse: #0b0f15;
+  --text-inverse: #020617;
 
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 
   --radius-sm: 4px;
   --radius-md: 6px;
@@ -90,12 +101,12 @@ a:focus-visible,
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #232c3a;
+  background: var(--border-default);
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #334155;
+  background: var(--border-strong);
 }
 
 /* Base button resets */

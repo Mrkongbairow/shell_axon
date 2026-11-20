@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mount, unmount, tick } from 'svelte';
 import ConnectionManager from '../components/ConnectionManager.svelte';
+import ConnectionFeedbackHarness from './fixtures/ConnectionFeedbackHarness.svelte';
 import type { HostItem } from '../types/workspace';
 import * as tauriClient from '../services/tauriClient';
 
@@ -61,19 +62,53 @@ const mockHosts: HostItem[] = [
 
 describe('ConnectionManager Host Lifecycle & Form Validation', () => {
   let target: HTMLElement;
+  const mountedInstances = new Set<Record<string, unknown>>();
+
+  function safeMount<T extends Record<string, unknown>>(comp: any, opts: any): T {
+    const inst = mount(comp, opts);
+    mountedInstances.add(inst as Record<string, unknown>);
+    return inst as T;
+  }
+
+  async function safeUnmount(inst: any) {
+    if (mountedInstances.has(inst)) {
+      mountedInstances.delete(inst);
+      await unmount(inst);
+    }
+  }
 
   beforeEach(() => {
+    mountedInstances.clear();
     target = document.createElement('div');
     document.body.appendChild(target);
   });
 
-  afterEach(() => {
-    document.body.innerHTML = '';
-    vi.restoreAllMocks();
+  afterEach(async () => {
+    const cleanupErrors: unknown[] = [];
+    for (const inst of Array.from(mountedInstances)) {
+      mountedInstances.delete(inst);
+      try {
+        await unmount(inst);
+      } catch (err) {
+        cleanupErrors.push(err);
+      }
+    }
+
+    try {
+      await flushUi();
+      document.body.innerHTML = '';
+      vi.restoreAllMocks();
+    } catch (err) {
+      cleanupErrors.push(err);
+    }
+
+    if (cleanupErrors.length > 0) {
+      throw cleanupErrors[0];
+    }
   });
 
   it('renders host items grouped by environment with correct badges', async () => {
-    const component = mount(ConnectionManager, {
+    const component = safeMount(ConnectionManager, {
       target,
       props: {
         hosts: mockHosts,
@@ -90,7 +125,51 @@ describe('ConnectionManager Host Lifecycle & Form Validation', () => {
     const selectedItem = target.querySelector('[data-testid="host-item-web-prod-01"]');
     expect(selectedItem?.classList.contains('selected')).toBe(true);
 
-    unmount(component);
+    await safeUnmount(component);
+  });
+
+  it('renders neutral indicator for persisted online hosts without live sessions, and connects dynamically when session is provided', async () => {
+    const harness = safeMount<any>(ConnectionFeedbackHarness, {
+      target,
+    });
+    harness.setHosts(mockHosts);
+    harness.setSelectedHostId('web-prod-01');
+    harness.setSessions({});
+    await flushUi();
+
+    // mockHosts[0] (web-prod-01) has status: 'online' in profile, but must NOT show connected green dot
+    const statusDot = target.querySelector('[data-testid="host-status-web-prod-01"]');
+    expect(statusDot).not.toBeNull();
+    expect(statusDot?.classList.contains('connected')).toBe(false);
+    expect(statusDot?.classList.contains('status-online')).toBe(false);
+    expect(statusDot?.classList.contains('idle')).toBe(true);
+    expect(statusDot?.getAttribute('title')).toBe('未连接');
+
+    // 2. Dynamically provide active connected session without remounting
+    harness.setSessions({
+      'web-prod-01': {
+        sessionId: 'sess-01',
+        generation: 1,
+        hostId: 'web-prod-01',
+        hostName: 'web-prod-01',
+        lastActivityUtc: 100,
+        isDemo: false,
+        status: 'connected',
+      },
+    });
+    await flushUi();
+
+    const activeDot = target.querySelector('[data-testid="host-status-web-prod-01"]');
+    expect(activeDot?.classList.contains('connected')).toBe(true);
+    expect(activeDot?.classList.contains('status-online')).toBe(true);
+    expect(activeDot?.getAttribute('title')).toBe('已连接');
+
+    // api-dev-01 remains neutral
+    const devDot = target.querySelector('[data-testid="host-status-api-dev-01"]');
+    expect(devDot?.classList.contains('connected')).toBe(false);
+    expect(devDot?.classList.contains('idle')).toBe(true);
+
+    await safeUnmount(harness);
   });
 
   it('filters hosts by search query', async () => {
@@ -177,9 +256,8 @@ describe('ConnectionManager Host Lifecycle & Form Validation', () => {
     portInput.value = '5432';
     portInput.dispatchEvent(new Event('input'));
 
-    const authSelect = target.querySelector('#f-auth') as HTMLSelectElement;
-    authSelect.value = 'password';
-    authSelect.dispatchEvent(new Event('change'));
+    const authRadio = target.querySelector('[data-testid="auth-radio-password"]') as HTMLInputElement;
+    authRadio.click();
     await flushUi();
     const passwordInput = target.querySelector('[data-testid="input-host-password"]') as HTMLInputElement;
     passwordInput.value = 'test-password';
@@ -319,6 +397,8 @@ describe('ConnectionManager Host Lifecycle & Form Validation', () => {
     const nameInput = target.querySelector('[data-testid="input-host-name"]') as HTMLInputElement;
     const hostInput = target.querySelector('[data-testid="input-host-address"]') as HTMLInputElement;
     const portInput = target.querySelector('[data-testid="input-host-port"]') as HTMLInputElement;
+    (target.querySelector('[data-testid="advanced-settings-summary"]') as HTMLElement).click();
+    await flushUi();
     const isDemoCheckbox = target.querySelector('[data-testid="checkbox-is-demo"]') as HTMLInputElement;
 
     nameInput.value = 'staging-cluster';
@@ -358,6 +438,9 @@ describe('ConnectionManager Host Lifecycle & Form Validation', () => {
 
     await flushUi();
     (target.querySelector('[data-testid="btn-add-host"]') as HTMLButtonElement).click();
+    await flushUi();
+
+    (target.querySelector('[data-testid="advanced-settings-summary"]') as HTMLElement).click();
     await flushUi();
 
     const groupSelect = target.querySelector('[data-testid="select-host-group"]') as HTMLSelectElement;
@@ -401,6 +484,9 @@ describe('ConnectionManager Host Lifecycle & Form Validation', () => {
     (target.querySelector('[data-testid="btn-add-host"]') as HTMLButtonElement).click();
     await flushUi();
 
+    (target.querySelector('[data-testid="advanced-settings-summary"]') as HTMLElement).click();
+    await flushUi();
+
     const protoSelect = target.querySelector(
       '[data-testid="select-host-protocol"]'
     ) as HTMLSelectElement;
@@ -429,6 +515,9 @@ describe('ConnectionManager Host Lifecycle & Form Validation', () => {
     const editBtn = hostItem.querySelector('.edit-btn') as HTMLButtonElement | null;
     if (editBtn) {
       editBtn.click();
+      await flushUi();
+
+      (target.querySelector('[data-testid="advanced-settings-summary"]') as HTMLElement).click();
       await flushUi();
 
       const protoSelect = target.querySelector(
@@ -460,6 +549,8 @@ describe('ConnectionManager Host Lifecycle & Form Validation', () => {
     await flushUi();
 
     (target.querySelector('[data-testid="btn-add-host"]') as HTMLButtonElement).click();
+    await flushUi();
+    (target.querySelector('[data-testid="advanced-settings-summary"]') as HTMLElement).click();
     await flushUi();
     (target.querySelector('[data-testid="btn-create-group"]') as HTMLButtonElement).click();
     await flushUi();
@@ -611,32 +702,32 @@ describe('ConnectionManager Host Lifecycle & Form Validation', () => {
 
     const nameInput = target.querySelector('[data-testid="input-host-name"]') as HTMLInputElement;
     const hostInput = target.querySelector('[data-testid="input-host-address"]') as HTMLInputElement;
-    const authSelect = target.querySelector('#f-auth') as HTMLSelectElement;
+    const authRadio = target.querySelector('[data-testid="auth-radio-password"]') as HTMLInputElement;
     nameInput.value = savedHost.name;
     nameInput.dispatchEvent(new Event('input'));
     hostInput.value = savedHost.host;
     hostInput.dispatchEvent(new Event('input'));
-    authSelect.value = 'password';
-    authSelect.dispatchEvent(new Event('change'));
+    authRadio.click();
     await flushUi();
     const passwordInput = target.querySelector('[data-testid="input-host-password"]') as HTMLInputElement;
     passwordInput.value = 'temporary-test-secret';
     passwordInput.dispatchEvent(new Event('input'));
 
     (target.querySelector('.modal-form') as HTMLFormElement).dispatchEvent(new Event('submit'));
-    await flushUi();
+    await vi.waitFor(() => {
+      expect(onConnectHost).toHaveBeenCalledWith(savedHost);
+      expect(target.querySelector('[role="dialog"]')).toBeNull();
+    });
 
     expect(onSaveHost).toHaveBeenCalledTimes(1);
     expect(setCredentials).toHaveBeenCalledWith(expect.objectContaining({
       hostId: savedHost.id,
       password: 'temporary-test-secret',
     }));
-    expect(onConnectHost).toHaveBeenCalledWith(savedHost);
     expect(onSaveHost.mock.invocationCallOrder[0]).toBeLessThan(setCredentials.mock.invocationCallOrder[0]!);
     expect(setCredentials.mock.invocationCallOrder[0]).toBeLessThan(onConnectHost.mock.invocationCallOrder[0]!);
-    expect(target.querySelector('[role="dialog"]')).toBeNull();
 
-    unmount(component);
+    await unmount(component);
   });
 
   it('keeps the dialog open with a precise error while clearing plaintext after keyring storage', async () => {
@@ -676,27 +767,28 @@ describe('ConnectionManager Host Lifecycle & Form Validation', () => {
 
     const nameInput = target.querySelector('[data-testid="input-host-name"]') as HTMLInputElement;
     const hostInput = target.querySelector('[data-testid="input-host-address"]') as HTMLInputElement;
-    const authSelect = target.querySelector('#f-auth') as HTMLSelectElement;
+    const authRadio = target.querySelector('[data-testid="auth-radio-password"]') as HTMLInputElement;
     nameInput.value = savedHost.name;
     nameInput.dispatchEvent(new Event('input'));
     hostInput.value = savedHost.host;
     hostInput.dispatchEvent(new Event('input'));
-    authSelect.value = 'password';
-    authSelect.dispatchEvent(new Event('change'));
+    authRadio.click();
     await flushUi();
     const passwordInput = target.querySelector('[data-testid="input-host-password"]') as HTMLInputElement;
     passwordInput.value = 'temporary-test-secret';
     passwordInput.dispatchEvent(new Event('input'));
 
     (target.querySelector('.modal-form') as HTMLFormElement).dispatchEvent(new Event('submit'));
-    await flushUi();
+    await vi.waitFor(() => {
+      expect(onConnectHost).toHaveBeenCalledWith(savedHost);
+      expect(target.querySelector('[role="alert"]')?.textContent).toContain('连接失败：目标端口拒绝连接');
+    });
 
     expect(target.querySelector('[role="dialog"]')).not.toBeNull();
-    expect(target.querySelector('[role="alert"]')?.textContent).toContain('连接失败：目标端口拒绝连接');
     expect((target.querySelector('[data-testid="input-host-password"]') as HTMLInputElement).value).toBe('');
     expect(target.textContent).toContain('已配置安全密码');
 
-    unmount(component);
+    await unmount(component);
   });
 
   it('exposes an explicit host-list collapse control', async () => {

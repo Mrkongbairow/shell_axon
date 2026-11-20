@@ -1,7 +1,9 @@
 //! Host management module.
 
 pub mod groups;
+pub mod jump;
 pub mod model;
+pub mod recency;
 pub mod store;
 
 pub use groups::{
@@ -9,4 +11,5 @@ pub use groups::{
     MAX_GROUP_NAME_CHARS, UNGROUPED_LABEL,
 };
 pub use model::{AuthMethod, HostProfile, HostProtocol};
+pub use recency::{HostRecencyEntry, HostRecencyRecord, RecentHostStore, RecentHostsResponse};
 pub use store::HostStore;

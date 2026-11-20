@@ -1,0 +1,230 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" width="1440" height="900">
+  <defs>
+    <style>
+      .txt-base { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; }
+      .txt-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+    </style>
+  </defs>
+
+  <!-- 总体背景与模拟桌面窗口外框 -->
+  <rect x="0" y="0" width="1440" height="900" fill="#05070a" />
+  <rect x="20" y="20" width="1400" height="860" rx="10" fill="#0b0e14" stroke="#253347" stroke-width="1" />
+
+  <!-- ===================================================================== -->
+  <!-- 1. 顶部整合型标题与多标签栏 (40px) -->
+  <!-- ===================================================================== -->
+  <rect x="20" y="20" width="1400" height="40" fill="#0f141d" />
+  <line x1="20" y1="60" x2="1420" y2="60" stroke="#1c2636" stroke-width="1" />
+
+  <!-- Logo -->
+  <rect x="34" y="29" width="22" height="22" rx="4" fill="#10b981" />
+  <text x="45" y="44" class="txt-mono" fill="#020617" font-size="11" font-weight="bold" text-anchor="middle">&gt;_</text>
+  <text x="64" y="45" class="txt-base" fill="#f8fafc" font-size="13" font-weight="700">Shellaxon</text>
+
+  <!-- 会话多标签列表 -->
+  <!-- Tab 1: web-prod-01 (激活) -->
+  <rect x="156" y="26" width="134" height="28" rx="4" fill="#131924" stroke="#253347" stroke-width="1" />
+  <circle cx="170" cy="40" r="3.5" fill="#10b981" />
+  <text x="181" y="44" class="txt-mono" fill="#f8fafc" font-size="12" font-weight="600">web-prod-01</text>
+  <text x="276" y="44" class="txt-base" fill="#64748b" font-size="12">×</text>
+
+  <!-- Tab 2: api-gw-02 -->
+  <rect x="296" y="26" width="124" height="28" rx="4" fill="transparent" />
+  <circle cx="310" cy="40" r="3.5" fill="#64748b" />
+  <text x="321" y="44" class="txt-mono" fill="#94a3b8" font-size="12">api-gw-02</text>
+  <text x="406" y="44" class="txt-base" fill="#64748b" font-size="12">×</text>
+
+  <!-- Tab 3: db-node-01 -->
+  <rect x="426" y="26" width="124" height="28" rx="4" fill="transparent" />
+  <circle cx="440" cy="40" r="3.5" fill="#64748b" />
+  <text x="451" y="44" class="txt-mono" fill="#94a3b8" font-size="12">db-node-01</text>
+  <text x="536" y="44" class="txt-base" fill="#64748b" font-size="12">×</text>
+
+  <!-- 新建标签按钮 (+) -->
+  <rect x="556" y="27" width="26" height="26" rx="4" fill="transparent" stroke="#253347" stroke-width="1" stroke-dasharray="2 2" />
+  <text x="569" y="44" class="txt-base" fill="#64748b" font-size="14" text-anchor="middle">+</text>
+
+  <!-- 右侧端点状态胶囊 -->
+  <rect x="946" y="28" width="186" height="24" rx="12" fill="#131924" stroke="#1c2636" stroke-width="1" />
+  <text x="958" y="44" class="txt-mono" fill="#64748b" font-size="11">SSH 22 · ops@10.0.1.12</text>
+  <text x="1106" y="44" class="txt-mono" fill="#10b981" font-size="11">● 18ms</text>
+
+  <!-- 工作区模式预设切换器 -->
+  <rect x="1144" y="27" width="206" height="26" rx="4" fill="#131924" stroke="#253347" stroke-width="1" />
+  <!-- 预设 1: 终端专注 (默认激活) -->
+  <rect x="1146" y="29" width="66" height="22" rx="3" fill="#1e2736" />
+  <text x="1179" y="44" class="txt-base" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle">终端专注</text>
+  <!-- 预设 2: 文件协同 -->
+  <text x="1246" y="44" class="txt-base" fill="#64748b" font-size="10.5" text-anchor="middle">文件协同</text>
+  <!-- 预设 3: AI 排障 -->
+  <text x="1314" y="44" class="txt-base" fill="#64748b" font-size="10.5" text-anchor="middle">AI 排障</text>
+
+  <!-- 窗口控制三色圆点 -->
+  <circle cx="1370" cy="40" r="5" fill="#eab308" />
+  <circle cx="1388" cy="40" r="5" fill="#22c55e" />
+  <circle cx="1406" cy="40" r="5" fill="#ef4444" />
+
+  <!-- ===================================================================== -->
+  <!-- 2. 全局活动导航条 (48px) -->
+  <!-- ===================================================================== -->
+  <rect x="20" y="60" width="48" height="820" fill="#0f141d" />
+  <line x1="68" y1="60" x2="68" y2="880" stroke="#1c2636" stroke-width="1" />
+
+  <!-- 主机管理按钮 (激活态，带左侧亮绿指示条) -->
+  <rect x="20" y="72" width="3" height="26" fill="#10b981" />
+  <rect x="26" y="67" width="36" height="36" rx="6" fill="#10b981" fill-opacity="0.14" />
+  <rect x="34" y="74" width="20" height="8" rx="2" fill="none" stroke="#10b981" stroke-width="1.8" />
+  <rect x="34" y="86" width="20" height="8" rx="2" fill="none" stroke="#10b981" stroke-width="1.8" />
+  <circle cx="39" cy="78" r="1" fill="#10b981" />
+  <circle cx="39" cy="90" r="1" fill="#10b981" />
+
+  <!-- 终端按钮 -->
+  <polyline points="38 126 44 120 38 114" fill="none" stroke="#64748b" stroke-width="1.8" />
+  <line x1="46" y1="126" x2="54" y2="126" stroke="#64748b" stroke-width="1.8" />
+
+  <!-- SFTP 文件与工具按钮 (抽屉式，默认折叠) -->
+  <path d="M54 167a2 2 0 0 1-2 2H36a2 2 0 0 1-2-2v-14a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" fill="none" stroke="#64748b" stroke-width="1.8" />
+
+  <!-- AI 排障助手按钮 (抽屉式，默认折叠) -->
+  <path d="M44 195 l2.2 6.6 L53 204 l-6.8 2.5 L44 213 l-2.2-6.6 L35 204 l6.8-2.5 z" fill="none" stroke="#64748b" stroke-width="1.8" />
+
+  <!-- 底部设置按钮 -->
+  <circle cx="44" cy="848" r="3.5" fill="none" stroke="#64748b" stroke-width="1.8" />
+  <path d="M49 845 l3-1 M39 851 l-3 1 M44 840 v-3 M44 856 v3 M49 851 l2 2 M39 845 l-2-2" stroke="#64748b" stroke-width="1.8" />
+
+  <!-- ===================================================================== -->
+  <!-- 3. 主机管理列表面板 (默认 260px，边界 [200, 560]) -->
+  <!-- ===================================================================== -->
+  <rect x="68" y="60" width="260" height="820" fill="#131924" />
+  <line x1="328" y1="60" x2="328" y2="880" stroke="#1c2636" stroke-width="1" />
+
+  <!-- 面板标题条 -->
+  <text x="82" y="84" class="txt-base" fill="#f8fafc" font-size="12" font-weight="600">主机管理</text>
+  <text x="282" y="84" class="txt-base" fill="#64748b" font-size="13">+</text>
+  <text x="306" y="84" class="txt-base" fill="#64748b" font-size="12">✕</text>
+  <line x1="68" y1="98" x2="328" y2="98" stroke="#1c2636" stroke-width="1" />
+
+  <!-- 搜索框 -->
+  <rect x="80" y="106" width="236" height="28" rx="4" fill="#10151f" stroke="#253347" stroke-width="1" />
+  <circle cx="94" cy="120" r="4" fill="none" stroke="#64748b" stroke-width="1.5" />
+  <line x1="97" y1="123" x2="102" y2="128" stroke="#64748b" stroke-width="1.5" />
+  <text x="108" y="124" class="txt-base" fill="#64748b" font-size="11">搜索主机名称、IP...</text>
+
+  <!-- 分组标签条 -->
+  <rect x="80" y="142" width="44" height="20" rx="3" fill="#1e2736" />
+  <text x="102" y="156" class="txt-base" fill="#f8fafc" font-size="11" font-weight="600" text-anchor="middle">全部</text>
+  <text x="150" y="156" class="txt-base" fill="#64748b" font-size="11">★ 收藏</text>
+  <text x="210" y="156" class="txt-base" fill="#64748b" font-size="11">最近连接</text>
+  <line x1="68" y1="170" x2="328" y2="170" stroke="#1c2636" stroke-width="1" />
+
+  <!-- 主机树形分组 1: 生产环境 -->
+  <text x="82" y="190" class="txt-base" fill="#64748b" font-size="11" font-weight="600">▼ 生产环境 (3)</text>
+
+  <!-- 主机项 1: web-prod-01 (激活选中) -->
+  <rect x="68" y="200" width="260" height="42" fill="#283447" />
+  <rect x="68" y="200" width="3" height="42" fill="#10b981" />
+  <circle cx="86" cy="221" r="3.5" fill="#10b981" />
+  <text x="98" y="217" class="txt-mono" fill="#f8fafc" font-size="12" font-weight="600">web-prod-01</text>
+  <text x="98" y="233" class="txt-mono" fill="#94a3b8" font-size="10">SSH · 10.0.1.12</text>
+  <text x="306" y="225" class="txt-base" fill="#64748b" font-size="12">✎</text>
+
+  <!-- 主机项 2: api-gw-02 -->
+  <circle cx="86" cy="261" r="3.5" fill="#64748b" />
+  <text x="98" y="257" class="txt-mono" fill="#94a3b8" font-size="12">api-gw-02</text>
+  <text x="98" y="273" class="txt-mono" fill="#64748b" font-size="10">SSH · 10.0.1.13</text>
+
+  <!-- 主机项 3: db-node-01 -->
+  <circle cx="86" cy="301" r="3.5" fill="#64748b" />
+  <text x="98" y="297" class="txt-mono" fill="#94a3b8" font-size="12">db-node-01</text>
+  <text x="98" y="313" class="txt-mono" fill="#64748b" font-size="10">SSH · 10.0.1.14</text>
+
+  <!-- 主机树形分组 2: 测试环境 -->
+  <text x="82" y="345" class="txt-base" fill="#64748b" font-size="11" font-weight="600">▼ 测试环境 (1)</text>
+  <circle cx="86" cy="367" r="3.5" fill="#64748b" />
+  <text x="98" y="363" class="txt-mono" fill="#94a3b8" font-size="12">dev-sandbox-01</text>
+  <text x="98" y="379" class="txt-mono" fill="#64748b" font-size="10">SSH · 192.168.1.50</text>
+
+  <!-- 主机树形分组 3: 网关分组 (逻辑分类标签) -->
+  <text x="82" y="411" class="txt-base" fill="#64748b" font-size="11" font-weight="600">▼ 网关组 (1)</text>
+  <circle cx="86" cy="433" r="3.5" fill="#64748b" />
+  <text x="98" y="429" class="txt-mono" fill="#94a3b8" font-size="12">bastion-gateway</text>
+  <text x="98" y="445" class="txt-mono" fill="#64748b" font-size="10">SSH · 203.0.113.10</text>
+
+  <!-- 底部固定新建按钮 -->
+  <line x1="68" y1="828" x2="328" y2="828" stroke="#1c2636" stroke-width="1" />
+  <rect x="80" y="836" width="236" height="32" rx="4" fill="#1e2736" stroke="#253347" stroke-width="1" />
+  <text x="198" y="856" class="txt-base" fill="#f8fafc" font-size="11" font-weight="500" text-anchor="middle">+ 新建主机连接</text>
+
+  <!-- ===================================================================== -->
+  <!-- 4. 中央终端核心工作区 (Terminal-First，占满右侧全部 1092px 空间) -->
+  <!-- ===================================================================== -->
+  <rect x="328" y="60" width="1092" height="820" fill="#07090e" />
+
+  <!-- 终端顶置紧凑信息条 (30px) -->
+  <rect x="328" y="60" width="1092" height="30" fill="#090c12" />
+  <line x1="328" y1="90" x2="1420" y2="90" stroke="#1c2636" stroke-width="1" />
+  <circle cx="342" cy="75" r="3" fill="#10b981" />
+  <text x="352" y="79" class="txt-mono" fill="#10b981" font-size="11">ops@web-prod-01: /var/www/app</text>
+  <text x="580" y="79" class="txt-mono" fill="#64748b" font-size="11">| xterm-256color · UTF-8 · 缓冲区受限保护</text>
+  <text x="1350" y="79" class="txt-base" fill="#64748b" font-size="11">⌫ 清屏</text>
+  <text x="1394" y="79" class="txt-base" fill="#64748b" font-size="11">📂 SFTP</text>
+
+  <!-- 终端纯粹命令行渲染画布 -->
+  <g class="txt-mono" font-size="13">
+    <text x="346" y="122" fill="#64748b">Last login: Thu Oct 29 14:32:10 2026 from 10.0.1.1</text>
+    <text x="346" y="142" fill="#64748b">Linux web-prod-01 5.15.0-89-generic #99-Ubuntu SMP x86_64</text>
+
+    <!-- 命令行 1 -->
+    <text x="346" y="180">
+      <tspan fill="#10b981" font-weight="600">ops@web-prod-01</tspan>
+      <tspan fill="#f8fafc">:</tspan>
+      <tspan fill="#38bdf8">/var/www/app</tspan>
+      <tspan fill="#f8fafc">$ sudo systemctl status app</tspan>
+    </text>
+    <text x="346" y="202" fill="#e2e8f0">● app.service - Production Web Application Backend</text>
+    <text x="346" y="222" fill="#94a3b8">     Loaded: loaded (/etc/systemd/system/app.service; enabled; vendor preset: enabled)</text>
+    <text x="346" y="242">
+      <tspan fill="#94a3b8">     Active: </tspan>
+      <tspan fill="#ef4444" font-weight="bold">inactive (dead)</tspan>
+      <tspan fill="#94a3b8"> since Thu 2026-10-29 09:30:15 UTC; 5h ago</tspan>
+    </text>
+    <text x="346" y="262" fill="#94a3b8">    Process: 1420 ExecStart=/usr/bin/node server.js (code=exited, status=0/SUCCESS)</text>
+
+    <!-- 命令行 2 -->
+    <text x="346" y="300">
+      <tspan fill="#10b981" font-weight="600">ops@web-prod-01</tspan>
+      <tspan fill="#f8fafc">:</tspan>
+      <tspan fill="#38bdf8">/var/www/app</tspan>
+      <tspan fill="#f8fafc">$ curl -I http://127.0.0.1:3000</tspan>
+    </text>
+    <text x="346" y="322" fill="#f87171">curl: (7) Failed to connect to 127.0.0.1 port 3000: Connection refused</text>
+
+    <!-- 命令行 3 -->
+    <text x="346" y="360">
+      <tspan fill="#10b981" font-weight="600">ops@web-prod-01</tspan>
+      <tspan fill="#f8fafc">:</tspan>
+      <tspan fill="#38bdf8">/var/www/app</tspan>
+      <tspan fill="#f8fafc">$ tail -n 2 /var/log/nginx/error.log</tspan>
+    </text>
+    <text x="346" y="382" fill="#cbd5e1">2026/10/29 09:41:02 [error] 1832#1832: *4 connect() failed (111: Connection refused) while connecting to upstream: 127.0.0.1:3000</text>
+    <text x="346" y="402" fill="#cbd5e1">2026/10/29 09:41:05 [error] 1832#1832: *5 connect() failed (111: Connection refused) while connecting to upstream: 127.0.0.1:3000</text>
+
+    <!-- 命令行 4: 等待输入行与光标 -->
+    <text x="346" y="440">
+      <tspan fill="#10b981" font-weight="600">ops@web-prod-01</tspan>
+      <tspan fill="#f8fafc">:</tspan>
+      <tspan fill="#38bdf8">/var/www/app</tspan>
+      <tspan fill="#f8fafc">$ </tspan>
+    </text>
+    <rect x="584" y="428" width="8" height="15" fill="#10b981" />
+  </g>
+
+  <!-- 终端内温和报错气泡卡片 (温和提示，仅建议排障，绝不干扰输入) -->
+  <rect x="896" y="804" width="504" height="54" rx="6" fill="#18202d" stroke="#33445d" stroke-width="1" />
+  <rect x="896" y="804" width="4" height="54" rx="2" fill="#f59e0b" />
+  <text x="914" y="826" class="txt-base" fill="#f59e0b" font-size="11.5" font-weight="600">检测到异常报错：</text>
+  <text x="1006" y="826" class="txt-base" fill="#94a3b8" font-size="11.5">Nginx 报告 502 Bad Gateway (上游端口 3000 拒绝连接)</text>
+  <text x="914" y="846" class="txt-base" fill="#64748b" font-size="10.5">默认终端专注模式 · SFTP与AI抽屉保持彻底折叠，100% 空间归还终端</text>
+  <rect x="1290" y="817" width="98" height="28" rx="4" fill="#6366f1" />
+  <text x="1339" y="835" class="txt-base" fill="#ffffff" font-size="11" font-weight="600" text-anchor="middle">向 AI 请求排障 →</text>
+</svg>

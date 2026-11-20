@@ -33,6 +33,7 @@ declare module '@xterm/xterm' {
     rows: number;
     element?: HTMLElement;
     textarea?: HTMLTextAreaElement;
+    options: ITerminalOptions;
 
     constructor(options?: ITerminalOptions);
     open(parent: HTMLElement): void;

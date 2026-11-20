@@ -9,6 +9,9 @@
 
 use crate::security::broker::generate_os_random_id;
 use crate::security::ids::ProposalId;
+use crate::session::sftp_text_revision::{
+    SftpFileAttributes, SftpRevisionContext, SftpTextReadSnapshot, SftpTextRevisionRegistry,
+};
 use crate::session::transport::SshSessionHandle;
 use russh_sftp::protocol::OpenFlags;
 use serde::{Deserialize, Serialize};
@@ -32,6 +35,360 @@ pub const CHUNK_SIZE: usize = 64 * 1024; // 64 KiB
 pub const EVENT_SFTP_PROGRESS: &str = "shellaxon://sftp-transfer-progress";
 pub const SFTP_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 pub const SFTP_TRANSFER_IO_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_LOG_TAIL_BYTES: u64 = 32 * 1024; // 32 KiB default
+pub const MAX_LOG_TAIL_BYTES: u64 = 64 * 1024; // 64 KiB hard cap
+pub const MAX_LOG_LINES: usize = 500; // bounded lines
+
+/// Strongly-typed raw result of a bounded log-tail read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawLogTailResult {
+    pub content: String,
+    pub total_bytes: u64,
+    pub read_bytes: u64,
+    pub truncated: bool,
+    pub is_empty: bool,
+    pub line_count: usize,
+}
+
+/// Validates that remote metadata attributes represent a regular file with a known size.
+/// Rejects missing permissions, ambiguous file type (0), non-regular file types, and missing size.
+pub fn validate_log_file_metadata(
+    permissions: Option<u32>,
+    size: Option<u64>,
+) -> Result<u64, String> {
+    let perms = permissions
+        .ok_or_else(|| "无法获取远端文件权限与类型，拒绝作为常规日志文件查看".to_string())?;
+
+    let file_type = perms & 0o170000;
+    if file_type == 0 {
+        return Err("文件类型未知或不明确，拒绝作为常规日志文件查看".to_string());
+    }
+    if file_type != 0o100000 {
+        return Err("目标不是常规文件 (特殊设备、目录或 FIFO)，无法作为日志查看".to_string());
+    }
+
+    let file_size = size.ok_or_else(|| "无法获取远端文件大小，无法作为日志文件查看".to_string())?;
+
+    Ok(file_size)
+}
+
+/// Gracefully decodes UTF-8 text from a raw tail byte slice.
+/// If `is_truncated_start` is true (because we seeked into the middle of a file),
+/// at most 3 legitimately split UTF-8 continuation bytes (0x80..=0xBF) are trimmed.
+/// Excessive continuation bytes (> 3) or invalid leading bytes are strictly rejected.
+/// Trailing incomplete UTF-8 bytes at EOF boundary are trimmed.
+/// If content contains NUL (0x00) or invalid UTF-8 bytes in the body, returns an honest error.
+pub fn decode_utf8_lossless_or_trim_boundaries(
+    mut slice: &[u8],
+    is_truncated_start: bool,
+) -> Result<String, String> {
+    if slice.is_empty() {
+        return Ok(String::new());
+    }
+
+    if slice.contains(&0) {
+        return Err("检测到二进制数据，无法作为日志文本查看".to_string());
+    }
+
+    // 1. If start was truncated, only legitimately split continuation bytes (at most 3) may be trimmed
+    if is_truncated_start {
+        let mut cont_count = 0;
+        while cont_count < slice.len() && (slice[cont_count] & 0xC0 == 0x80) {
+            cont_count += 1;
+        }
+        if cont_count > 3 {
+            return Err("文件不是有效的 UTF-8 编码，无法作为日志文本查看".to_string());
+        }
+        slice = &slice[cont_count..];
+    }
+
+    if slice.is_empty() {
+        return Ok(String::new());
+    }
+
+    // 2. Decode UTF-8; trim trailing incomplete character at EOF if any
+    match std::str::from_utf8(slice) {
+        Ok(valid_str) => Ok(valid_str.to_string()),
+        Err(err) => {
+            let valid_up_to = err.valid_up_to();
+
+            // Check if error is solely at the end (incomplete sequence at EOF boundary)
+            if err.error_len().is_none() {
+                if valid_up_to == 0 {
+                    return Ok(String::new());
+                }
+                let valid_str = std::str::from_utf8(&slice[..valid_up_to])
+                    .map_err(|_| "文件不是有效的 UTF-8 编码，无法作为日志文本查看".to_string())?;
+                return Ok(valid_str.to_string());
+            }
+
+            Err("文件不是有效的 UTF-8 编码，无法作为日志文本查看".to_string())
+        }
+    }
+}
+
+/// Reads a bounded log tail snapshot from an AsyncRead + AsyncSeek reader.
+pub async fn read_log_tail_from_reader<R, F>(
+    reader: &mut R,
+    total_size: u64,
+    is_regular: bool,
+    max_bytes: Option<u64>,
+    is_disconnected: F,
+) -> Result<RawLogTailResult, String>
+where
+    R: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin,
+    F: Fn() -> bool,
+{
+    if !is_regular {
+        return Err("目标不是常规文件 (特殊设备、目录或 FIFO)，无法作为日志查看".to_string());
+    }
+
+    if is_disconnected() {
+        return Err("SSH 会话已断开连接".to_string());
+    }
+
+    // 0 bytes: empty file
+    if total_size == 0 {
+        return Ok(RawLogTailResult {
+            content: String::new(),
+            total_bytes: 0,
+            read_bytes: 0,
+            truncated: false,
+            is_empty: true,
+            line_count: 0,
+        });
+    }
+
+    // Bounded tail limit: default 32 KiB, hard max 64 KiB
+    let tail_limit = max_bytes
+        .unwrap_or(DEFAULT_LOG_TAIL_BYTES)
+        .clamp(1, MAX_LOG_TAIL_BYTES);
+
+    let (start_offset, byte_truncated) = if total_size > tail_limit {
+        let offset = total_size.saturating_sub(tail_limit);
+        (offset, true)
+    } else {
+        (0u64, false)
+    };
+
+    use tokio::io::AsyncSeekExt;
+    if start_offset > 0 {
+        match tokio::time::timeout(
+            SFTP_CONTROL_TIMEOUT,
+            reader.seek(std::io::SeekFrom::Start(start_offset)),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return Err(closed_remote_error("定位远端文件读取位置失败")),
+            Err(_) => return Err("定位远端文件读取位置超时，操作已终止".to_string()),
+        }
+    }
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut read_bytes = 0u64;
+    let target_read_limit = if total_size > start_offset {
+        total_size - start_offset
+    } else {
+        tail_limit
+    }
+    .min(tail_limit);
+
+    use tokio::io::AsyncReadExt;
+    while read_bytes < target_read_limit {
+        if is_disconnected() {
+            return Err("SSH 会话已断开连接".to_string());
+        }
+        let to_read = (target_read_limit - read_bytes).min(chunk.len() as u64) as usize;
+        let n = match tokio::time::timeout(SFTP_CONTROL_TIMEOUT, reader.read(&mut chunk[..to_read]))
+            .await
+        {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) => return Err(closed_remote_error("读取远端文件日志失败")),
+            Err(_) => return Err("读取远端文件日志超时，操作已终止".to_string()),
+        };
+        read_bytes += n as u64;
+        buf.extend_from_slice(&chunk[..n]);
+    }
+
+    // Check for in-place shrink or early EOF:
+    // A nonzero-size file that yielded 0 bytes or fewer bytes than expected must fail closed
+    // rather than masquerading as an empty file or partial snapshot.
+    if total_size > 0 && (buf.is_empty() || read_bytes < target_read_limit) {
+        return Err("文件在读取过程中发生变更，请刷新重试".to_string());
+    }
+
+    let text = decode_utf8_lossless_or_trim_boundaries(&buf, byte_truncated)?;
+
+    // Bounded lines (up to MAX_LOG_LINES = 500)
+    // Preserves raw line delimiters losslessly with split_inclusive so trailing
+    // delimiters (\n or \r\n) are retained without dropping characters or injecting phantom lines.
+    let all_lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let (bounded_lines, line_truncated) = if all_lines.len() > MAX_LOG_LINES {
+        let skip = all_lines.len() - MAX_LOG_LINES;
+        (&all_lines[skip..], true)
+    } else {
+        (&all_lines[..], false)
+    };
+
+    let truncated = byte_truncated || line_truncated;
+    let final_content = bounded_lines.concat();
+    let line_count = bounded_lines.len();
+
+    Ok(RawLogTailResult {
+        content: final_content,
+        total_bytes: total_size,
+        read_bytes,
+        truncated,
+        is_empty: false,
+        line_count,
+    })
+}
+
+/// One bounded follow step after a previous snapshot.
+///
+/// `since_offset` is the file size already shown. The read stays inside the same
+/// 64 KiB cap as a tail snapshot. It is a polled check, not an unbounded stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogFollowRead {
+    pub content: String,
+    pub total_bytes: u64,
+    pub read_bytes: u64,
+    pub truncated: bool,
+    pub is_empty: bool,
+    pub line_count: usize,
+    pub follow: &'static str,
+    pub end_offset: u64,
+}
+
+pub async fn read_log_follow_from_reader<R, F>(
+    reader: &mut R,
+    total_size: u64,
+    is_regular: bool,
+    max_bytes: Option<u64>,
+    since_offset: u64,
+    is_disconnected: F,
+) -> Result<LogFollowRead, String>
+where
+    R: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin,
+    F: Fn() -> bool,
+{
+    if !is_regular {
+        return Err("目标不是常规文件 (特殊设备、目录或 FIFO)，无法作为日志查看".to_string());
+    }
+    if is_disconnected() {
+        return Err("SSH 会话已断开连接".to_string());
+    }
+
+    let tail_limit = max_bytes
+        .unwrap_or(DEFAULT_LOG_TAIL_BYTES)
+        .clamp(1, MAX_LOG_TAIL_BYTES);
+
+    if total_size == since_offset {
+        return Ok(LogFollowRead {
+            content: String::new(),
+            total_bytes: total_size,
+            read_bytes: 0,
+            truncated: false,
+            is_empty: total_size == 0,
+            line_count: 0,
+            follow: "unchanged",
+            end_offset: total_size,
+        });
+    }
+
+    if total_size < since_offset || total_size - since_offset > tail_limit {
+        let tail =
+            read_log_tail_from_reader(reader, total_size, true, Some(tail_limit), is_disconnected)
+                .await?;
+        let follow = if total_size < since_offset {
+            "rotated"
+        } else {
+            "gap"
+        };
+        return Ok(LogFollowRead {
+            content: tail.content,
+            total_bytes: tail.total_bytes,
+            read_bytes: tail.read_bytes,
+            truncated: follow == "gap" || tail.truncated,
+            is_empty: tail.is_empty,
+            line_count: tail.line_count,
+            follow,
+            end_offset: tail.total_bytes,
+        });
+    }
+
+    let growth = total_size - since_offset;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    match tokio::time::timeout(
+        SFTP_CONTROL_TIMEOUT,
+        reader.seek(std::io::SeekFrom::Start(since_offset)),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(_)) => return Err(closed_remote_error("定位远端文件读取位置失败")),
+        Err(_) => return Err("定位远端文件读取位置超时，操作已终止".to_string()),
+    }
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut read_bytes = 0u64;
+    while read_bytes < growth {
+        if is_disconnected() {
+            return Err("SSH 会话已断开连接".to_string());
+        }
+        let to_read = (growth - read_bytes).min(chunk.len() as u64) as usize;
+        let n = match tokio::time::timeout(SFTP_CONTROL_TIMEOUT, reader.read(&mut chunk[..to_read]))
+            .await
+        {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) => return Err(closed_remote_error("读取远端文件日志失败")),
+            Err(_) => return Err("读取远端文件日志超时，操作已终止".to_string()),
+        };
+        read_bytes += n as u64;
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    if buf.is_empty() || read_bytes < growth {
+        return Err("文件在读取过程中发生变更，请刷新重试".to_string());
+    }
+
+    let text = decode_utf8_lossless_or_trim_boundaries(&buf, false)?;
+    if text.len() != buf.len() {
+        let tail =
+            read_log_tail_from_reader(reader, total_size, true, Some(tail_limit), is_disconnected)
+                .await?;
+        return Ok(LogFollowRead {
+            content: tail.content,
+            total_bytes: tail.total_bytes,
+            read_bytes: tail.read_bytes,
+            truncated: true,
+            is_empty: tail.is_empty,
+            line_count: tail.line_count,
+            follow: "gap",
+            end_offset: tail.total_bytes,
+        });
+    }
+
+    Ok(LogFollowRead {
+        content: text.clone(),
+        total_bytes: total_size,
+        read_bytes,
+        truncated: false,
+        is_empty: text.is_empty(),
+        line_count: if text.is_empty() {
+            0
+        } else {
+            text.lines().count()
+        },
+        follow: "appended",
+        end_offset: total_size,
+    })
+}
 
 fn closed_remote_error(operation: &str) -> String {
     format!("{}；远端错误详情已隐藏", operation)
@@ -310,6 +667,31 @@ pub struct TextTicket {
     pub size_bytes: u64,
     pub content_hash: String,
     pub created_at_utc: i64,
+    /// Native evidence only: never deserialized from an IPC payload.
+    pub original_revision: Option<TextOriginalRevision>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TextOriginalRevision(super::sftp_text_revision::SftpTextRevisionRecord);
+
+impl TextOriginalRevision {
+    pub(crate) fn new(record: super::sftp_text_revision::SftpTextRevisionRecord) -> Self {
+        Self(record)
+    }
+
+    pub(crate) fn matches(&self, handle: &SshSessionHandle, path: &str) -> bool {
+        let ctx = self.0.context();
+        !self.0.is_expired(std::time::Instant::now())
+            && ctx.host_id() == handle.host_id
+            && ctx.session_id() == handle.session_id
+            && ctx.session_generation() == handle.generation
+            && ctx.endpoint() == handle.endpoint()
+            && ctx.remote_path() == path
+    }
+
+    pub(crate) fn record(&self) -> &super::sftp_text_revision::SftpTextRevisionRecord {
+        &self.0
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -639,6 +1021,77 @@ pub struct BackendTicketStore {
 }
 
 impl BackendTicketStore {
+    /// Housekeeping before native lifecycle guards are taken. Retain a failed
+    /// upload cleanup record for retry instead of losing its owned file path.
+    pub(crate) fn try_prune_expired_before_text(&self, now: i64) -> Result<(), String> {
+        let mut map = self
+            .tickets
+            .try_lock()
+            .map_err(|_| "Text ticket store busy")?;
+        let expired: Vec<String> = map
+            .iter()
+            .filter_map(|(key, ticket)| {
+                let created = match ticket {
+                    BackendTicket::Text(t) => t.created_at_utc,
+                    BackendTicket::Upload(t) => t.created_at_utc,
+                };
+                (now >= created.saturating_add(TICKET_TTL_SECS)).then(|| key.clone())
+            })
+            .collect();
+        for key in expired {
+            if let Some(BackendTicket::Upload(t)) = map.get(&key) {
+                if t.staging_path.parent() != Some(self.staging_dir()) {
+                    return Err("过期上传凭据的暂存路径不属于当前暂存目录".into());
+                }
+                match std::fs::symlink_metadata(&t.staging_path) {
+                    Ok(meta) => {
+                        #[cfg(windows)]
+                        let reparse = {
+                            use std::os::windows::fs::MetadataExt;
+                            meta.file_attributes() & 0x400 != 0
+                        };
+                        #[cfg(not(windows))]
+                        let reparse = false;
+                        if meta.file_type().is_symlink() || reparse || !meta.is_file() {
+                            return Err("过期上传暂存文件类型不安全，已保留以便检查".into());
+                        }
+                        std::fs::remove_file(&t.staging_path)
+                            .map_err(|e| format!("清理过期上传暂存失败，请稍后重试：{e}"))?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("检查过期上传暂存失败：{e}")),
+                }
+            }
+            map.remove(&key);
+        }
+        Ok(())
+    }
+    /// Register a text proposal and its ticket together. No filesystem work and
+    /// no waiting while the caller holds native lifecycle / revision guards.
+    pub(crate) fn insert_text_with<T>(
+        &self,
+        ticket: TextTicket,
+        register: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut map = self
+            .tickets
+            .try_lock()
+            .map_err(|_| "Text ticket store busy")?;
+        // Upload cleanup uses the existing out-of-band path. Only expired text
+        // records may be removed here, as they own no filesystem resources.
+        let now = chrono::Utc::now().timestamp();
+        map.retain(|_, t| !matches!(t, BackendTicket::Text(t) if now >= t.created_at_utc.saturating_add(TICKET_TTL_SECS)));
+        if map.len() >= MAX_PENDING_TICKETS {
+            return Err("待处理提议凭据达到上限 (32)，请先完成或取消现有操作".into());
+        }
+        let key = ticket.proposal_id.to_string();
+        if map.contains_key(&key) {
+            return Err("该提议已存在后端暂存凭据，拒绝覆盖".into());
+        }
+        let result = register()?;
+        map.insert(key, BackendTicket::Text(ticket));
+        Ok(result)
+    }
     fn with_staging(staging: StagingDirectory) -> Self {
         Self {
             tickets: Mutex::new(HashMap::new()),
@@ -650,9 +1103,8 @@ impl BackendTicketStore {
         Ok(Self::with_staging(StagingDirectory::new()?))
     }
 
-    /// Test-only constructor that isolates the staging base.
-    #[cfg(test)]
-    fn new_in(base: PathBuf) -> Result<Self, String> {
+    /// Constructor that isolates the staging base for testing or isolated runtime profiles.
+    pub(crate) fn new_in(base: PathBuf) -> Result<Self, String> {
         Ok(Self::with_staging(StagingDirectory::new_in(base)?))
     }
 
@@ -825,12 +1277,14 @@ impl TransferManager {
 #[derive(Debug, Clone)]
 pub struct DemoSftpBackend {
     vfs: Arc<Mutex<HashMap<String, Vec<SftpEntry>>>>,
+    text: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Default for DemoSftpBackend {
     fn default() -> Self {
         let mut b = Self {
             vfs: Arc::new(Mutex::new(HashMap::new())),
+            text: Arc::new(Mutex::new(HashMap::new())),
         };
         b.init_fixtures();
         b
@@ -926,6 +1380,9 @@ impl DemoSftpBackend {
 
     pub fn read_file(&self, path: &str) -> Result<String, String> {
         let norm = canonicalize_remote_path(path)?;
+        if let Some(content) = self.text.lock().unwrap().get(&norm).cloned() {
+            return Ok(content);
+        }
         if norm == "/var/www/nginx.conf" {
             Ok(r#"server {
     listen 80;
@@ -975,6 +1432,7 @@ impl DemoSftpBackend {
             permissions: "-rw-r--r--".to_string(),
             modified_at: "刚刚".to_string(),
         });
+        self.text.lock().unwrap().insert(norm, String::new());
         Ok(true)
     }
 
@@ -1010,6 +1468,10 @@ impl DemoSftpBackend {
             for e in entries.iter_mut() {
                 if e.name == src_file {
                     e.name = dst_file;
+                    let mut text = self.text.lock().unwrap();
+                    if let Some(content) = text.remove(&src_norm) {
+                        text.insert(dst_norm, content);
+                    }
                     return Ok(true);
                 }
             }
@@ -1035,6 +1497,7 @@ impl DemoSftpBackend {
             let initial = entries.len();
             entries.retain(|e| e.name != filename);
             if entries.len() < initial {
+                self.text.lock().unwrap().remove(&norm);
                 return Ok(true);
             }
         }
@@ -1042,15 +1505,23 @@ impl DemoSftpBackend {
     }
 
     pub fn write_text(&self, path: &str, content: &[u8]) -> Result<bool, String> {
+        if content.len() as u64 > MAX_PREVIEW_BYTES || content.contains(&0) {
+            return Err("演示文本超过 512 KiB 或含空字符".into());
+        }
+        let content_text = std::str::from_utf8(content).map_err(|_| "演示文本必须为 UTF-8")?;
         let norm = canonicalize_remote_path(path)?;
         let (parent, filename) = split_unix_parent_filename(&norm)?;
         let mut map = self.vfs.lock().unwrap();
         let entries = map.entry(parent).or_default();
         for e in entries.iter_mut() {
             if e.name == filename {
+                if e.is_directory {
+                    return Err("不能将文本写入目录".into());
+                }
                 e.size_bytes = content.len() as u64;
                 e.formatted_size = format_file_size(e.size_bytes);
                 e.modified_at = "刚刚".to_string();
+                self.text.lock().unwrap().insert(norm, content_text.into());
                 return Ok(true);
             }
         }
@@ -1063,8 +1534,478 @@ impl DemoSftpBackend {
             permissions: "-rw-r--r--".to_string(),
             modified_at: "刚刚".to_string(),
         });
+        self.text.lock().unwrap().insert(norm, content_text.into());
         Ok(true)
     }
+}
+
+// Native editor reads use an owned channel, one outstanding SFTP request and no
+// library background runtime. Ordinary String previews keep their existing path.
+pub(crate) struct NativeTextRead {
+    pub(crate) content: String,
+    pub(crate) revision_token: String,
+    pub(crate) context: SftpRevisionContext,
+}
+
+pub(crate) struct NativeTextReadCandidate {
+    pub(crate) content: String,
+    pub(crate) snapshot: SftpTextReadSnapshot,
+    pub(crate) context: SftpRevisionContext,
+}
+
+async fn revision_wait<T>(
+    deadline: tokio::time::Instant,
+    live: &impl Fn() -> Result<(), String>,
+    future: impl Future<Output = T>,
+) -> Result<T, String> {
+    live()?;
+    if tokio::time::Instant::now() >= deadline {
+        return Err("Native text read total deadline expired".into());
+    }
+    let value = tokio::time::timeout_at(deadline, future)
+        .await
+        .map_err(|_| "Native text read total deadline expired".to_string())?;
+    live()?;
+    Ok(value)
+}
+
+#[async_trait::async_trait]
+trait RevisionReadWire: Send {
+    async fn exchange(
+        &mut self,
+        request: russh_sftp::protocol::Packet,
+    ) -> Result<russh_sftp::protocol::Packet, String>;
+}
+
+/// The existing per-handle gate also serializes these editor reads with future
+/// atomic writes. A cancelled unknown channel open requires reconnect; a known
+/// channel is closed without spawning a detached cleanup task.
+struct RevisionReadChannel {
+    channel: Option<russh::Channel<russh::client::Msg>>,
+    gate: Arc<crate::session::transport::AtomicSftpGate>,
+    open_pending: bool,
+    acquired: bool,
+    receive: Vec<u8>,
+}
+
+impl Drop for RevisionReadChannel {
+    fn drop(&mut self) {
+        let closed = self.channel.take().is_none_or(|ch| {
+            matches!(
+                futures_util::FutureExt::now_or_never(ch.close()),
+                Some(Ok(()))
+            )
+        });
+        if self.open_pending || !closed {
+            // Never repeatedly leak channels after an unconfirmed open/close.
+            self.gate.mark_indeterminate();
+        } else if self.acquired {
+            let _ = self.gate.release_acquired();
+        } else {
+            let _ = self.gate.release_opening_to_idle();
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl RevisionReadWire for RevisionReadChannel {
+    async fn exchange(
+        &mut self,
+        request: russh_sftp::protocol::Packet,
+    ) -> Result<russh_sftp::protocol::Packet, String> {
+        use russh_sftp::protocol::Packet;
+        let bytes: bytes::Bytes = request
+            .try_into()
+            .map_err(|e| format!("SFTP encode: {e}"))?;
+        let channel = self
+            .channel
+            .as_mut()
+            .ok_or("Native read channel is closed")?;
+        channel
+            .data(bytes.as_ref())
+            .await
+            .map_err(|e| format!("SFTP send: {e}"))?;
+        loop {
+            if self.receive.len() >= 4 {
+                let length = u32::from_be_bytes(
+                    self.receive[..4]
+                        .try_into()
+                        .map_err(|_| "Invalid SFTP header")?,
+                ) as usize;
+                if length == 0 || length > 64 * 1024 {
+                    return Err("Invalid or oversized SFTP read response".into());
+                }
+                if self.receive.len() >= length + 4 {
+                    if self.receive.len() != length + 4 {
+                        return Err("Unsolicited data on native SFTP read channel".into());
+                    }
+                    let mut body = bytes::Bytes::copy_from_slice(&self.receive[4..]);
+                    self.receive.clear();
+                    return Packet::try_from(&mut body).map_err(|e| format!("SFTP decode: {e}"));
+                }
+            }
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => {
+                    if self.receive.len() + data.len() > 64 * 1024 + 4 {
+                        return Err("Oversized SFTP read frame".into());
+                    }
+                    self.receive.extend_from_slice(&data);
+                }
+                Some(russh::ChannelMsg::WindowAdjusted { .. }) => {}
+                _ => {
+                    return Err(
+                        "Native SFTP read channel closed or returned unexpected data".into(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn revision_attributes(
+    attrs: russh_sftp::protocol::FileAttributes,
+) -> Result<SftpFileAttributes, String> {
+    let (Some(size), Some(mode), Some(uid), Some(gid), Some(mtime)) = (
+        attrs.size,
+        attrs.permissions,
+        attrs.uid,
+        attrs.gid,
+        attrs.mtime,
+    ) else {
+        return Err("Native text revision requires complete POSIX metadata".into());
+    };
+    if size > MAX_PREVIEW_BYTES || mode & 0o170000 != 0o100000 || mode & 0o7000 != 0 {
+        return Err(
+            "Native text revision requires a bounded regular file without special mode bits".into(),
+        );
+    }
+    Ok(SftpFileAttributes::regular(size, mode, uid, gid, mtime))
+}
+
+fn revision_reply_id(packet: &russh_sftp::protocol::Packet) -> Option<u32> {
+    use russh_sftp::protocol::Packet;
+    match packet {
+        Packet::Attrs(p) => Some(p.id),
+        Packet::Handle(p) => Some(p.id),
+        Packet::Data(p) => Some(p.id),
+        Packet::Status(p) => Some(p.id),
+        _ => None,
+    }
+}
+
+async fn revision_rpc<W: RevisionReadWire>(
+    wire: &mut W,
+    request: russh_sftp::protocol::Packet,
+    id: u32,
+    deadline: tokio::time::Instant,
+    live: &impl Fn() -> Result<(), String>,
+) -> Result<russh_sftp::protocol::Packet, String> {
+    let reply = revision_wait(deadline, live, wire.exchange(request)).await??;
+    if revision_reply_id(&reply) != Some(id) {
+        return Err("SFTP native read response ID mismatch".into());
+    }
+    Ok(reply)
+}
+
+/// Reads exactly one file through SFTP v3 without requiring write extensions.
+async fn read_revision_wire<W: RevisionReadWire>(
+    wire: &mut W,
+    path: &str,
+    deadline: tokio::time::Instant,
+    live: &impl Fn() -> Result<(), String>,
+) -> Result<(String, SftpTextReadSnapshot), String> {
+    use russh_sftp::protocol::{
+        Close, FileAttributes, Fstat, Init, Lstat, Open, Packet, Read, StatusCode,
+    };
+    let version = revision_wait(deadline, live, wire.exchange(Packet::Init(Init::new()))).await??;
+    if !matches!(version, Packet::Version(v) if v.version == 3) {
+        return Err("Native text read requires SFTP v3".into());
+    }
+    let before = match revision_rpc(
+        wire,
+        Packet::Lstat(Lstat {
+            id: 1,
+            path: path.into(),
+        }),
+        1,
+        deadline,
+        live,
+    )
+    .await?
+    {
+        Packet::Attrs(p) => revision_attributes(p.attrs)?,
+        _ => return Err("Cannot inspect native text read target".into()),
+    };
+    let handle = match revision_rpc(
+        wire,
+        Packet::Open(Open {
+            id: 2,
+            filename: path.into(),
+            pflags: OpenFlags::READ,
+            attrs: FileAttributes::default(),
+        }),
+        2,
+        deadline,
+        live,
+    )
+    .await?
+    {
+        Packet::Handle(p) if !p.handle.is_empty() && p.handle.len() <= 256 => p.handle,
+        _ => return Err("Cannot open native text read target".into()),
+    };
+    let first = match revision_rpc(
+        wire,
+        Packet::Fstat(Fstat {
+            id: 3,
+            handle: handle.clone(),
+        }),
+        3,
+        deadline,
+        live,
+    )
+    .await?
+    {
+        Packet::Attrs(p) => revision_attributes(p.attrs)?,
+        _ => return Err("Cannot inspect opened native text file".into()),
+    };
+    if before != first {
+        return Err("Native text target changed while opening".into());
+    }
+    let mut bytes = Vec::new();
+    let mut id = 4u32;
+    loop {
+        let length = (8192usize).min(MAX_PREVIEW_BYTES as usize + 1 - bytes.len()) as u32;
+        let reply = revision_rpc(
+            wire,
+            Packet::Read(Read {
+                id,
+                handle: handle.clone(),
+                offset: bytes.len() as u64,
+                len: length,
+            }),
+            id,
+            deadline,
+            live,
+        )
+        .await?;
+        id += 1;
+        match reply {
+            Packet::Status(p) if p.status_code == StatusCode::Eof => break,
+            Packet::Data(p) if !p.data.is_empty() && p.data.len() <= length as usize => {
+                if bytes.len() + p.data.len() > MAX_PREVIEW_BYTES as usize {
+                    return Err("Native text read exceeds 512 KiB".into());
+                }
+                bytes.extend_from_slice(&p.data);
+            }
+            _ => return Err("Invalid SFTP text data or non-progressing read".into()),
+        }
+    }
+    let last = match revision_rpc(
+        wire,
+        Packet::Fstat(Fstat {
+            id,
+            handle: handle.clone(),
+        }),
+        id,
+        deadline,
+        live,
+    )
+    .await?
+    {
+        Packet::Attrs(p) => revision_attributes(p.attrs)?,
+        _ => return Err("Cannot recheck opened native text file".into()),
+    };
+    id += 1;
+    let path_after = match revision_rpc(
+        wire,
+        Packet::Lstat(Lstat {
+            id,
+            path: path.into(),
+        }),
+        id,
+        deadline,
+        live,
+    )
+    .await?
+    {
+        Packet::Attrs(p) => revision_attributes(p.attrs)?,
+        _ => return Err("Cannot recheck native text path".into()),
+    };
+    if path_after != last {
+        return Err("Native text path changed during read".into());
+    }
+    let snapshot = SftpTextReadSnapshot::from_verified_read(&bytes, &first, &last)
+        .map_err(|e| e.to_string())?;
+    id += 1;
+    match revision_rpc(
+        wire,
+        Packet::Close(Close { id, handle }),
+        id,
+        deadline,
+        live,
+    )
+    .await?
+    {
+        Packet::Status(p) if p.status_code == StatusCode::Ok => {}
+        _ => return Err("Native text file close was not confirmed".into()),
+    }
+    let content = String::from_utf8(bytes).map_err(|_| "Invalid UTF-8 native text".to_string())?;
+    Ok((content, snapshot))
+}
+
+/// Helper to safely report the variant category of an untrusted russh::ChannelMsg
+/// without debug-dumping raw payloads, banners, or channel metadata.
+fn revision_channel_msg_category(msg: &russh::ChannelMsg) -> &'static str {
+    match msg {
+        russh::ChannelMsg::Open { .. } => "Open",
+        russh::ChannelMsg::Data { .. } => "Data",
+        russh::ChannelMsg::ExtendedData { .. } => "ExtendedData",
+        russh::ChannelMsg::Eof => "Eof",
+        russh::ChannelMsg::Close => "Close",
+        russh::ChannelMsg::RequestPty { .. } => "RequestPty",
+        russh::ChannelMsg::RequestShell { .. } => "RequestShell",
+        russh::ChannelMsg::Exec { .. } => "Exec",
+        russh::ChannelMsg::Signal { .. } => "Signal",
+        russh::ChannelMsg::RequestSubsystem { .. } => "RequestSubsystem",
+        russh::ChannelMsg::RequestX11 { .. } => "RequestX11",
+        russh::ChannelMsg::SetEnv { .. } => "SetEnv",
+        russh::ChannelMsg::WindowChange { .. } => "WindowChange",
+        russh::ChannelMsg::AgentForward { .. } => "AgentForward",
+        russh::ChannelMsg::XonXoff { .. } => "XonXoff",
+        russh::ChannelMsg::ExitStatus { .. } => "ExitStatus",
+        russh::ChannelMsg::ExitSignal { .. } => "ExitSignal",
+        russh::ChannelMsg::WindowAdjusted { .. } => "WindowAdjusted",
+        russh::ChannelMsg::Success => "Success",
+        russh::ChannelMsg::Failure => "Failure",
+        russh::ChannelMsg::OpenFailure(_) => "OpenFailure",
+        _ => "Unknown",
+    }
+}
+
+/// Private receive seam for subsystem confirmation waiting.
+/// Real production loop calls this on `russh::Channel<russh::client::Msg>`.
+trait RevisionSubsystemReceiver {
+    fn recv_msg(&mut self) -> impl std::future::Future<Output = Option<russh::ChannelMsg>> + Send;
+}
+
+impl RevisionSubsystemReceiver for russh::Channel<russh::client::Msg> {
+    fn recv_msg(&mut self) -> impl std::future::Future<Output = Option<russh::ChannelMsg>> + Send {
+        self.wait()
+    }
+}
+
+async fn wait_read_subsystem_confirmation<R>(
+    receiver: &mut R,
+    deadline: tokio::time::Instant,
+    live: &impl Fn() -> Result<(), String>,
+) -> Result<(), String>
+where
+    R: RevisionSubsystemReceiver,
+{
+    loop {
+        let msg = revision_wait(deadline, live, receiver.recv_msg()).await?;
+        match msg {
+            Some(russh::ChannelMsg::WindowAdjusted { .. }) => {
+                // RFC 4254 section 5.2 flow control message sent by OpenSSH when activating
+                // session FDs before subsystem confirmation. Ignore and continue waiting.
+                continue;
+            }
+            Some(russh::ChannelMsg::Success) => {
+                return Ok(());
+            }
+            Some(russh::ChannelMsg::Failure) => {
+                return Err("SFTP read subsystem was not confirmed: remote server explicitly rejected sftp subsystem request".into());
+            }
+            Some(russh::ChannelMsg::Close) | Some(russh::ChannelMsg::Eof) => {
+                return Err(
+                    "SFTP read subsystem was not confirmed: channel closed before confirmation"
+                        .into(),
+                );
+            }
+            Some(russh::ChannelMsg::Data { .. }) | Some(russh::ChannelMsg::ExtendedData { .. }) => {
+                return Err("SFTP read subsystem was not confirmed: unexpected early data before confirmation".into());
+            }
+            None => {
+                return Err(
+                    "SFTP read subsystem was not confirmed: channel closed before confirmation"
+                        .into(),
+                );
+            }
+            Some(other) => {
+                let category = revision_channel_msg_category(&other);
+                return Err(format!(
+                    "SFTP read subsystem was not confirmed: unexpected channel message before confirmation: {category}"
+                ));
+            }
+        }
+    }
+}
+
+pub(crate) async fn read_native_revision_candidate(
+    manager: &crate::session::manager::SessionManager,
+    handle: Arc<SshSessionHandle>,
+    path: &str,
+    deadline: tokio::time::Instant,
+) -> Result<NativeTextReadCandidate, String> {
+    let path = canonicalize_remote_path(path)?;
+    let context = SftpRevisionContext::new(
+        handle.host_id.clone(),
+        handle.session_id.clone(),
+        handle.endpoint(),
+        handle.generation,
+        path.clone(),
+    )
+    .map_err(|e| e.to_string())?;
+    let live = || manager.validate_revision_read_handle(&handle, deadline);
+    live()?;
+    let gate = handle.atomic_sftp_gate().clone();
+    gate.try_start_opening().map_err(|e| e.to_string())?;
+    let mut wire = RevisionReadChannel {
+        channel: None,
+        gate,
+        open_pending: false,
+        acquired: false,
+        receive: Vec::new(),
+    };
+    let client = revision_wait(deadline, &live, handle.client_handle.lock()).await?;
+    wire.open_pending = true;
+    // Do not use revision_wait here: after a successful open, ownership must be
+    // captured before a liveness check can return early.
+    let opened = tokio::time::timeout_at(deadline, client.channel_open_session()).await;
+    drop(client);
+    match opened {
+        Ok(Ok(channel)) => {
+            wire.channel = Some(channel);
+            wire.open_pending = false;
+        }
+        Ok(Err(russh::Error::ChannelOpenFailure(_))) => {
+            wire.open_pending = false;
+            return Err("SFTP read channel open refused".into());
+        }
+        _ => return Err("SFTP read channel open unconfirmed; reconnect required".into()),
+    }
+    live()?;
+    let channel = wire.channel.as_mut().ok_or("Missing native read channel")?;
+    revision_wait(deadline, &live, channel.request_subsystem(true, "sftp"))
+        .await?
+        .map_err(|e| e.to_string())?;
+    wait_read_subsystem_confirmation(channel, deadline, &live).await?;
+    wire.gate.mark_acquired().map_err(|e| e.to_string())?;
+    wire.acquired = true;
+    let (content, snapshot) = read_revision_wire(&mut wire, &path, deadline, &live).await?;
+    if let Some(channel) = wire.channel.as_ref() {
+        revision_wait(deadline, &live, channel.close())
+            .await?
+            .map_err(|e| e.to_string())?;
+    }
+    wire.channel.take();
+    drop(wire);
+    live()?;
+    Ok(NativeTextReadCandidate {
+        content,
+        snapshot,
+        context,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1247,6 +2188,8 @@ pub struct SftpManager {
     tickets: Arc<BackendTicketStore>,
     transfers: Arc<TransferManager>,
     event_sink: Arc<std::sync::RwLock<Arc<dyn SftpEventSink>>>,
+    text_revisions: Mutex<SftpTextRevisionRegistry>,
+    text_revisions_available: AtomicBool,
 }
 
 impl Default for SftpManager {
@@ -1261,6 +2204,23 @@ impl SftpManager {
         Ok(Self {
             demo: DemoSftpBackend::new(),
             prod: ProductionSftpBackend::new(),
+            text_revisions: Mutex::new(SftpTextRevisionRegistry::new()),
+            text_revisions_available: AtomicBool::new(true),
+            tickets,
+            transfers: Arc::new(TransferManager::new()),
+            event_sink: Arc::new(std::sync::RwLock::new(Arc::new(
+                InMemorySftpEventSink::new(),
+            ))),
+        })
+    }
+
+    pub fn try_new_in(staging_base: PathBuf) -> Result<Self, String> {
+        let tickets = Arc::new(BackendTicketStore::new_in(staging_base)?);
+        Ok(Self {
+            demo: DemoSftpBackend::new(),
+            prod: ProductionSftpBackend::new(),
+            text_revisions: Mutex::new(SftpTextRevisionRegistry::new()),
+            text_revisions_available: AtomicBool::new(true),
             tickets,
             transfers: Arc::new(TransferManager::new()),
             event_sink: Arc::new(std::sync::RwLock::new(Arc::new(
@@ -1286,12 +2246,97 @@ impl SftpManager {
         self.tickets.clone()
     }
 
+    pub fn staging_dir(&self) -> &Path {
+        self.tickets.staging_dir()
+    }
+
     pub fn transfers(&self) -> Arc<TransferManager> {
         self.transfers.clone()
     }
 
     pub fn demo_backend(&self) -> &DemoSftpBackend {
         &self.demo
+    }
+
+    // Called only while SessionManager holds the native lifecycle locks. The
+    // asynchronous legacy client cleanup below must not clear newer revisions.
+    pub(crate) fn revoke_native_text_revisions(&self, session_id: &str, cutoff: u64) {
+        match self.text_revisions.try_lock() {
+            Ok(mut revisions) => {
+                revisions.revoke_through_generation(session_id, cutoff);
+            }
+            Err(_) => {
+                self.text_revisions_available.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    pub(crate) fn publish_native_text_revision(
+        &self,
+        candidate: NativeTextReadCandidate,
+        live: impl Fn() -> Result<(), String>,
+    ) -> Result<NativeTextRead, String> {
+        if !self.text_revisions_available.load(Ordering::SeqCst) {
+            return Err("Native revision store unavailable after failed lifecycle cleanup; restart required".into());
+        }
+        let mut revisions = self
+            .text_revisions
+            .try_lock()
+            .map_err(|_| "Native revision store lock unavailable".to_string())?;
+        live()?;
+        let token = revisions
+            .issue(candidate.context.clone(), candidate.snapshot)
+            .map_err(|e| e.to_string())?;
+        if let Err(e) = live() {
+            revisions.revoke_token(&token);
+            return Err(e);
+        }
+        Ok(NativeTextRead {
+            content: candidate.content,
+            revision_token: token,
+            context: candidate.context,
+        })
+    }
+
+    pub(crate) fn with_native_text_revision<T>(
+        &self,
+        token: &str,
+        context: &SftpRevisionContext,
+        use_record: impl FnOnce(super::sftp_text_revision::SftpTextRevisionRecord) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if !self.text_revisions_available.load(Ordering::SeqCst) {
+            return Err("Native revision store unavailable; restart required".into());
+        }
+        let mut revisions = self
+            .text_revisions
+            .try_lock()
+            .map_err(|_| "Native revision store busy")?;
+        let record = revisions
+            .lookup_validated_cloned(token, context)
+            .map_err(|e| e.to_string())?;
+        use_record(record)
+    }
+
+    /// Release only the exact editor lease. Does not revoke evidence cloned into
+    /// a pending ticket, perform I/O or require a still-connected SSH handle.
+    pub(crate) fn release_native_text_revision(
+        &self,
+        token: &str,
+        context: &SftpRevisionContext,
+    ) -> Result<bool, String> {
+        let mut revisions = self
+            .text_revisions
+            .try_lock()
+            .map_err(|_| "Native revision store busy")?;
+        match revisions.lookup_validated(token, context) {
+            Ok(_) => {}
+            Err(
+                super::sftp_text_revision::RevisionError::TokenExpired
+                | super::sftp_text_revision::RevisionError::TokenNotFound,
+            ) => return Ok(false),
+            Err(e) => return Err(e.to_string()),
+        }
+        Ok(revisions.revoke_token(token))
     }
 
     pub async fn on_session_disconnected(&self, session_id: &str, generation: Option<u64>) {
@@ -1438,6 +2483,114 @@ impl SftpManager {
             .map_err(|_| "文件不是有效的 UTF-8 编码，无法进行文本预览".to_string())?;
 
         Ok(text.to_string())
+    }
+
+    // -----------------------------------------------------------------------
+    // Read remote log tail (bounded, regular file, seek near EOF, read-only)
+    // -----------------------------------------------------------------------
+    pub async fn read_log_tail(
+        &self,
+        handle: Option<&SshSessionHandle>,
+        is_demo: bool,
+        session_id: &str,
+        generation: u64,
+        path: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<RawLogTailResult, String> {
+        let norm_path = canonicalize_remote_path(path)?;
+        if is_demo {
+            return Err("Demo 会话不支持生产级远端日志读取".to_string());
+        }
+
+        let handle = Self::validate_production_handle(handle, session_id, generation)?;
+        let client_lock = self.prod.get_client(handle).await?;
+        let sftp = match tokio::time::timeout(SFTP_CONTROL_TIMEOUT, client_lock.lock()).await {
+            Ok(guard) => guard,
+            Err(_) => return Err("等待远端 SFTP 客户端超时，操作已终止".to_string()),
+        };
+
+        if handle.is_disconnected() {
+            return Err("SSH 会话已断开连接".to_string());
+        }
+
+        // 1. Pre-open type and existence check
+        let pre_meta =
+            bounded_remote(sftp.metadata(&norm_path), "获取远端日志文件元数据失败").await?;
+        validate_log_file_metadata(pre_meta.permissions, pre_meta.size)?;
+
+        if handle.is_disconnected() {
+            return Err("SSH 会话已断开连接".to_string());
+        }
+
+        // 2. Open file handle
+        let mut file = bounded_remote(sftp.open(&norm_path), "打开远端日志文件失败").await?;
+
+        if handle.is_disconnected() {
+            return Err("SSH 会话已断开连接".to_string());
+        }
+
+        // 3. Bind metadata / size / type to the OPEN FILE HANDLE (fstat)
+        let file_meta = bounded_remote(file.metadata(), "获取已打开远端文件元数据失败").await?;
+        let total_size = validate_log_file_metadata(file_meta.permissions, file_meta.size)?;
+
+        if handle.is_disconnected() {
+            return Err("SSH 会话已断开连接".to_string());
+        }
+
+        let is_disc = || handle.is_disconnected();
+        read_log_tail_from_reader(&mut file, total_size, true, max_bytes, is_disc).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_log_follow(
+        &self,
+        handle: Option<&SshSessionHandle>,
+        is_demo: bool,
+        session_id: &str,
+        generation: u64,
+        path: &str,
+        max_bytes: Option<u64>,
+        since_offset: u64,
+    ) -> Result<LogFollowRead, String> {
+        let norm_path = canonicalize_remote_path(path)?;
+        if is_demo {
+            return Err("Demo 会话不支持生产级远端日志读取".to_string());
+        }
+
+        let handle = Self::validate_production_handle(handle, session_id, generation)?;
+        let client_lock = self.prod.get_client(handle).await?;
+        let sftp = match tokio::time::timeout(SFTP_CONTROL_TIMEOUT, client_lock.lock()).await {
+            Ok(guard) => guard,
+            Err(_) => return Err("等待远端 SFTP 客户端超时，操作已终止".to_string()),
+        };
+        if handle.is_disconnected() {
+            return Err("SSH 会话已断开连接".to_string());
+        }
+        let pre_meta =
+            bounded_remote(sftp.metadata(&norm_path), "获取远端日志文件元数据失败").await?;
+        validate_log_file_metadata(pre_meta.permissions, pre_meta.size)?;
+        if handle.is_disconnected() {
+            return Err("SSH 会话已断开连接".to_string());
+        }
+        let mut file = bounded_remote(sftp.open(&norm_path), "打开远端日志文件失败").await?;
+        if handle.is_disconnected() {
+            return Err("SSH 会话已断开连接".to_string());
+        }
+        let file_meta = bounded_remote(file.metadata(), "获取已打开远端文件元数据失败").await?;
+        let total_size = validate_log_file_metadata(file_meta.permissions, file_meta.size)?;
+        if handle.is_disconnected() {
+            return Err("SSH 会话已断开连接".to_string());
+        }
+        let is_disc = || handle.is_disconnected();
+        read_log_follow_from_reader(
+            &mut file,
+            total_size,
+            true,
+            max_bytes,
+            since_offset,
+            is_disc,
+        )
+        .await
     }
 
     // -----------------------------------------------------------------------
@@ -2185,7 +3338,1448 @@ pub fn atomic_replace_or_fail(part_path: &Path, dest_path: &Path) -> Result<(), 
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+mod native_revision_tests {
+    #![allow(clippy::await_holding_lock, clippy::type_complexity)]
+
+    use super::*;
+    use crate::session::known_hosts::KnownHostsStore;
+    use crate::session::manager::SessionManager;
+    use crate::session::model::{SessionInfo, SessionStatus};
+    use crate::session::transport::{AtomicSftpGateState, SshClientHandler};
+    use crate::settings::secrets::InMemorySecretStore;
+    use futures_util::{future::LocalBoxFuture, FutureExt};
+    use russh_sftp::protocol::{Attrs, Data, FileAttributes, Handle, Packet, StatusCode, Version};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct PeerControl {
+        data: Mutex<Vec<u8>>,
+        calls: Mutex<Vec<String>>,
+        hold: &'static str,
+        held: AtomicBool,
+        entered: Notify,
+        release: Notify,
+        drift: bool,
+        bad_id: bool,
+        attr_case: &'static str,
+        delay: Duration,
+        fstats: AtomicUsize,
+        closes: AtomicUsize,
+        server_done: AtomicBool,
+    }
+
+    impl PeerControl {
+        fn new(data: &[u8], hold: &'static str) -> Self {
+            Self {
+                data: Mutex::new(data.to_vec()),
+                calls: Mutex::new(Vec::new()),
+                hold,
+                held: AtomicBool::new(false),
+                entered: Notify::new(),
+                release: Notify::new(),
+                drift: false,
+                bad_id: false,
+                attr_case: "",
+                delay: Duration::ZERO,
+                fstats: AtomicUsize::new(0),
+                closes: AtomicUsize::new(0),
+                server_done: AtomicBool::new(false),
+            }
+        }
+
+        async fn visit(&self, name: &str) {
+            self.calls.lock().unwrap().push(name.into());
+            if self.hold == name && !self.held.swap(true, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+        }
+
+        fn attrs(&self, changed: bool) -> FileAttributes {
+            let mut attrs = FileAttributes {
+                size: Some(self.data.lock().unwrap().len() as u64),
+                permissions: Some(0o100644),
+                uid: Some(1000),
+                gid: Some(1000),
+                mtime: Some(if changed { 2 } else { 1 }),
+                atime: Some(1),
+                ..Default::default()
+            };
+            match self.attr_case {
+                "missing-size" => attrs.size = None,
+                "missing-mode" => attrs.permissions = None,
+                "missing-uid" => {
+                    attrs.uid = None;
+                    attrs.gid = None;
+                }
+                "missing-time" => {
+                    attrs.mtime = None;
+                    attrs.atime = None;
+                }
+                "symlink" => attrs.permissions = Some(0o120777),
+                "directory" => attrs.permissions = Some(0o040755),
+                "special" => attrs.permissions = Some(0o104644),
+                _ => {}
+            }
+            attrs
+        }
+    }
+
+    struct ReadPeer {
+        control: Arc<PeerControl>,
+        buffers: HashMap<russh::ChannelId, Vec<u8>>,
+        sftp_channels: std::collections::HashSet<russh::ChannelId>,
+    }
+
+    impl russh::server::Handler for ReadPeer {
+        type Error = russh::Error;
+        async fn auth_password(
+            &mut self,
+            _: &str,
+            _: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+        async fn channel_open_session(
+            &mut self,
+            _: russh::Channel<russh::server::Msg>,
+            _: &mut russh::server::Session,
+        ) -> Result<bool, Self::Error> {
+            self.control.visit("channel-open").await;
+            Ok(true)
+        }
+        async fn subsystem_request(
+            &mut self,
+            channel: russh::ChannelId,
+            name: &str,
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            self.control.visit("subsystem").await;
+            assert_eq!(name, "sftp");
+            self.sftp_channels.insert(channel);
+            session.channel_success(channel)?;
+            Ok(())
+        }
+        async fn channel_close(
+            &mut self,
+            channel: russh::ChannelId,
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            self.control.closes.fetch_add(1, Ordering::SeqCst);
+            self.buffers.remove(&channel);
+            self.sftp_channels.remove(&channel);
+            session.close(channel)?;
+            Ok(())
+        }
+        async fn data(
+            &mut self,
+            channel: russh::ChannelId,
+            data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            if !self.sftp_channels.contains(&channel) {
+                session.data(channel, bytes::Bytes::copy_from_slice(data))?;
+                return Ok(());
+            }
+            self.buffers
+                .entry(channel)
+                .or_default()
+                .extend_from_slice(data);
+            loop {
+                let buffer = self.buffers.entry(channel).or_default();
+                if buffer.len() < 4 {
+                    break;
+                }
+                let size = u32::from_be_bytes(buffer[..4].try_into().unwrap()) as usize;
+                assert!(size < 64 * 1024);
+                if buffer.len() < size + 4 {
+                    break;
+                }
+                let mut body = bytes::Bytes::copy_from_slice(&buffer[4..size + 4]);
+                buffer.drain(..size + 4);
+                let packet = Packet::try_from(&mut body).unwrap();
+                assert_ne!(
+                    self.control.attr_case, "peer-panic",
+                    "intentional peer panic for harness regression"
+                );
+                if self.control.attr_case == "bad-frame" {
+                    session.data(
+                        channel,
+                        bytes::Bytes::copy_from_slice(&u32::MAX.to_be_bytes()),
+                    )?;
+                    continue;
+                }
+                let reply = match packet {
+                    Packet::Init(_) => {
+                        self.control.visit("init").await;
+                        Packet::Version(Version {
+                            version: if self.control.attr_case == "version" {
+                                2
+                            } else {
+                                3
+                            },
+                            extensions: HashMap::new(),
+                        })
+                    }
+                    Packet::Lstat(p) => {
+                        self.control.visit("lstat").await;
+                        assert_eq!(p.path, "/fixture.txt");
+                        Packet::Attrs(Attrs {
+                            id: if self.control.bad_id { p.id + 1 } else { p.id },
+                            attrs: self.control.attrs(false),
+                        })
+                    }
+                    Packet::Open(p) => {
+                        self.control.visit("open").await;
+                        assert_eq!(p.filename, "/fixture.txt");
+                        assert_eq!(
+                            p.pflags.bits(),
+                            OpenFlags::READ.bits(),
+                            "no write flags permitted"
+                        );
+                        Packet::Handle(Handle {
+                            id: p.id,
+                            handle: "owned-read".into(),
+                        })
+                    }
+                    Packet::Fstat(p) => {
+                        self.control.visit("fstat").await;
+                        assert_eq!(p.handle, "owned-read");
+                        let count = self.control.fstats.fetch_add(1, Ordering::SeqCst);
+                        Packet::Attrs(Attrs {
+                            id: p.id,
+                            attrs: self.control.attrs(self.control.drift && count % 2 == 1),
+                        })
+                    }
+                    Packet::Read(p) => {
+                        self.control.visit("read").await;
+                        assert_eq!(p.handle, "owned-read");
+                        assert!(p.len <= 8192);
+                        let data = self.control.data.lock().unwrap();
+                        if self.control.attr_case == "empty-data" {
+                            Packet::Data(Data {
+                                id: p.id,
+                                data: Vec::new(),
+                            })
+                        } else if p.offset >= data.len() as u64 {
+                            Packet::error(p.id, StatusCode::Eof)
+                        } else {
+                            let start = p.offset as usize;
+                            Packet::Data(Data {
+                                id: p.id,
+                                data: data[start..(start + p.len as usize).min(data.len())]
+                                    .to_vec(),
+                            })
+                        }
+                    }
+                    Packet::Close(p) => {
+                        self.control.visit("file-close").await;
+                        assert_eq!(p.handle, "owned-read");
+                        Packet::error(
+                            p.id,
+                            if self.control.attr_case == "close-error" {
+                                StatusCode::PermissionDenied
+                            } else {
+                                StatusCode::Ok
+                            },
+                        )
+                    }
+                    other => panic!("unexpected write or unsupported request: {other:?}"),
+                };
+                let bytes: bytes::Bytes = reply.try_into().unwrap();
+                session.data(channel, bytes)?;
+            }
+            Ok(())
+        }
+    }
+
+    struct OwnedPeer(Option<tokio::task::JoinHandle<Result<(), russh::Error>>>);
+    impl Drop for OwnedPeer {
+        fn drop(&mut self) {
+            if let Some(task) = &self.0 {
+                task.abort();
+            }
+        }
+    }
+    impl OwnedPeer {
+        fn check_exit(result: Result<(), russh::Error>) -> Result<(), String> {
+            match result {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let message = e.to_string().to_lowercase();
+                    if [
+                        "disconnect",
+                        "closed",
+                        "eof",
+                        "broken pipe",
+                        "connection reset",
+                        "send error",
+                    ]
+                    .iter()
+                    .any(|s| message.contains(s))
+                    {
+                        Ok(())
+                    } else {
+                        Err(format!("peer session failed: {e}"))
+                    }
+                }
+            }
+        }
+        async fn reap(&mut self) -> Result<(), String> {
+            if let Some(mut task) = self.0.take() {
+                match tokio::time::timeout(Duration::from_secs(1), &mut task).await {
+                    Ok(Err(e)) => return Err(format!("peer task failed: {e}")),
+                    Ok(Ok(result)) => Self::check_exit(result)?,
+                    Err(_) => {
+                        task.abort();
+                        match tokio::time::timeout(Duration::from_secs(1), &mut task).await {
+                            Ok(Err(e)) if e.is_cancelled() => {}
+                            Ok(Err(e)) => return Err(format!("peer panic during cleanup: {e}")),
+                            Ok(Ok(result)) => Self::check_exit(result)?,
+                            Err(_) => return Err("owned peer failed to terminate".into()),
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct NativeFixture {
+        manager: Arc<SessionManager>,
+        handle: Arc<SshSessionHandle>,
+        control: Arc<PeerControl>,
+        peer: OwnedPeer,
+    }
+    impl NativeFixture {
+        async fn start(control: Arc<PeerControl>) -> Self {
+            let key = ssh_key::PrivateKey::random(
+                &mut ssh_key::rand_core::OsRng,
+                ssh_key::Algorithm::Ed25519,
+            )
+            .unwrap();
+            let encoded = key.to_openssh(ssh_key::LineEnding::LF).unwrap();
+            let key = russh::keys::decode_secret_key(encoded.as_str(), None).unwrap();
+            let known = KnownHostsStore::new(None);
+            let fingerprint =
+                crate::session::transport::compute_public_key_fingerprint(key.public_key());
+            known
+                .trust_host_key("127.0.0.1", 2222, &fingerprint, "ssh-ed25519", 1)
+                .unwrap();
+            let config = Arc::new(russh::server::Config {
+                keys: vec![key],
+                auth_rejection_time: Duration::ZERO,
+                ..Default::default()
+            });
+            let (client, server) = tokio::io::duplex(256 * 1024);
+            let done = control.clone();
+            let peer_control = control.clone();
+            let mut peer = OwnedPeer(Some(tokio::spawn(async move {
+                struct Done(Arc<PeerControl>);
+                impl Drop for Done {
+                    fn drop(&mut self) {
+                        self.0.server_done.store(true, Ordering::SeqCst);
+                    }
+                }
+                let _done = Done(done);
+                russh::server::run_stream(
+                    config,
+                    server,
+                    ReadPeer {
+                        control: peer_control,
+                        buffers: HashMap::new(),
+                        sftp_channels: std::collections::HashSet::new(),
+                    },
+                )
+                .await?
+                .await
+            })));
+            let handler = SshClientHandler::new_test_handler(
+                "127.0.0.1".into(),
+                2222,
+                known.clone(),
+                1,
+                Arc::new(Mutex::new(None)),
+            );
+            let startup = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut client = russh::client::connect_stream(
+                    Arc::new(russh::client::Config::default()),
+                    client,
+                    handler,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                let auth = client
+                    .authenticate_password("fixture", "public-sample")
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !matches!(auth, russh::client::AuthResult::Success) {
+                    return Err("fixture auth refused".to_string());
+                }
+                let base = std::env::var_os("SHELLAXON_TEST_FIXTURES_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join(format!("native-read-{}", uuid::Uuid::new_v4()));
+                let manager = SessionManager::try_new_with_staging(
+                    known,
+                    Arc::new(InMemorySecretStore::new()),
+                    Some(base),
+                )
+                .map_err(|e| e.to_string())?;
+                let handle = SshSessionHandle::new_test_handle(
+                    "native-read".into(),
+                    "native-host".into(),
+                    "127.0.0.1".into(),
+                    2222,
+                    Arc::new(tokio::sync::Mutex::new(client)),
+                    Arc::new(AtomicBool::new(false)),
+                    1,
+                    1,
+                    Arc::new(AtomicBool::new(false)),
+                );
+                manager
+                    .seed_test_connected_session(
+                        SessionInfo {
+                            session_id: "native-read".into(),
+                            host_id: "native-host".into(),
+                            host_name: "Memory peer".into(),
+                            status: SessionStatus::Connected,
+                            connected_at_utc: Some(1),
+                            last_activity_utc: 1,
+                            error_message: None,
+                            is_demo: false,
+                            pending_host_key_challenge: None,
+                            generation: 1,
+                        },
+                        handle.clone(),
+                    )
+                    .await;
+                Ok::<_, String>((manager, handle))
+            })
+            .await;
+            match startup {
+                Ok(Ok((manager, handle))) => Self {
+                    manager: Arc::new(manager),
+                    handle,
+                    control,
+                    peer,
+                },
+                other => {
+                    let reason = match other {
+                        Ok(Err(e)) => e,
+                        Err(e) => e.to_string(),
+                        _ => unreachable!(),
+                    };
+                    control.release.notify_one();
+                    peer.reap().await.expect("startup task cleanup");
+                    panic!("native fixture startup failed: {reason}");
+                }
+            }
+        }
+        async fn close(mut self) -> Result<(), String> {
+            self.control.release.notify_one();
+            let disconnected = tokio::time::timeout(
+                Duration::from_secs(2),
+                self.manager.disconnect_session("native-read", 2),
+            )
+            .await;
+            let reaped = self.peer.reap().await;
+            if disconnected.is_err() {
+                return Err("fixture disconnect timed out".into());
+            }
+            reaped?;
+            if !self.control.server_done.load(Ordering::SeqCst) {
+                return Err("peer did not drop its live task guard".into());
+            }
+            Ok(())
+        }
+        async fn read(&self) -> Result<NativeTextRead, String> {
+            self.manager
+                .read_sftp_text_with_revision("native-read", "/fixture.txt", Duration::from_secs(3))
+                .await
+        }
+    }
+
+    async fn native_case<F>(control: Arc<PeerControl>, body: F)
+    where
+        F: for<'a> FnOnce(&'a NativeFixture) -> LocalBoxFuture<'a, ()>,
+    {
+        let fixture = NativeFixture::start(control).await;
+        let result = std::panic::AssertUnwindSafe(body(&fixture))
+            .catch_unwind()
+            .await;
+        fixture
+            .close()
+            .await
+            .expect("native fixture cleanup must finish");
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn editor_state(f: &NativeFixture) -> crate::api::AppState {
+        let base = std::path::PathBuf::from(
+            std::env::var_os("SHELLAXON_TEST_FIXTURES_DIR")
+                .expect("editor tests require the owned fixture root"),
+        )
+        .join(format!("editor-state-{}", uuid::Uuid::new_v4()));
+        let storage = crate::storage::StorageManager::new(&base);
+        let mut state =
+            crate::api::AppState::try_new(Arc::new(InMemorySecretStore::new()), Some(storage))
+                .unwrap();
+        state.sessions = f.manager.clone();
+        state
+    }
+
+    fn editor_request(
+        token: Option<String>,
+        path: &str,
+        content: &str,
+    ) -> crate::api::SftpWriteTextRequest {
+        crate::api::SftpWriteTextRequest {
+            session_id: "native-read".into(),
+            path: path.into(),
+            content: content.into(),
+            revision_token: token,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_editor_revision_full_read_dto_and_owned_release() {
+        let full = format!("{}\r\n末行\n", "line\n".repeat(2000));
+        native_case(Arc::new(PeerControl::new(full.as_bytes(), "")), |f| {
+            Box::pin(async move {
+                let state = editor_state(f);
+                let doc = crate::api::read_sftp_editor_text_impl(
+                    &state,
+                    crate::api::SftpPathRequest {
+                        session_id: "native-read".into(),
+                        path: "/fixture.txt".into(),
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(doc.content.len() > 8000);
+                assert_eq!(doc.content.as_bytes(), *f.control.data.lock().unwrap());
+                assert_eq!(
+                    (
+                        doc.host_id.as_str(),
+                        doc.session_id.as_str(),
+                        doc.generation
+                    ),
+                    ("native-host", "native-read", 1)
+                );
+                assert!(!doc.is_demo && doc.save_supported);
+                let token = doc.revision_token.unwrap();
+                let req = |host: &str, path: &str| crate::api::SftpEditorReleaseRequest {
+                    host_id: host.into(),
+                    session_id: "native-read".into(),
+                    generation: 1,
+                    path: path.into(),
+                    revision_token: token.clone(),
+                };
+                {
+                    let held = f.manager.lock_sessions_write_for_test();
+                    let blocked = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        crate::api::release_sftp_editor_revision_impl(
+                            &state,
+                            req("native-host", "/fixture.txt"),
+                        ),
+                    )
+                    .await
+                    .expect("release must not block on lifecycle locks")
+                    .unwrap_err();
+                    assert!(blocked.contains("lock unavailable"), "{blocked}");
+                    drop(held);
+                    assert!(
+                        f.manager
+                            .sftp()
+                            .text_revisions_available
+                            .load(Ordering::SeqCst),
+                        "failed release must not poison lifecycle cleanup availability"
+                    );
+                }
+                assert!(!crate::api::release_sftp_editor_revision_impl(
+                    &state,
+                    req("other-host", "/fixture.txt")
+                )
+                .await
+                .unwrap());
+                assert!(crate::api::release_sftp_editor_revision_impl(
+                    &state,
+                    req("native-host", "/other.txt")
+                )
+                .await
+                .is_err());
+                assert!(crate::api::release_sftp_editor_revision_impl(
+                    &state,
+                    req("native-host", "/fixture.txt")
+                )
+                .await
+                .unwrap());
+                assert!(!crate::api::release_sftp_editor_revision_impl(
+                    &state,
+                    req("native-host", "/fixture.txt")
+                )
+                .await
+                .unwrap());
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_editor_revision_text_ticket_is_bound_to_native_original() {
+        native_case(Arc::new(PeerControl::new(b"original\r\n", "")), |f| {
+            Box::pin(async move {
+                let state = editor_state(f);
+                let read = f.read().await.unwrap();
+                let result = crate::api::prepare_sftp_write_text_impl(
+                    &state,
+                    editor_request(
+                        Some(read.revision_token.clone()),
+                        "/fixture.txt",
+                        "new\r\n文本\n",
+                    ),
+                )
+                .await
+                .unwrap();
+                assert_eq!(state.broker.lock().unwrap().pending_proposals_count(), 1);
+                assert_eq!(
+                    f.manager.sftp().text_revisions.lock().unwrap().len(),
+                    1,
+                    "fresh conflict reads must not mint leases"
+                );
+                assert!(f
+                    .manager
+                    .sftp()
+                    .release_native_text_revision(&read.revision_token, &read.context)
+                    .unwrap());
+                let Some(BackendTicket::Text(t)) =
+                    f.manager.sftp().tickets().take(&result.proposal_id)
+                else {
+                    panic!("text ticket missing")
+                };
+                assert_eq!(t.content, "new\r\n文本\n".as_bytes());
+                assert_eq!(
+                    t.content_hash,
+                    hex::encode(sha2::Sha256::digest(&t.content))
+                );
+                let native = t.original_revision.unwrap();
+                assert!(native.matches(&f.handle, "/fixture.txt"));
+                assert!(!native.matches(&f.handle, "/other.txt"));
+                assert_eq!(
+                    native.0.snapshot().content_sha256(),
+                    hex::encode(sha2::Sha256::digest(b"original\r\n"))
+                );
+                assert!(f
+                    .manager
+                    .sftp()
+                    .tickets()
+                    .take(&result.proposal_id)
+                    .is_none());
+                assert_eq!(
+                    *f.control.data.lock().unwrap(),
+                    b"original\r\n",
+                    "proposal preparation must never mutate the server"
+                );
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_editor_revision_missing_forged_and_wrong_path_rejected_before_io() {
+        native_case(Arc::new(PeerControl::new(b"original", "")), |f| Box::pin(async move {
+            let state = editor_state(f);
+            let read = f.read().await.unwrap();
+            let before = f.control.calls.lock().unwrap().len();
+            for req in [editor_request(None, "/fixture.txt", "new"), editor_request(Some("forged".into()), "/fixture.txt", "new"),
+                editor_request(Some(read.revision_token), "/other.txt", "new")] {
+                assert!(crate::api::prepare_sftp_write_text_impl(&state, req).await.is_err());
+            }
+            assert_eq!(f.control.calls.lock().unwrap().len(), before);
+            assert_eq!(state.broker.lock().unwrap().pending_proposals_count(), 0);
+            assert!(f.manager.sftp().tickets().tickets.lock().unwrap().is_empty());
+            assert!(serde_json::from_value::<crate::api::SftpWriteTextRequest>(serde_json::json!({
+                "sessionId":"native-read", "path":"/fixture.txt", "content":"new", "originalHash":"renderer-forged"
+            })).is_err());
+        })).await;
+    }
+
+    #[tokio::test]
+    async fn test_editor_revision_content_conflict_does_not_register_proposal() {
+        native_case(Arc::new(PeerControl::new(b"original", "")), |f| {
+            Box::pin(async move {
+                let state = editor_state(f);
+                let read = f.read().await.unwrap();
+                *f.control.data.lock().unwrap() = b"modified".to_vec();
+                let error = crate::api::prepare_sftp_write_text_impl(
+                    &state,
+                    editor_request(Some(read.revision_token), "/fixture.txt", "new"),
+                )
+                .await
+                .unwrap_err();
+                assert!(error.contains("发生变化"), "{error}");
+                assert_eq!(state.broker.lock().unwrap().pending_proposals_count(), 0);
+                assert!(f
+                    .manager
+                    .sftp()
+                    .tickets()
+                    .tickets
+                    .lock()
+                    .unwrap()
+                    .is_empty());
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_editor_revision_release_during_fresh_read_prevents_registration() {
+        let control = Arc::new(PeerControl::new(b"original", "read"));
+        control.held.store(true, Ordering::SeqCst);
+        native_case(control, |f| Box::pin(async move {
+            let state = editor_state(f);
+            let read = f.read().await.unwrap();
+            f.control.held.store(false, Ordering::SeqCst);
+            let mut prepare = Box::pin(crate::api::prepare_sftp_write_text_impl(&state,
+                editor_request(Some(read.revision_token.clone()), "/fixture.txt", "new")));
+            tokio::select! {
+                _ = f.control.entered.notified() => {},
+                result = &mut prepare => panic!("preparation completed before fresh read hold: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("fresh read did not reach causal hold"),
+            }
+            assert!(f.manager.sftp().release_native_text_revision(&read.revision_token, &read.context).unwrap());
+            f.control.release.notify_one();
+            assert!(tokio::time::timeout(Duration::from_secs(3), prepare).await.unwrap().is_err());
+            assert_eq!(state.broker.lock().unwrap().pending_proposals_count(), 0);
+            assert!(f.manager.sftp().tickets().tickets.lock().unwrap().is_empty());
+        })).await;
+    }
+
+    #[tokio::test]
+    async fn test_editor_revision_busy_ticket_store_leaves_no_orphan_proposal() {
+        native_case(Arc::new(PeerControl::new(b"original", "")), |f| {
+            Box::pin(async move {
+                let state = editor_state(f);
+                let read = f.read().await.unwrap();
+                let sftp = f.manager.sftp();
+                let tickets = sftp.tickets();
+                let held = tickets.tickets.lock().unwrap();
+                let error = crate::api::prepare_sftp_write_text_impl(
+                    &state,
+                    editor_request(Some(read.revision_token), "/fixture.txt", "new"),
+                )
+                .await
+                .unwrap_err();
+                assert!(error.contains("busy"), "{error}");
+                assert_eq!(state.broker.lock().unwrap().pending_proposals_count(), 0);
+                assert!(held.is_empty());
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_editor_revision_demo_roundtrip_does_not_use_native_revision() {
+        native_case(Arc::new(PeerControl::new(b"native untouched", "")), |f| {
+            Box::pin(async move {
+                let native_state = editor_state(f);
+                let state = crate::api::AppState::try_new_with_demo_fixtures(
+                    Arc::new(InMemorySecretStore::new()),
+                    Some(native_state.storage.clone()),
+                )
+                .unwrap();
+                let sid = crate::api::DEMO_SESSION_ID;
+                let path = "/var/www/nginx.conf";
+                let doc = crate::api::read_sftp_editor_text_impl(
+                    &state,
+                    crate::api::SftpPathRequest {
+                        session_id: sid.into(),
+                        path: path.into(),
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(doc.is_demo && doc.save_supported && doc.revision_token.is_none());
+                let content = "演示内容\r\nexact\n";
+                let proposal = crate::api::prepare_sftp_write_text_impl(
+                    &state,
+                    crate::api::SftpWriteTextRequest {
+                        session_id: sid.into(),
+                        path: path.into(),
+                        content: content.into(),
+                        revision_token: None,
+                    },
+                )
+                .await
+                .unwrap();
+                let Some(BackendTicket::Text(ticket)) =
+                    state.sessions.sftp().tickets().take(&proposal.proposal_id)
+                else {
+                    panic!("demo ticket missing")
+                };
+                assert!(ticket.original_revision.is_none());
+                state
+                    .sessions
+                    .sftp()
+                    .execute_write_text(None, true, sid, doc.generation, path, &ticket.content)
+                    .await
+                    .unwrap();
+                let saved = crate::api::read_sftp_editor_text_impl(
+                    &state,
+                    crate::api::SftpPathRequest {
+                        session_id: sid.into(),
+                        path: path.into(),
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(saved.content, content);
+                let demo = state.sessions.sftp();
+                demo.demo_backend()
+                    .rename(path, "/var/www/renamed.conf")
+                    .unwrap();
+                assert_eq!(
+                    demo.demo_backend()
+                        .read_file("/var/www/renamed.conf")
+                        .unwrap(),
+                    content
+                );
+                demo.demo_backend()
+                    .delete("/var/www/renamed.conf", false)
+                    .unwrap();
+                assert!(crate::api::read_sftp_editor_text_impl(
+                    &state,
+                    crate::api::SftpPathRequest {
+                        session_id: sid.into(),
+                        path: "/var/www/renamed.conf".into(),
+                    }
+                )
+                .await
+                .is_err());
+                assert!(
+                    f.control.calls.lock().unwrap().is_empty(),
+                    "demo must not touch the native peer"
+                );
+                assert!(demo.text_revisions.lock().unwrap().is_empty());
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_native_revision_success_and_existing_preview_compatibility() {
+        native_case(
+            Arc::new(PeerControl::new("一行\r\nline\n".as_bytes(), "")),
+            |f| {
+                Box::pin(async move {
+                    for _ in 0..18 {
+                        let preview = f
+                            .manager
+                            .sftp()
+                            .read_file(Some(&f.handle), false, "native-read", 1, "/fixture.txt")
+                            .await
+                            .unwrap();
+                        assert_eq!(preview, "一行\r\nline\n");
+                    }
+                    assert!(
+                        f.manager.sftp().text_revisions.lock().unwrap().is_empty(),
+                        "legacy previews must not consume tokens"
+                    );
+                    let first = f.read().await.unwrap();
+                    assert_eq!(first.content, "一行\r\nline\n");
+                    let original = f
+                        .manager
+                        .sftp()
+                        .text_revisions
+                        .lock()
+                        .unwrap()
+                        .lookup_validated_cloned(&first.revision_token, &first.context)
+                        .unwrap();
+                    *f.control.data.lock().unwrap() = "二行\r\nline\n".as_bytes().to_vec();
+                    let changed = f.read().await.unwrap();
+                    let fresh = f
+                        .manager
+                        .sftp()
+                        .text_revisions
+                        .lock()
+                        .unwrap()
+                        .lookup_validated_cloned(&changed.revision_token, &changed.context)
+                        .unwrap();
+                    assert!(original
+                        .snapshot()
+                        .check_conflict(fresh.snapshot())
+                        .is_err());
+                    assert_eq!(
+                        f.handle.atomic_sftp_gate().state(),
+                        AtomicSftpGateState::Idle
+                    );
+                    assert!(!f.control.calls.lock().unwrap().iter().any(|x| x == "write"));
+                    assert!(
+                        f.control
+                            .calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|x| *x == "file-close")
+                            .count()
+                            >= 2
+                    );
+                })
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_native_revision_empty_and_invalid_bytes_never_publish() {
+        for bytes in [
+            Vec::new(),
+            vec![0xff],
+            b"a\0b".to_vec(),
+            vec![b'a'; MAX_PREVIEW_BYTES as usize + 1],
+        ] {
+            native_case(Arc::new(PeerControl::new(&bytes, "")), |f| {
+                Box::pin(async move {
+                    let bytes = f.control.data.lock().unwrap().clone();
+                    let result = f.read().await;
+                    if bytes.is_empty() {
+                        assert_eq!(result.unwrap().content, "");
+                    } else {
+                        assert!(result.is_err());
+                        assert!(f.manager.sftp().text_revisions.lock().unwrap().is_empty());
+                    }
+                })
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_native_revision_drift_and_wrong_reply_id_refused() {
+        for bad_id in [false, true] {
+            let mut control = PeerControl::new(b"content", "");
+            control.bad_id = bad_id;
+            control.drift = !bad_id;
+            native_case(Arc::new(control), |f| {
+                Box::pin(async move {
+                    let error = match f.read().await {
+                        Err(e) => e,
+                        Ok(_) => panic!("invalid reply accepted"),
+                    };
+                    assert!(error.contains("changed") || error.contains("mismatch"));
+                    assert!(f.manager.sftp().text_revisions.lock().unwrap().is_empty());
+                })
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_native_revision_metadata_and_protocol_failures_never_publish() {
+        for case in [
+            "missing-size",
+            "missing-mode",
+            "missing-uid",
+            "missing-time",
+            "symlink",
+            "directory",
+            "special",
+            "empty-data",
+            "bad-frame",
+            "version",
+            "close-error",
+        ] {
+            let mut control = PeerControl::new(b"content", "");
+            control.attr_case = case;
+            native_case(Arc::new(control), |f| {
+                Box::pin(async move {
+                    assert!(
+                        f.read().await.is_err(),
+                        "invalid metadata or protocol accepted"
+                    );
+                    assert!(f.manager.sftp().text_revisions.lock().unwrap().is_empty());
+                    if [
+                        "missing-size",
+                        "missing-mode",
+                        "missing-uid",
+                        "missing-time",
+                        "symlink",
+                        "directory",
+                        "special",
+                    ]
+                    .contains(&f.control.attr_case)
+                    {
+                        assert!(!f.control.calls.lock().unwrap().iter().any(|x| x == "open"));
+                    }
+                })
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_native_revision_total_deadline_across_requests() {
+        let mut control = PeerControl::new(b"content", "");
+        control.delay = Duration::from_millis(35);
+        native_case(Arc::new(control), |f| {
+            Box::pin(async move {
+                let result = f
+                    .manager
+                    .read_sftp_text_with_revision(
+                        "native-read",
+                        "/fixture.txt",
+                        Duration::from_millis(160),
+                    )
+                    .await;
+                assert!(
+                    matches!(result, Err(ref e) if e.contains("deadline") || e.contains("expired"))
+                );
+                assert!(
+                    f.control.calls.lock().unwrap().len() > 2,
+                    "must expire after real progress, not pre-dispatch"
+                );
+                assert!(f.manager.sftp().text_revisions.lock().unwrap().is_empty());
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_native_revision_held_stage_timeout_and_future_drop() {
+        for hold in ["channel-open", "init", "read", "file-close"] {
+            native_case(Arc::new(PeerControl::new(b"content", hold)), |f| Box::pin(async move {
+                let mut sibling = if f.control.hold == "read" {
+                    Some(f.handle.client_handle.lock().await.channel_open_session().await.unwrap())
+                } else { None };
+                let mut read=Box::pin(f.manager.read_sftp_text_with_revision("native-read", "/fixture.txt", Duration::from_millis(600)));
+                tokio::select! { _=f.control.entered.notified()=>{}, _=&mut read=>panic!("read ended before causal hold") }
+                if f.control.hold == "read" {
+                    drop(read);
+                } else {
+                    let result=tokio::time::timeout(Duration::from_secs(2), &mut read).await.expect("root deadline must terminate");
+                    assert!(result.is_err());
+                }
+                assert!(f.manager.sftp().text_revisions.lock().unwrap().is_empty());
+                if f.control.hold == "channel-open" {
+                    assert_eq!(f.handle.atomic_sftp_gate().state(), AtomicSftpGateState::Indeterminate);
+                    let again=f.read().await;
+                    assert!(matches!(again, Err(ref e) if e.contains("reconnect")));
+                    assert_eq!(f.control.calls.lock().unwrap().iter().filter(|x| *x == "channel-open").count(), 1);
+                }
+                f.control.release.notify_one();
+                if let Some(channel) = sibling.as_mut() {
+                    channel.data(&b"sibling-alive"[..]).await.unwrap();
+                    let reply=tokio::time::timeout(Duration::from_secs(1), channel.wait()).await.unwrap();
+                    assert!(matches!(reply, Some(russh::ChannelMsg::Data { data }) if data.as_ref()==b"sibling-alive"));
+                    channel.close().await.unwrap();
+                }
+            })).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_native_revision_eof_publication_interleavings_and_generation_scope() {
+        native_case(Arc::new(PeerControl::new(b"content", "")), |f| {
+            Box::pin(async move {
+                let first = f.read().await.unwrap();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                let completed = read_native_revision_candidate(
+                    &f.manager,
+                    f.handle.clone(),
+                    "/fixture.txt",
+                    deadline,
+                )
+                .await
+                .unwrap();
+                assert_eq!(completed.content, "content");
+                f.manager.handle_pty_eof_closure("native-read", 1);
+                assert!(
+                    f.manager
+                        .publish_sftp_text_revision(&f.handle, completed, deadline)
+                        .is_err(),
+                    "completed old read must not mint after EOF cleanup"
+                );
+                assert!(
+                    f.manager
+                        .sftp()
+                        .text_revisions
+                        .lock()
+                        .unwrap()
+                        .lookup_validated(&first.revision_token, &first.context)
+                        .is_err(),
+                    "publication-before-EOF must also be revoked"
+                );
+                assert!(f.read().await.is_err());
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_native_revision_busy_native_locks_and_invalid_budget() {
+        native_case(Arc::new(PeerControl::new(b"content", "")), |f| {
+            Box::pin(async move {
+                for budget in [Duration::ZERO, Duration::from_secs(16)] {
+                    assert!(f
+                        .manager
+                        .read_sftp_text_with_revision("native-read", "/fixture.txt", budget)
+                        .await
+                        .is_err());
+                }
+                {
+                    let _held = f.manager.lock_sessions_write_for_test();
+                    assert!(f
+                        .manager
+                        .validate_revision_read_handle(
+                            &f.handle,
+                            tokio::time::Instant::now() + Duration::from_secs(1)
+                        )
+                        .is_err());
+                }
+                {
+                    let _held = f.manager.lock_generations_write_for_test();
+                    assert!(f
+                        .manager
+                        .validate_revision_read_handle(
+                            &f.handle,
+                            tokio::time::Instant::now() + Duration::from_secs(1)
+                        )
+                        .is_err());
+                }
+                assert!(f.control.calls.lock().unwrap().is_empty());
+                {
+                    let _client = f.handle.client_handle.lock().await;
+                    let result = f
+                        .manager
+                        .read_sftp_text_with_revision(
+                            "native-read",
+                            "/fixture.txt",
+                            Duration::from_millis(60),
+                        )
+                        .await;
+                    assert!(matches!(result, Err(ref e) if e.contains("deadline")));
+                    assert_eq!(
+                        f.handle.atomic_sftp_gate().state(),
+                        AtomicSftpGateState::Idle
+                    );
+                    assert!(
+                        f.control.calls.lock().unwrap().is_empty(),
+                        "held parent client lock must fail before channel dispatch"
+                    );
+                }
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                let candidate = read_native_revision_candidate(
+                    &f.manager,
+                    f.handle.clone(),
+                    "/fixture.txt",
+                    deadline,
+                )
+                .await
+                .unwrap();
+                let checks = AtomicUsize::new(0);
+                assert!(f
+                    .manager
+                    .sftp()
+                    .publish_native_text_revision(candidate, || {
+                        if checks.fetch_add(1, Ordering::SeqCst) == 0 {
+                            Ok(())
+                        } else {
+                            Err("late native invalidation".into())
+                        }
+                    })
+                    .is_err());
+                assert_eq!(checks.load(Ordering::SeqCst), 2);
+                assert!(
+                    f.manager.sftp().text_revisions.lock().unwrap().is_empty(),
+                    "failed post-publication check must roll back the token"
+                );
+                let _first = f.read().await.unwrap();
+                f.handle.cancel_token.store(true, Ordering::SeqCst);
+                assert!(f.read().await.is_err());
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_native_revision_reconnect_revokes_only_captured_generations() {
+        native_case(Arc::new(PeerControl::new(b"content", "")), |f| {
+            Box::pin(async move {
+                let first = f.read().await.unwrap();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                let candidate = read_native_revision_candidate(
+                    &f.manager,
+                    f.handle.clone(),
+                    "/fixture.txt",
+                    deadline,
+                )
+                .await
+                .unwrap();
+                let next_context = SftpRevisionContext::new(
+                    "native-host",
+                    "native-read",
+                    "127.0.0.1:2222",
+                    100,
+                    "/newer.txt",
+                )
+                .unwrap();
+                let other_context = SftpRevisionContext::new(
+                    "other-host",
+                    "other-session",
+                    "other:22",
+                    1,
+                    "/other.txt",
+                )
+                .unwrap();
+                let (newer, other) = {
+                    let store = f.manager.sftp();
+                    let mut store = store.text_revisions.lock().unwrap();
+                    (
+                        store
+                            .issue(next_context.clone(), candidate.snapshot.clone())
+                            .unwrap(),
+                        store
+                            .issue(other_context.clone(), candidate.snapshot.clone())
+                            .unwrap(),
+                    )
+                };
+                let host = crate::hosts::model::HostProfile {
+                    id: "native-host".into(),
+                    name: "Memory demo reconnect".into(),
+                    host: "127.0.0.1".into(),
+                    port: 2222,
+                    protocol: crate::hosts::model::HostProtocol::Ssh,
+                    username: "fixture".into(),
+                    auth_method: crate::hosts::model::AuthMethod::Password,
+                    key_path: None,
+                    group: String::new(),
+                    os: "Linux".into(),
+                    notes: String::new(),
+                    is_favorite: false,
+                    is_demo: true,
+                    latency_ms: 0,
+                    created_at_utc: 1,
+                    updated_at_utc: 1,
+                };
+                let connected = f
+                    .manager
+                    .reconnect_session("native-read", &host, 2)
+                    .await
+                    .unwrap();
+                assert!(
+                    connected.is_demo,
+                    "fixture reconnect must never dial an external server"
+                );
+                assert!(f
+                    .manager
+                    .publish_sftp_text_revision(&f.handle, candidate, deadline)
+                    .is_err());
+                let store = f.manager.sftp();
+                let mut store = store.text_revisions.lock().unwrap();
+                assert!(store
+                    .lookup_validated(&first.revision_token, &first.context)
+                    .is_err());
+                assert!(store.lookup_validated(&newer, &next_context).is_ok());
+                assert!(store.lookup_validated(&other, &other_context).is_ok());
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_native_revision_fixture_reaps_on_assertion_failure() {
+        let control = Arc::new(PeerControl::new(b"content", ""));
+        let result = std::panic::AssertUnwindSafe(native_case(control.clone(), |f| {
+            Box::pin(async move {
+                let _read = f.read().await.unwrap();
+                panic!("intentional body failure for cleanup proof");
+            })
+        }))
+        .catch_unwind()
+        .await;
+        assert!(result.is_err());
+        assert!(
+            control.server_done.load(Ordering::SeqCst),
+            "must reap the actual server before resuming a body panic"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_native_revision_fixture_surfaces_peer_failure() {
+        let mut control = PeerControl::new(b"content", "");
+        control.attr_case = "peer-panic";
+        let control = Arc::new(control);
+        let result = std::panic::AssertUnwindSafe(native_case(control.clone(), |f| {
+            Box::pin(async move {
+                assert!(f.read().await.is_err());
+            })
+        }))
+        .catch_unwind()
+        .await;
+        assert!(
+            result.is_err(),
+            "a peer panic must fail teardown, not be swallowed"
+        );
+        assert!(control.server_done.load(Ordering::SeqCst));
+    }
+
+    #[derive(Default)]
+    struct MockRevisionSubsystemReceiver {
+        messages: std::collections::VecDeque<Option<russh::ChannelMsg>>,
+    }
+
+    impl MockRevisionSubsystemReceiver {
+        fn new(msgs: Vec<Option<russh::ChannelMsg>>) -> Self {
+            Self {
+                messages: msgs.into(),
+            }
+        }
+    }
+
+    impl RevisionSubsystemReceiver for MockRevisionSubsystemReceiver {
+        async fn recv_msg(&mut self) -> Option<russh::ChannelMsg> {
+            self.messages.pop_front().unwrap_or(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_read_subsystem_window_adjusted_then_success() {
+        let mut rx = MockRevisionSubsystemReceiver::new(vec![
+            Some(russh::ChannelMsg::WindowAdjusted { new_size: 4096 }),
+            Some(russh::ChannelMsg::Success),
+        ]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let live = || Ok(());
+        let res = wait_read_subsystem_confirmation(&mut rx, deadline, &live).await;
+        assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_read_subsystem_multiple_window_adjusted_then_success() {
+        let mut rx = MockRevisionSubsystemReceiver::new(vec![
+            Some(russh::ChannelMsg::WindowAdjusted { new_size: 1024 }),
+            Some(russh::ChannelMsg::WindowAdjusted { new_size: 2048 }),
+            Some(russh::ChannelMsg::WindowAdjusted { new_size: 4096 }),
+            Some(russh::ChannelMsg::Success),
+        ]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let live = || Ok(());
+        let res = wait_read_subsystem_confirmation(&mut rx, deadline, &live).await;
+        assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_read_subsystem_window_adjusted_then_failure_refused() {
+        let mut rx = MockRevisionSubsystemReceiver::new(vec![
+            Some(russh::ChannelMsg::WindowAdjusted { new_size: 4096 }),
+            Some(russh::ChannelMsg::Failure),
+        ]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let live = || Ok(());
+        let err = wait_read_subsystem_confirmation(&mut rx, deadline, &live)
+            .await
+            .unwrap_err();
+        assert!(err.contains("SFTP read subsystem was not confirmed"));
+        assert!(err.contains("rejected"));
+    }
+
+    #[tokio::test]
+    async fn test_read_subsystem_window_adjusted_then_close_refused() {
+        let mut rx = MockRevisionSubsystemReceiver::new(vec![
+            Some(russh::ChannelMsg::WindowAdjusted { new_size: 4096 }),
+            Some(russh::ChannelMsg::Close),
+        ]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let live = || Ok(());
+        let err = wait_read_subsystem_confirmation(&mut rx, deadline, &live)
+            .await
+            .unwrap_err();
+        assert!(err.contains("SFTP read subsystem was not confirmed"));
+        assert!(err.contains("closed before confirmation"));
+    }
+
+    #[tokio::test]
+    async fn test_read_subsystem_window_adjusted_then_early_data_refused() {
+        let mut rx = MockRevisionSubsystemReceiver::new(vec![
+            Some(russh::ChannelMsg::WindowAdjusted { new_size: 4096 }),
+            Some(russh::ChannelMsg::Data {
+                data: bytes::Bytes::from_static(b"early"),
+            }),
+        ]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let live = || Ok(());
+        let err = wait_read_subsystem_confirmation(&mut rx, deadline, &live)
+            .await
+            .unwrap_err();
+        assert!(err.contains("SFTP read subsystem was not confirmed"));
+        assert!(err.contains("unexpected early data"));
+    }
+
+    #[tokio::test]
+    async fn test_read_subsystem_window_adjusted_never_ack_times_out() {
+        struct PendingReceiver;
+        impl RevisionSubsystemReceiver for PendingReceiver {
+            async fn recv_msg(&mut self) -> Option<russh::ChannelMsg> {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Some(russh::ChannelMsg::Success)
+            }
+        }
+        let mut rx = PendingReceiver;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let live = || Ok(());
+        let err = wait_read_subsystem_confirmation(&mut rx, deadline, &live)
+            .await
+            .unwrap_err();
+        assert!(err.contains("total deadline expired"));
+    }
+
+    #[tokio::test]
+    async fn test_read_subsystem_window_adjusted_liveness_invalidation() {
+        let mut rx = MockRevisionSubsystemReceiver::new(vec![
+            Some(russh::ChannelMsg::WindowAdjusted { new_size: 4096 }),
+            Some(russh::ChannelMsg::Success),
+        ]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let checks = AtomicUsize::new(0);
+        let live = move || {
+            if checks.fetch_add(1, Ordering::SeqCst) >= 2 {
+                Err("session invalidated during wait".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        let err = wait_read_subsystem_confirmation(&mut rx, deadline, &live)
+            .await
+            .unwrap_err();
+        assert!(err.contains("session invalidated during wait"));
+    }
+
+    #[tokio::test]
+    async fn test_read_subsystem_unexpected_message_diagnostics_safe() {
+        let mut rx = MockRevisionSubsystemReceiver::new(vec![
+            Some(russh::ChannelMsg::WindowAdjusted { new_size: 4096 }),
+            Some(russh::ChannelMsg::ExitStatus { exit_status: 1 }),
+        ]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let live = || Ok(());
+        let err = wait_read_subsystem_confirmation(&mut rx, deadline, &live)
+            .await
+            .unwrap_err();
+        assert!(err.contains("unexpected channel message before confirmation: ExitStatus"));
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    #![allow(clippy::await_holding_lock, clippy::type_complexity)]
+
     use super::*;
     use crate::security::ids::ProposalId;
 
@@ -2388,6 +4982,7 @@ mod tests {
         let store = IsolatedTicketStore::new();
 
         let text_ticket = TextTicket {
+            original_revision: None,
             ticket_id: "tkt-01".to_string(),
             proposal_id: ProposalId::new("prop-01"),
             session_id: "sess-01".to_string(),
@@ -2417,6 +5012,7 @@ mod tests {
         let now = 1_700_000_000;
         let proposal_id = ProposalId::new("prop-duplicate");
         let first = TextTicket {
+            original_revision: None,
             ticket_id: "text-first".to_string(),
             proposal_id: proposal_id.clone(),
             session_id: "sess-01".to_string(),
@@ -2576,6 +5172,7 @@ mod tests {
     fn test_ticket_one_shot_consumption_prevents_reuse() {
         let store = IsolatedTicketStore::new();
         let text_ticket = TextTicket {
+            original_revision: None,
             ticket_id: "tkt-one-shot".to_string(),
             proposal_id: ProposalId::new("prop-one-shot"),
             session_id: "sess-a".to_string(),
@@ -2603,6 +5200,7 @@ mod tests {
     fn test_ticket_field_binding_session_generation() {
         let store = IsolatedTicketStore::new();
         let ticket = TextTicket {
+            original_revision: None,
             ticket_id: "tkt-bind".to_string(),
             proposal_id: ProposalId::new("prop-bind"),
             session_id: "sess-bind".to_string(),
@@ -2636,6 +5234,7 @@ mod tests {
 
         // Insert tickets for two sessions
         let t1 = TextTicket {
+            original_revision: None,
             ticket_id: "tkt-s1".to_string(),
             proposal_id: ProposalId::new("prop-s1"),
             session_id: "sess-1".to_string(),
@@ -2647,6 +5246,7 @@ mod tests {
             created_at_utc: 100,
         };
         let t2 = TextTicket {
+            original_revision: None,
             ticket_id: "tkt-s2".to_string(),
             proposal_id: ProposalId::new("prop-s2"),
             session_id: "sess-2".to_string(),
@@ -2673,6 +5273,7 @@ mod tests {
     fn test_ticket_cleanup_generation_boundary() {
         let store = IsolatedTicketStore::new();
         let t_gen3 = TextTicket {
+            original_revision: None,
             ticket_id: "tkt-g3".to_string(),
             proposal_id: ProposalId::new("prop-g3"),
             session_id: "sess-x".to_string(),
@@ -2684,6 +5285,7 @@ mod tests {
             created_at_utc: 200,
         };
         let t_gen5 = TextTicket {
+            original_revision: None,
             ticket_id: "tkt-g5".to_string(),
             proposal_id: ProposalId::new("prop-g5"),
             session_id: "sess-x".to_string(),
@@ -2708,6 +5310,7 @@ mod tests {
         let store = IsolatedTicketStore::new();
         for i in 0..MAX_PENDING_TICKETS {
             let t = TextTicket {
+                original_revision: None,
                 ticket_id: format!("tkt-cap-{}", i),
                 proposal_id: ProposalId::new(format!("prop-cap-{}", i)),
                 session_id: "sess-cap".to_string(),
@@ -2723,6 +5326,7 @@ mod tests {
 
         // Next insert should fail
         let overflow = TextTicket {
+            original_revision: None,
             ticket_id: "tkt-over".to_string(),
             proposal_id: ProposalId::new("prop-over"),
             session_id: "sess-cap".to_string(),
@@ -3025,6 +5629,7 @@ mod tests {
         assert!(!tok.load(Ordering::SeqCst));
 
         let ticket = TextTicket {
+            original_revision: None,
             ticket_id: "tkt-td".to_string(),
             proposal_id: ProposalId::new("prop-td"),
             session_id: "sess-teardown".to_string(),
@@ -3383,5 +5988,392 @@ mod tests {
         assert_eq!(parsed.name, "test.log");
         assert!(parsed.is_symlink);
         assert_eq!(parsed.size_bytes, 4096);
+    }
+
+    #[test]
+    fn test_validate_log_file_metadata() {
+        // Missing permissions
+        assert!(validate_log_file_metadata(None, Some(100)).is_err());
+
+        // Ambiguous / zero file type
+        assert!(validate_log_file_metadata(Some(0), Some(100)).is_err());
+        assert!(validate_log_file_metadata(Some(0o644), Some(100)).is_err());
+
+        // Directory (0o040000)
+        assert!(validate_log_file_metadata(Some(0o040755), Some(4096)).is_err());
+
+        // FIFO (0o010000)
+        assert!(validate_log_file_metadata(Some(0o010644), Some(0)).is_err());
+
+        // Character device (0o020000)
+        assert!(validate_log_file_metadata(Some(0o020666), Some(0)).is_err());
+
+        // Block device (0o060000)
+        assert!(validate_log_file_metadata(Some(0o060660), Some(0)).is_err());
+
+        // Symlink (0o120000)
+        assert!(validate_log_file_metadata(Some(0o120777), Some(20)).is_err());
+
+        // Socket (0o140000)
+        assert!(validate_log_file_metadata(Some(0o140777), Some(0)).is_err());
+
+        // Regular file but missing size
+        assert!(validate_log_file_metadata(Some(0o100644), None).is_err());
+
+        // Regular file with valid size
+        let size = validate_log_file_metadata(Some(0o100644), Some(8192)).unwrap();
+        assert_eq!(size, 8192);
+
+        // Regular file with 0 size (empty file)
+        let empty_size = validate_log_file_metadata(Some(0o100755), Some(0)).unwrap();
+        assert_eq!(empty_size, 0);
+    }
+
+    #[test]
+    fn test_decode_utf8_lossless_or_trim_boundaries() {
+        // Empty
+        assert_eq!(
+            decode_utf8_lossless_or_trim_boundaries(b"", false).unwrap(),
+            ""
+        );
+
+        // Plain ASCII
+        assert_eq!(
+            decode_utf8_lossless_or_trim_boundaries(b"hello world\n", false).unwrap(),
+            "hello world\n"
+        );
+
+        // Binary check: NUL byte rejected honestly
+        let bin_err =
+            decode_utf8_lossless_or_trim_boundaries(b"hello\x00world", false).unwrap_err();
+        assert!(bin_err.contains("二进制"));
+
+        // Valid multi-byte UTF-8
+        let utf8_sample = "2026-10-09 系统日志：服务启动正常\n".as_bytes();
+        assert_eq!(
+            decode_utf8_lossless_or_trim_boundaries(utf8_sample, false).unwrap(),
+            "2026-10-09 系统日志：服务启动正常\n"
+        );
+
+        // Truncated start: seeking into middle of "系统" (3 bytes each)
+        // Let's create: [continuation byte] + "统日志"
+        let full = "系统日志".as_bytes(); // "系" is [0xe7, 0xb3, 0xbb]
+        let truncated_slice = &full[1..]; // starts with continuation byte 0xb3
+        let res = decode_utf8_lossless_or_trim_boundaries(truncated_slice, true).unwrap();
+        assert_eq!(res, "统日志");
+
+        // Truncated start with 1, 2, and 3 continuation bytes
+        let four_byte_char = "𝄞".as_bytes(); // [0xf0, 0x9d, 0x84, 0x9e]
+        assert_eq!(
+            decode_utf8_lossless_or_trim_boundaries(&four_byte_char[1..], true).unwrap(),
+            ""
+        );
+        assert_eq!(
+            decode_utf8_lossless_or_trim_boundaries(&four_byte_char[2..], true).unwrap(),
+            ""
+        );
+        assert_eq!(
+            decode_utf8_lossless_or_trim_boundaries(&four_byte_char[3..], true).unwrap(),
+            ""
+        );
+
+        // Truncated start with invalid leading byte (e.g. 0xFF or 0xFE) must be rejected
+        let invalid_leading_ff = b"\xffhello world";
+        assert!(decode_utf8_lossless_or_trim_boundaries(invalid_leading_ff, true).is_err());
+        let invalid_leading_fe = b"\xfeabc";
+        assert!(decode_utf8_lossless_or_trim_boundaries(invalid_leading_fe, true).is_err());
+
+        // Excessive continuation bytes (> 3) at truncated start must be rejected
+        let excessive_cont = [0x80, 0x80, 0x80, 0x80, b'a', b'b', b'c'];
+        assert!(decode_utf8_lossless_or_trim_boundaries(&excessive_cont, true).is_err());
+
+        // Incomplete UTF-8 sequence at end (e.g. cut EOF)
+        let cut_end = &full[..full.len() - 1]; // cuts last byte of "志"
+        let res_end = decode_utf8_lossless_or_trim_boundaries(cut_end, false).unwrap();
+        assert_eq!(res_end, "系统日");
+
+        // Invalid UTF-8 sequence in the middle
+        let invalid = b"invalid \xff\xfe utf8";
+        assert!(decode_utf8_lossless_or_trim_boundaries(invalid, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_read_log_tail_from_reader_empty_and_nonregular() {
+        use std::io::Cursor;
+        let mut cursor = Cursor::new(Vec::<u8>::new());
+
+        // Empty file
+        let res = read_log_tail_from_reader(&mut cursor, 0, true, None, || false)
+            .await
+            .unwrap();
+        assert_eq!(res.content, "");
+        assert_eq!(res.total_bytes, 0);
+        assert_eq!(res.read_bytes, 0);
+        assert!(!res.truncated);
+        assert!(res.is_empty);
+        assert_eq!(res.line_count, 0);
+
+        // Non-regular file (e.g., fifo or device)
+        let mut dev_cursor = Cursor::new(b"some device stream".to_vec());
+        let err = read_log_tail_from_reader(&mut dev_cursor, 18, false, None, || false)
+            .await
+            .unwrap_err();
+        assert!(err.contains("不是常规文件"));
+
+        // Disconnected session
+        let err_disc = read_log_tail_from_reader(&mut dev_cursor, 18, true, None, || true)
+            .await
+            .unwrap_err();
+        assert!(err_disc.contains("断开连接"));
+    }
+
+    #[tokio::test]
+    async fn test_read_log_tail_from_reader_shrink_and_early_eof() {
+        use std::io::Cursor;
+        // Reader has only 20 bytes, but metadata reported 100 bytes (shrunk or rotated)
+        let mut short_cursor = Cursor::new(b"only twenty bytes!!!".to_vec());
+        let err_short = read_log_tail_from_reader(&mut short_cursor, 100, true, None, || false)
+            .await
+            .unwrap_err();
+        assert!(err_short.contains("发生变更"));
+
+        // Reader has 0 bytes, but metadata reported 50 bytes -> must error, never claim 0-byte empty
+        let mut empty_cursor = Cursor::new(Vec::<u8>::new());
+        let err_empty = read_log_tail_from_reader(&mut empty_cursor, 50, true, None, || false)
+            .await
+            .unwrap_err();
+        assert!(err_empty.contains("发生变更"));
+    }
+
+    #[tokio::test]
+    async fn test_read_log_tail_from_reader_small_file() {
+        use std::io::Cursor;
+        let data = b"line 1\nline 2\nline 3\n";
+        let mut cursor = Cursor::new(data.to_vec());
+
+        let res = read_log_tail_from_reader(&mut cursor, data.len() as u64, true, None, || false)
+            .await
+            .unwrap();
+        assert_eq!(res.content, "line 1\nline 2\nline 3\n");
+        assert_eq!(res.total_bytes, data.len() as u64);
+        assert_eq!(res.read_bytes, data.len() as u64);
+        assert!(!res.truncated);
+        assert!(!res.is_empty);
+        assert_eq!(res.line_count, 3);
+    }
+
+    #[tokio::test]
+    async fn test_read_log_tail_from_reader_large_file_and_clamping() {
+        use std::io::Cursor;
+        // Construct 100 KiB log: 1000 lines of 100 bytes each
+        let mut lines = Vec::new();
+        for i in 0..1000 {
+            lines.push(format!("log entry {:04} {}", i, "x".repeat(80)));
+        }
+        let full_text = lines.join("\n");
+        let bytes = full_text.into_bytes();
+        let total_size = bytes.len() as u64;
+        assert!(total_size > 64 * 1024);
+
+        // Test with max_bytes clamped to MAX_LOG_TAIL_BYTES (64 KiB)
+        let mut cursor = Cursor::new(bytes.clone());
+        let res = read_log_tail_from_reader(
+            &mut cursor,
+            total_size,
+            true,
+            Some(100 * 1024), // Request 100 KiB -> should clamp to 64 KiB
+            || false,
+        )
+        .await
+        .unwrap();
+
+        assert!(res.truncated);
+        assert!(res.read_bytes <= MAX_LOG_TAIL_BYTES);
+        // Line cap: MAX_LOG_LINES is 500
+        assert_eq!(res.line_count, MAX_LOG_LINES);
+        assert!(res
+            .content
+            .ends_with(&format!("log entry 0999 {}", "x".repeat(80))));
+
+        // Verify default limit (32 KiB)
+        let mut cursor_default = Cursor::new(bytes.clone());
+        let res_default =
+            read_log_tail_from_reader(&mut cursor_default, total_size, true, None, || false)
+                .await
+                .unwrap();
+        assert!(res_default.truncated);
+        assert!(res_default.read_bytes <= DEFAULT_LOG_TAIL_BYTES);
+    }
+
+    #[test]
+    fn test_raw_log_tail_result_serialization() {
+        let res = RawLogTailResult {
+            content: "sample log".to_string(),
+            total_bytes: 1000,
+            read_bytes: 500,
+            truncated: true,
+            is_empty: false,
+            line_count: 1,
+        };
+        let json = serde_json::to_string(&res).unwrap();
+        assert!(json.contains("totalBytes"));
+        assert!(json.contains("readBytes"));
+        assert!(json.contains("isEmpty"));
+        assert!(json.contains("lineCount"));
+        assert!(!json.contains("total_bytes"));
+    }
+
+    #[tokio::test]
+    async fn test_read_log_follow_appends_unchanged_rotated_and_gap() {
+        use std::io::Cursor;
+
+        let mut same = Cursor::new(b"alpha\n".to_vec());
+        let unchanged = read_log_follow_from_reader(&mut same, 6, true, None, 6, || false)
+            .await
+            .unwrap();
+        assert_eq!(unchanged.follow, "unchanged");
+        assert_eq!(unchanged.read_bytes, 0);
+        assert_eq!(unchanged.content, "");
+
+        let mut grown = Cursor::new(b"alpha\nbeta\n".to_vec());
+        let appended = read_log_follow_from_reader(&mut grown, 11, true, None, 6, || false)
+            .await
+            .unwrap();
+        assert_eq!(appended.follow, "appended");
+        assert_eq!(appended.content, "beta\n");
+        assert_eq!(appended.end_offset, 11);
+        assert_eq!(appended.read_bytes, 5);
+
+        let mut shrunk = Cursor::new(b"new\n".to_vec());
+        let rotated = read_log_follow_from_reader(&mut shrunk, 4, true, None, 11, || false)
+            .await
+            .unwrap();
+        assert_eq!(rotated.follow, "rotated");
+        assert_eq!(rotated.content, "new\n");
+        assert!(!rotated.truncated);
+
+        let mut jumped = Cursor::new(b"0123456789abcdefghij".to_vec());
+        let gap = read_log_follow_from_reader(&mut jumped, 20, true, Some(4), 0, || false)
+            .await
+            .unwrap();
+        assert_eq!(gap.follow, "gap");
+        assert!(gap.truncated);
+        assert_eq!(gap.content, "ghij");
+    }
+
+    #[tokio::test]
+    async fn test_read_log_tail_and_follow_boundary_preservation() {
+        use std::io::Cursor;
+
+        // 1. Newline-terminated initial snapshot preserves delimiter, and follow append preserves delimiter
+        let data1 = b"alpha\n";
+        let mut cursor1 = Cursor::new(data1.to_vec());
+        let tail1 =
+            read_log_tail_from_reader(&mut cursor1, data1.len() as u64, true, None, || false)
+                .await
+                .unwrap();
+        assert_eq!(tail1.content, "alpha\n");
+        assert_eq!(tail1.line_count, 1);
+
+        let data1_grown = b"alpha\nbeta\n";
+        let mut cursor1_grown = Cursor::new(data1_grown.to_vec());
+        let follow1 = read_log_follow_from_reader(
+            &mut cursor1_grown,
+            data1_grown.len() as u64,
+            true,
+            None,
+            data1.len() as u64,
+            || false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(follow1.follow, "appended");
+        assert_eq!(follow1.content, "beta\n");
+        assert_eq!(follow1.line_count, 1);
+        let merged1 = format!("{}{}", tail1.content, follow1.content);
+        assert_eq!(merged1, "alpha\nbeta\n");
+
+        // 2. Unterminated initial snapshot: "alpha" without trailing newline followed by "beta\n"
+        let data2 = b"alpha";
+        let mut cursor2 = Cursor::new(data2.to_vec());
+        let tail2 =
+            read_log_tail_from_reader(&mut cursor2, data2.len() as u64, true, None, || false)
+                .await
+                .unwrap();
+        assert_eq!(tail2.content, "alpha");
+        assert_eq!(tail2.line_count, 1);
+
+        let data2_grown = b"alphabeta\n";
+        let mut cursor2_grown = Cursor::new(data2_grown.to_vec());
+        let follow2 = read_log_follow_from_reader(
+            &mut cursor2_grown,
+            data2_grown.len() as u64,
+            true,
+            None,
+            data2.len() as u64,
+            || false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(follow2.follow, "appended");
+        assert_eq!(follow2.content, "beta\n");
+        let merged2 = format!("{}{}", tail2.content, follow2.content);
+        assert_eq!(merged2, "alphabeta\n");
+
+        // 3. CRLF preservation: raw \r\n must NOT be collapsed to \n
+        let crlf_data = b"alpha\r\nbeta\r\n";
+        let mut crlf_cursor = Cursor::new(crlf_data.to_vec());
+        let crlf_tail =
+            read_log_tail_from_reader(&mut crlf_cursor, crlf_data.len() as u64, true, None, || {
+                false
+            })
+            .await
+            .unwrap();
+        assert_eq!(crlf_tail.content, "alpha\r\nbeta\r\n");
+        assert_eq!(crlf_tail.line_count, 2);
+
+        // 4. Exact 500-line cap: 500 lines ending with \n must retain line 0 and NOT be truncated
+        let mut lines_500 = Vec::new();
+        for i in 0..500 {
+            lines_500.push(format!("line-{}\n", i));
+        }
+        let full_500 = lines_500.concat();
+        let mut c500 = Cursor::new(full_500.into_bytes());
+        let len_500 = c500.get_ref().len() as u64;
+        let res_500 = read_log_tail_from_reader(&mut c500, len_500, true, None, || false)
+            .await
+            .unwrap();
+        assert_eq!(res_500.line_count, 500);
+        assert!(!res_500.truncated);
+        assert!(res_500.content.starts_with("line-0\n"));
+        assert!(res_500.content.ends_with("line-499\n"));
+
+        // 5. 501 lines ending with \n: must drop line-0, keep 500 lines, mark truncated
+        let mut lines_501 = Vec::new();
+        for i in 0..501 {
+            lines_501.push(format!("line-{}\n", i));
+        }
+        let full_501 = lines_501.concat();
+        let mut c501 = Cursor::new(full_501.into_bytes());
+        let len_501 = c501.get_ref().len() as u64;
+        let res_501 = read_log_tail_from_reader(&mut c501, len_501, true, None, || false)
+            .await
+            .unwrap();
+        assert_eq!(res_501.line_count, 500);
+        assert!(res_501.truncated);
+        assert!(res_501.content.starts_with("line-1\n"));
+        assert!(res_501.content.ends_with("line-500\n"));
+
+        // 6. Focused UTF-8 multi-byte boundary preservation in reader
+        let utf8_multibyte = "第一行：系统初始化\n第二行：服务正常运行\r\n第三行：日志结束\n";
+        let utf8_bytes = utf8_multibyte.as_bytes().to_vec();
+        let mut utf8_cursor = Cursor::new(utf8_bytes);
+        let utf8_len = utf8_cursor.get_ref().len() as u64;
+        let utf8_res = read_log_tail_from_reader(&mut utf8_cursor, utf8_len, true, None, || false)
+            .await
+            .unwrap();
+        assert_eq!(utf8_res.content, utf8_multibyte);
+        assert_eq!(utf8_res.line_count, 3);
+        assert!(!utf8_res.truncated);
     }
 }

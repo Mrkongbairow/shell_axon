@@ -6,9 +6,14 @@ import type { HostItem, SessionInfo, TerminalOutputEvent, TerminalStateEvent } f
 import {
   MockTerminalAdapter,
   createTerminalAdapter,
+  XtermAdapter,
   MAX_ADAPTER_BUFFER_BYTES,
+  MAX_PENDING_WRITE_BYTES,
+  BoundedPendingWrites,
 } from '../services/terminalAdapter';
+import { Terminal } from '@xterm/xterm';
 import * as tauriClient from '../services/tauriClient';
+import mainSrc from '../main.ts?raw';
 
 async function flushUi() {
   await Promise.resolve();
@@ -47,10 +52,34 @@ describe('Terminal Adapter & Mock Implementation', () => {
   beforeEach(() => {
     container = document.createElement('div');
     document.body.appendChild(container);
+    if (typeof window !== 'undefined' && !window.matchMedia) {
+      window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      }));
+    }
   });
 
   afterEach(() => {
     container.remove();
+  });
+
+  it('canonically imports official @xterm/xterm/css/xterm.css in frontend entrypoint after app.css', () => {
+    const occurrencesInMain = (mainSrc.match(/@xterm\/xterm\/css\/xterm\.css/g) || []).length;
+    expect(occurrencesInMain).toBe(1);
+
+    const appCssIdx = mainSrc.indexOf("import './app.css';");
+    const xtermCssIdx = mainSrc.indexOf("import '@xterm/xterm/css/xterm.css';");
+
+    expect(appCssIdx).toBeGreaterThanOrEqual(0);
+    expect(xtermCssIdx).toBeGreaterThanOrEqual(0);
+    expect(xtermCssIdx).toBeGreaterThan(appCssIdx);
   });
 
   it('handles string and Uint8Array writes to buffer', () => {
@@ -110,6 +139,216 @@ describe('Terminal Adapter & Mock Implementation', () => {
     adapter.write('test-create');
     expect(adapter.getBufferText()).toContain('test-create');
     adapter.dispose();
+  });
+
+  it('XtermAdapter handles asynchronous init with container attachment and pending writes', async () => {
+    const adapter = new XtermAdapter();
+    adapter.open(container);
+    adapter.write('initial output\r\n');
+
+    const received: string[] = [];
+    adapter.onData((d) => received.push(d));
+
+    await adapter.init();
+
+    expect(adapter.getContainer()).toBe(container);
+    expect(adapter.getBufferText()).toContain('initial output');
+
+    adapter.simulateInput?.('ls\r');
+    expect(received).toEqual(['ls\r']);
+
+    adapter.dispose();
+    expect(adapter.isDisposed()).toBe(true);
+  });
+
+  it('bounds pre-init pending writes so hostile flood before dynamic init cannot grow memory without limit', async () => {
+    const adapter = new XtermAdapter();
+    adapter.open(container);
+
+    // Flood 200 chunks of 4 KiB (~800 KiB total), far exceeding MAX_PENDING_WRITE_BYTES (64 KiB).
+    for (let i = 0; i < 200; i++) {
+      adapter.write(`line-${i}-`.padEnd(4096, 'x'));
+    }
+
+    // Retained pre-init pending memory must be strictly bounded
+    expect(adapter.getPendingByteLength()).toBeLessThanOrEqual(MAX_PENDING_WRITE_BYTES);
+    expect(adapter.getPendingByteLength()).toBeGreaterThan(0);
+
+    // Diagnostic buffer is also bounded and keeps newest tail
+    const bufferText = adapter.getBufferText();
+    expect(new TextEncoder().encode(bufferText).length).toBeLessThanOrEqual(MAX_ADAPTER_BUFFER_BYTES);
+    expect(bufferText).toContain('line-199-');
+    expect(bufferText).not.toContain('line-0-');
+
+    // Spy on Terminal.prototype.write to verify what gets delivered to xterm upon init
+    const writeSpy = vi.spyOn(Terminal.prototype, 'write');
+
+    await adapter.init();
+
+    // After init, pending buffer is fully flushed and cleared
+    expect(adapter.getPendingByteLength()).toBe(0);
+
+    // Verify delivered output is bounded and only contains the recent tail
+    expect(writeSpy).toHaveBeenCalled();
+    const delivered = writeSpy.mock.calls
+      .map(([data]) => (typeof data === 'string' ? data : new TextDecoder().decode(data)))
+      .join('');
+    const deliveredBytes = writeSpy.mock.calls.reduce(
+      (sum, [data]) =>
+        sum + (typeof data === 'string' ? new TextEncoder().encode(data).length : data.byteLength),
+      0
+    );
+
+    expect(deliveredBytes).toBeLessThanOrEqual(MAX_PENDING_WRITE_BYTES);
+    expect(delivered).toContain('line-199-');
+    expect(delivered).not.toContain('line-0-');
+
+    // Post-init writes bypass pending buffer directly to term without duplication
+    writeSpy.mockClear();
+    adapter.write('post-init-direct-command\r\n');
+    expect(writeSpy).toHaveBeenCalledTimes(1);
+    expect(writeSpy).toHaveBeenCalledWith('post-init-direct-command\r\n');
+    expect(adapter.getPendingByteLength()).toBe(0);
+
+    adapter.dispose();
+    writeSpy.mockRestore();
+  });
+
+  it('bounds pre-init Uint8Array binary writes and delivers clean UTF-8 tail without corrupting codepoints', async () => {
+    const adapter = new XtermAdapter();
+    adapter.open(container);
+
+    const encoder = new TextEncoder();
+    // Flood 150 binary chunks (~150 KiB total) with multibyte UTF-8 characters
+    for (let i = 0; i < 150; i++) {
+      const bytes = encoder.encode(`pkt-${i}-`.padEnd(500, '中') + '\n');
+      adapter.write(bytes);
+    }
+
+    expect(adapter.getPendingByteLength()).toBeLessThanOrEqual(MAX_PENDING_WRITE_BYTES);
+    expect(adapter.getPendingByteLength()).toBeGreaterThan(0);
+
+    const writeSpy = vi.spyOn(Terminal.prototype, 'write');
+    await adapter.init();
+
+    expect(adapter.getPendingByteLength()).toBe(0);
+
+    const delivered = writeSpy.mock.calls
+      .map(([data]) => (typeof data === 'string' ? data : new TextDecoder().decode(data)))
+      .join('');
+
+    expect(delivered).toContain('pkt-149-');
+    expect(delivered).not.toContain('pkt-0-');
+    expect(delivered).not.toContain('\uFFFD');
+
+    adapter.dispose();
+    writeSpy.mockRestore();
+  });
+
+  it('truncates a single oversized pre-init write preserving newest tail on character boundary', async () => {
+    const adapter = new XtermAdapter();
+    adapter.open(container);
+
+    // Single chunk of 120 KiB (> 64 KiB cap) with 3-byte Chinese characters
+    adapter.write('中'.repeat(40000));
+
+    expect(adapter.getPendingByteLength()).toBeLessThanOrEqual(MAX_PENDING_WRITE_BYTES);
+    expect(adapter.getPendingByteLength()).toBeGreaterThan(0);
+
+    const writeSpy = vi.spyOn(Terminal.prototype, 'write');
+    await adapter.init();
+
+    expect(adapter.getPendingByteLength()).toBe(0);
+    expect(writeSpy).toHaveBeenCalledTimes(1);
+
+    const flushed = writeSpy.mock.calls[0]![0];
+    const flushedStr = typeof flushed === 'string' ? flushed : new TextDecoder().decode(flushed);
+    expect(flushedStr).not.toContain('\uFFFD');
+    expect(flushedStr).toMatch(/^中+$/);
+    expect(new TextEncoder().encode(flushedStr).length).toBeLessThanOrEqual(MAX_PENDING_WRITE_BYTES);
+
+    adapter.dispose();
+    writeSpy.mockRestore();
+  });
+
+  it('clears pending pre-init writes on clear() and dispose()', () => {
+    const adapter = new XtermAdapter();
+    adapter.open(container);
+
+    adapter.write('pre-init sensitive secret\r\n');
+    expect(adapter.getPendingByteLength()).toBeGreaterThan(0);
+    expect(adapter.getBufferText()).toContain('pre-init sensitive secret');
+
+    adapter.clear();
+    expect(adapter.getPendingByteLength()).toBe(0);
+    expect(adapter.getBufferText()).toBe('');
+
+    adapter.write('more pre-init data');
+    expect(adapter.getPendingByteLength()).toBeGreaterThan(0);
+
+    adapter.dispose();
+    expect(adapter.getPendingByteLength()).toBe(0);
+    expect(adapter.getBufferText()).toBe('');
+  });
+
+  it('clears pending writes on init failure, prevents queue growth, and retains honest diagnostics', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const loadAddonSpy = vi.spyOn(Terminal.prototype, 'loadAddon').mockImplementationOnce(() => {
+      throw new Error('Simulated loadAddon failure');
+    });
+
+    const adapter = new XtermAdapter();
+    adapter.open(container);
+
+    adapter.write('honest diagnostic banner\r\n');
+    expect(adapter.getPendingByteLength()).toBeGreaterThan(0);
+
+    await adapter.init();
+
+    expect(adapter.hasInitFailed()).toBe(true);
+    // Retained pending buffer must be released, not leaked in memory
+    expect(adapter.getPendingByteLength()).toBe(0);
+
+    // Hostile remote output flooding after init failure must NOT grow pending queue
+    for (let i = 0; i < 50; i++) {
+      adapter.write(`post-failure-${i}-`.padEnd(2048, 'q'));
+    }
+    expect(adapter.getPendingByteLength()).toBe(0);
+
+    // Diagnostics remain honest and accessible
+    const diag = adapter.getBufferText();
+    expect(diag).toContain('post-failure-49-');
+    expect(new TextEncoder().encode(diag).length).toBeLessThanOrEqual(MAX_ADAPTER_BUFFER_BYTES);
+
+    // Must not fabricate a functioning mock terminal screen inside container
+    expect(container.querySelector('.xterm-mock-screen')).toBeNull();
+
+    adapter.dispose();
+    errorSpy.mockRestore();
+    loadAddonSpy.mockRestore();
+  });
+
+  it('flushes pending writes exactly once without duplicating data across concurrent init calls', async () => {
+    const adapter = new XtermAdapter();
+    adapter.open(container);
+
+    adapter.write('exact-once-token-12345\r\n');
+
+    const writeSpy = vi.spyOn(Terminal.prototype, 'write');
+
+    // Concurrent initialization attempts
+    await Promise.all([adapter.init(), adapter.init(), adapter.init()]);
+
+    const matchingCalls = writeSpy.mock.calls.filter(([data]) => {
+      const str = typeof data === 'string' ? data : new TextDecoder().decode(data);
+      return str.includes('exact-once-token-12345');
+    });
+
+    expect(matchingCalls).toHaveLength(1);
+    expect(adapter.getPendingByteLength()).toBe(0);
+
+    adapter.dispose();
+    writeSpy.mockRestore();
   });
 
   it('bounds the diagnostic buffer so a long-running session cannot grow it without limit', () => {
@@ -210,6 +449,7 @@ describe('Tauri Event Bridge Payload & Streaming Integration', () => {
     const mockState: TerminalStateEvent = {
       sessionId: 'sess-test-01',
       generation: 1,
+      sequence: 1,
       state: 'connected',
       exitStatus: null,
       errorMessage: null,
@@ -351,6 +591,42 @@ describe('TerminalPanel Real SSH & Multi-Session Tab Isolation', () => {
 
     const layer = target.querySelector('[data-session-id="sess-real-a"]');
     expect(layer).not.toBeNull();
+    expect(layer?.textContent).toContain('root@server-a:~#');
+
+    unmount(component);
+  });
+
+  it('delivers native terminal buffer snapshot for real sessions when subscriber mounts after output was generated', async () => {
+    vi.spyOn(tauriClient, 'getTerminalBuffer').mockResolvedValue({
+      sessionId: 'sess-real-a',
+      lines: [
+        {
+          lineType: 'output',
+          content: 'Last login: Sat Sep 20 2026 from 10.0.0.1',
+          timestampUtc: 1700000000,
+        },
+        {
+          lineType: 'output',
+          content: 'root@server-a:~# ',
+          timestampUtc: 1700000001,
+        },
+      ],
+      activePrompt: 'root@server-a:~# ',
+    });
+
+    const component = mount(TerminalPanel, {
+      target,
+      props: {
+        activeHost: realHostA,
+        activeSession: sessionA,
+      },
+    });
+
+    await flushUi();
+
+    const layer = target.querySelector('[data-session-id="sess-real-a"]');
+    expect(layer).not.toBeNull();
+    expect(layer?.textContent).toContain('Last login: Sat Sep 20 2026');
     expect(layer?.textContent).toContain('root@server-a:~#');
 
     unmount(component);
@@ -744,6 +1020,7 @@ describe('Native event payload validation', () => {
     tauriClient.emitMockTerminalState({
       sessionId: 'sess-bad-02',
       generation: 1,
+      sequence: 1,
       state: 'teleported' as any,
       timestampUtc: Date.now(),
     });
@@ -755,10 +1032,36 @@ describe('Native event payload validation', () => {
     tauriClient.emitMockTerminalState({
       sessionId: 'sess-bad-02',
       generation: 1,
+      sequence: 2,
       state: 'connected',
       timestampUtc: Date.now(),
     });
     expect(received).toHaveLength(1);
+    unlisten();
+  });
+
+  it('accepts eof, exit, first_trust_required and host_key_changed lifecycle states', async () => {
+    const received: TerminalStateEvent[] = [];
+    const unlisten = await tauriClient.listenTerminalState((event) => received.push(event));
+
+    const validStates: tauriClient.TerminalLifecycleState[] = [
+      'first_trust_required',
+      'host_key_changed',
+      'eof',
+      'exit',
+    ];
+
+    for (const [idx, state] of validStates.entries()) {
+      tauriClient.emitMockTerminalState({
+        sessionId: 'sess-lifecycle-01',
+        generation: 1,
+        sequence: idx + 1,
+        state,
+        timestampUtc: Date.now(),
+      });
+    }
+
+    expect(received.map((e) => e.state)).toEqual(validStates);
     unlisten();
   });
 

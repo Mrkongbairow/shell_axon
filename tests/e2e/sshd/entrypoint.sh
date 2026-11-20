@@ -34,6 +34,11 @@ fi
 chmod 600 "$SSH_DIR"/ssh_host_*_key
 chmod 644 "$SSH_DIR"/ssh_host_*_key.pub
 
+# Ensure stock Ubuntu configuration does not duplicate the SFTP subsystem declaration
+if [ -f /etc/ssh/sshd_config ]; then
+    sed -i 's/^[[:space:]]*Subsystem[[:space:]]\+sftp/# &/' /etc/ssh/sshd_config
+fi
+
 cat > /etc/ssh/sshd_config.d/10-shellaxon-e2e.conf <<'CONF'
 Port 22
 PermitRootLogin no

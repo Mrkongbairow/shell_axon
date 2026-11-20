@@ -71,3 +71,10 @@ pnpm-debug.log*
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Root-level agent orchestration artifacts (prompts, results, exit codes)
+/.agy-*
+
+# Local verification snapshots and isolated-trial runtime profiles
+/.verification.json
+/trial-profiles/

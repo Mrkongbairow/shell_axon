@@ -37,6 +37,16 @@ pub fn assemble_and_redact_context(
     terminal_excerpt: Option<&str>,
     log_excerpt: Option<&str>,
 ) -> Result<AssembledContext, String> {
+    assemble_and_redact_context_with_log_path(req, terminal_excerpt, log_excerpt, None)
+}
+
+/// Assembles explicitly selected context with truthful log source metadata and applies strict redaction.
+pub fn assemble_and_redact_context_with_log_path(
+    req: &AiChatRequest,
+    terminal_excerpt: Option<&str>,
+    log_excerpt: Option<&str>,
+    log_path: Option<&str>,
+) -> Result<AssembledContext, String> {
     let raw_prompt = req.prompt.trim();
     if raw_prompt.is_empty() {
         return Err("提问内容不能为空".to_string());
@@ -73,10 +83,14 @@ pub fn assemble_and_redact_context(
         }
     }
 
-    // 3. System / Nginx log excerpt (only if explicitly enabled)
-    if req.include_nginx_log {
+    // 3. System / Remote log excerpt (only if explicitly enabled or log_excerpt provided)
+    if req.include_nginx_log || log_excerpt.is_some() {
         if let Some(log) = log_excerpt {
-            full_body.push_str("【系统错误日志流片断 (/var/log/nginx/error.log)】:\n");
+            let label = match log_path {
+                Some(p) => format!("【远端日志快照 (不可信诊断数据 · 路径: {})】:\n", p),
+                None => "【系统错误日志流片断 (/var/log/nginx/error.log)】:\n".to_string(),
+            };
+            full_body.push_str(&label);
             let truncated_log = truncate_lines(log, MAX_SNIPPET_LINES, MAX_SNIPPET_BYTES);
             full_body.push_str(&truncated_log);
             full_body.push_str("\n\n");
@@ -102,7 +116,7 @@ pub fn assemble_and_redact_context(
         host_id: host_id_opt.map(|s| s.to_string()),
         session_id: session_id_opt.map(|s| s.to_string()),
         included_terminal: req.include_terminal_buffer,
-        included_logs: req.include_nginx_log,
+        included_logs: req.include_nginx_log || log_excerpt.is_some(),
         custom_snippet_count: req.custom_context.len(),
         total_clean_bytes: redaction_result.clean_byte_size,
         redacted_secret_count: redaction_result.redaction_count,
@@ -160,6 +174,8 @@ mod tests {
             provider_id: None,
             request_id: None,
             conversation_id: None,
+            log_snapshot_id: None,
+            log_approval_token: None,
         };
 
         let terminal_output = "ops@db:~$ export TOKEN=Bearer secret_bearer_token_12345";
@@ -194,6 +210,8 @@ mod tests {
             provider_id: None,
             request_id: None,
             conversation_id: None,
+            log_snapshot_id: None,
+            log_approval_token: None,
         };
 
         let assembled = assemble_and_redact_context(&req, None, None).unwrap();
@@ -219,6 +237,8 @@ mod tests {
             provider_id: None,
             request_id: None,
             conversation_id: None,
+            log_snapshot_id: None,
+            log_approval_token: None,
         };
 
         let assembled = assemble_and_redact_context(&req, None, None).unwrap();
@@ -249,6 +269,8 @@ mod tests {
             provider_id: None,
             request_id: None,
             conversation_id: None,
+            log_snapshot_id: None,
+            log_approval_token: None,
         };
 
         let assembled = assemble_and_redact_context(&req, None, None).unwrap();
@@ -264,5 +286,42 @@ mod tests {
             assembled.metadata.session_id.as_deref(),
             Some("sess-prod-real-02")
         );
+    }
+
+    #[test]
+    fn test_assemble_and_redact_with_remote_log_path() {
+        let req = AiChatRequest {
+            prompt: "分析日志中的连接拒绝错误".to_string(),
+            host_id: Some("prod-web-01".to_string()),
+            session_id: Some("sess-prod-01".to_string()),
+            include_terminal_buffer: false,
+            include_nginx_log: false,
+            custom_context: vec![],
+            is_demo: false,
+            provider_id: None,
+            request_id: None,
+            conversation_id: None,
+            log_snapshot_id: None,
+            log_approval_token: None,
+        };
+
+        let log_excerpt = "2026-10-13 [error] connect() failed (111: Connection refused)\npassword='HiddenKey123'";
+        let assembled = assemble_and_redact_context_with_log_path(
+            &req,
+            None,
+            Some(log_excerpt),
+            Some("/var/log/nginx/error.log"),
+        )
+        .unwrap();
+
+        assert!(assembled
+            .final_prompt
+            .contains("【远端日志快照 (不可信诊断数据 · 路径: /var/log/nginx/error.log)】:"));
+        assert!(assembled
+            .final_prompt
+            .contains("connect() failed (111: Connection refused)"));
+        assert!(!assembled.final_prompt.contains("HiddenKey123"));
+        assert!(assembled.final_prompt.contains("[REDACTED_SECRET]"));
+        assert!(assembled.metadata.included_logs);
     }
 }

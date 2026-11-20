@@ -1,12 +1,19 @@
 //! Session, terminal, transport, SFTP, and remote tools module.
 
+pub mod agent;
 pub mod known_hosts;
 pub mod manager;
 pub mod model;
 pub mod output_ring;
 pub mod port_forward;
+pub(crate) mod port_forward_store;
 pub mod pty;
 pub mod sftp;
+pub(crate) mod sftp_atomic;
+pub(crate) mod sftp_atomic_runtime;
+pub(crate) mod sftp_text_revision;
+pub(crate) mod socks5;
+pub(crate) mod socks5_io;
 pub mod tools;
 pub mod transport;
 

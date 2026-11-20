@@ -66,116 +66,137 @@ impl SettingsStore {
                 self.settings = envelope.payload;
                 loaded = true;
             }
-            if let Ok(Some(envelope)) =
-                storage.load_envelope::<Vec<AiProviderConfig>>("providers.json")
-            {
-                if !envelope.payload.is_empty() {
-                    for mut p in envelope.payload {
-                        let auth = match AuthoritativeProvider::from_id(&p.id) {
-                            Ok(auth) => auth,
-                            Err(_) => {
+            match storage.load_envelope::<Vec<AiProviderConfig>>("providers.json") {
+                Ok(Some(envelope)) => {
+                    if !envelope.payload.is_empty() {
+                        for mut p in envelope.payload {
+                            let auth = match AuthoritativeProvider::from_id(&p.id) {
+                                Ok(auth) => auth,
+                                Err(_) => {
+                                    p.has_api_key = false;
+                                    p.masked_key = "未知或不受支持的提供商".to_string();
+                                    p.status = ProviderStatus::Error;
+                                    self.provider_order.push(p.id.clone());
+                                    self.providers.insert(p.id.clone(), p);
+                                    continue;
+                                }
+                            };
+
+                            if p.protocol.trim() != auth.default_protocol() {
                                 p.has_api_key = false;
-                                p.masked_key = "未知或不受支持的提供商".to_string();
+                                p.masked_key = "协议配置被篡改，需重新配置".to_string();
                                 p.status = ProviderStatus::Error;
                                 self.provider_order.push(p.id.clone());
                                 self.providers.insert(p.id.clone(), p);
                                 continue;
                             }
-                        };
 
-                        if p.protocol.trim() != auth.default_protocol() {
-                            p.has_api_key = false;
-                            p.masked_key = "协议配置被篡改，需重新配置".to_string();
-                            p.status = ProviderStatus::Error;
-                            self.provider_order.push(p.id.clone());
-                            self.providers.insert(p.id.clone(), p);
-                            continue;
-                        }
+                            if !auth.requires_api_key() {
+                                // Keyless Ollama: MUST NOT read secret store!
+                                p.has_api_key = false;
+                                p.masked_key = Self::mask_key(false, &p.id);
+                                let is_valid = validate_and_canonicalize_endpoint(
+                                    &p.id,
+                                    &p.protocol,
+                                    &p.base_url,
+                                )
+                                .is_ok();
+                                // A real connection-test verdict must survive a restart: only
+                                // fall back to "configured, untested" (`Ready`) when no verdict
+                                // was ever recorded. An endpoint that no longer validates is
+                                // always an error.
+                                let has_tested_verdict = matches!(
+                                    p.status,
+                                    ProviderStatus::Connected | ProviderStatus::Error
+                                );
+                                p.status = if !is_valid {
+                                    ProviderStatus::Error
+                                } else if has_tested_verdict {
+                                    p.status
+                                } else {
+                                    ProviderStatus::Ready
+                                };
+                                self.provider_order.push(p.id.clone());
+                                self.providers.insert(p.id.clone(), p);
+                                continue;
+                            }
 
-                        if !auth.requires_api_key() {
-                            // Keyless Ollama: MUST NOT read secret store!
-                            p.has_api_key = false;
-                            p.masked_key = Self::mask_key(false, &p.id);
-                            let is_valid =
-                                validate_and_canonicalize_endpoint(&p.id, &p.protocol, &p.base_url)
-                                    .is_ok();
-                            // A real connection-test verdict must survive a restart: only
-                            // fall back to "configured, untested" (`Ready`) when no verdict
-                            // was ever recorded. An endpoint that no longer validates is
-                            // always an error.
-                            let has_tested_verdict = matches!(
-                                p.status,
-                                ProviderStatus::Connected | ProviderStatus::Error
-                            );
-                            p.status = if !is_valid {
-                                ProviderStatus::Error
-                            } else if has_tested_verdict {
-                                p.status
-                            } else {
-                                ProviderStatus::Ready
-                            };
-                            self.provider_order.push(p.id.clone());
-                            self.providers.insert(p.id.clone(), p);
-                            continue;
-                        }
+                            let secret_key = format!("ai_provider:{}:api_key", p.id);
+                            let binding_key = format!("ai_provider:{}:binding", p.id);
 
-                        let secret_key = format!("ai_provider:{}:api_key", p.id);
-                        let binding_key = format!("ai_provider:{}:binding", p.id);
+                            let raw_key_res = self.secret_store.get_secret(&secret_key);
+                            let binding_res = self.secret_store.get_secret(&binding_key);
 
-                        let raw_key_res = self.secret_store.get_secret(&secret_key);
-                        let binding_res = self.secret_store.get_secret(&binding_key);
-
-                        match (raw_key_res, binding_res) {
-                            (Ok(Some(raw_key)), Ok(Some(record))) => {
-                                if raw_key.trim().is_empty() {
-                                    p.has_api_key = false;
-                                    p.masked_key = "密钥为空，需重新输入".to_string();
-                                    p.status = ProviderStatus::Unconfigured;
-                                } else if let (Ok(binding), Ok((_, canonical_id))) = (
-                                    CanonicalProviderIdentity::from_keyring_record(&record),
-                                    validate_and_canonicalize_endpoint(
-                                        &p.id,
-                                        &p.protocol,
-                                        &p.base_url,
-                                    ),
-                                ) {
-                                    if binding.matches(&canonical_id) {
-                                        p.has_api_key = true;
-                                        p.masked_key = Self::mask_key(true, &p.id);
+                            match (raw_key_res, binding_res) {
+                                (Ok(Some(raw_key)), Ok(Some(record))) => {
+                                    if raw_key.trim().is_empty() {
+                                        p.has_api_key = false;
+                                        p.masked_key = "密钥为空，需重新输入".to_string();
+                                        p.status = ProviderStatus::Unconfigured;
+                                    } else if let (Ok(binding), Ok((_, canonical_id))) = (
+                                        CanonicalProviderIdentity::from_keyring_record(&record),
+                                        validate_and_canonicalize_endpoint(
+                                            &p.id,
+                                            &p.protocol,
+                                            &p.base_url,
+                                        ),
+                                    ) {
+                                        if binding.matches(&canonical_id) {
+                                            p.has_api_key = true;
+                                            p.masked_key = Self::mask_key(true, &p.id);
+                                        } else {
+                                            p.has_api_key = false;
+                                            p.masked_key = "端点变更，需重新输入密钥".to_string();
+                                            p.status = ProviderStatus::Error;
+                                        }
                                     } else {
                                         p.has_api_key = false;
-                                        p.masked_key = "端点变更，需重新输入密钥".to_string();
+                                        p.masked_key = "端点无效或绑定记录损坏".to_string();
                                         p.status = ProviderStatus::Error;
                                     }
-                                } else {
+                                }
+                                (Ok(Some(_)), Ok(None)) => {
+                                    // Existing unbound legacy keys are unusable until re-entered
                                     p.has_api_key = false;
-                                    p.masked_key = "端点无效或绑定记录损坏".to_string();
+                                    p.masked_key = "旧版未绑定凭据，需重新输入".to_string();
+                                    p.status = ProviderStatus::Unconfigured;
+                                }
+                                (Ok(None), Ok(_)) => {
+                                    p.has_api_key = false;
+                                    p.masked_key = Self::mask_key(false, &p.id);
+                                }
+                                (Err(_), _) | (_, Err(_)) => {
+                                    p.has_api_key = false;
+                                    p.masked_key = "安全保密仓读取失败".to_string();
                                     p.status = ProviderStatus::Error;
                                 }
                             }
-                            (Ok(Some(_)), Ok(None)) => {
-                                // Existing unbound legacy keys are unusable until re-entered
-                                p.has_api_key = false;
-                                p.masked_key = "旧版未绑定凭据，需重新输入".to_string();
-                                p.status = ProviderStatus::Unconfigured;
-                            }
-                            (Ok(None), Ok(_)) => {
-                                p.has_api_key = false;
-                                p.masked_key = Self::mask_key(false, &p.id);
-                            }
-                            (Err(_), _) | (_, Err(_)) => {
-                                p.has_api_key = false;
-                                p.masked_key = "安全保密仓读取失败".to_string();
-                                p.status = ProviderStatus::Error;
-                            }
-                        }
 
-                        self.provider_order.push(p.id.clone());
-                        self.providers.insert(p.id.clone(), p);
+                            self.provider_order.push(p.id.clone());
+                            self.providers.insert(p.id.clone(), p);
+                        }
+                    }
+                    self.reconcile_default_provider();
+                    return true;
+                }
+                Ok(None) => {
+                    if loaded {
+                        self.load_default_providers();
+                        return true;
+                    }
+                }
+                Err(_) => {
+                    // Do not treat Err/corrupt/oversized provider files as missing.
+                    // Fail closed without seeding defaults.
+                    if loaded {
+                        self.reconcile_default_provider();
                     }
                     return true;
                 }
             }
+        }
+        if loaded {
+            self.reconcile_default_provider();
         }
         loaded
     }
@@ -202,26 +223,23 @@ impl SettingsStore {
     /// Providers requiring keys start as `Unconfigured` with no key or binding.
     /// Only Ollama starts as `Ready` without any secret store writes.
     fn load_default_providers(&mut self) {
+        self.providers.clear();
+        self.provider_order.clear();
         let defaults = vec![
-            (
-                AuthoritativeProvider::DeepSeek,
-                "deepseek-chat",
-                true, // is_default
-            ),
-            (AuthoritativeProvider::OpenAi, "gpt-4o", false),
+            (AuthoritativeProvider::DeepSeek, "deepseek-chat"),
+            (AuthoritativeProvider::OpenAi, "gpt-4o"),
             (
                 AuthoritativeProvider::Anthropic,
                 "claude-3-5-sonnet-20241022",
-                false,
             ),
-            (AuthoritativeProvider::Gemini, "gemini-1.5-pro", false),
-            (AuthoritativeProvider::Qwen, "qwen-plus", false),
-            (AuthoritativeProvider::Zhipu, "glm-4", false),
-            (AuthoritativeProvider::Kimi, "moonshot-v1-8k", false),
-            (AuthoritativeProvider::Ollama, "llama3", false),
+            (AuthoritativeProvider::Gemini, "gemini-1.5-pro"),
+            (AuthoritativeProvider::Qwen, "qwen-plus"),
+            (AuthoritativeProvider::Zhipu, "glm-4"),
+            (AuthoritativeProvider::Kimi, "moonshot-v1-8k"),
+            (AuthoritativeProvider::Ollama, "llama3"),
         ];
 
-        for (auth, model, is_def) in defaults {
+        for (auth, model) in defaults {
             let id = auth.id().to_string();
             let name = auth.display_name().to_string();
             let proto = auth.default_protocol().to_string();
@@ -252,11 +270,59 @@ impl SettingsStore {
                     masked_key,
                     status,
                     timeout_secs: 30,
-                    is_default: is_def,
+                    is_default: false,
                     generation: crate::settings::model::GenerationParams::default(),
                 },
             );
             // INVARIANT: Do NOT write any placeholder secrets or bindings to secret_store!
+        }
+        self.reconcile_default_provider();
+    }
+
+    /// Reconciles default AI provider selection between settings ID and provider flags.
+    ///
+    /// Rules:
+    /// 1. Prefer a unique `is_default` provider flag to a stale settings ID.
+    /// 2. When flags are absent (0) or ambiguous (>1), use a valid settings ID or stable first-provider fallback.
+    /// 3. Never select a missing provider.
+    /// 4. Normalize all flags in memory; do not infer key readiness or touch network/keyring.
+    fn reconcile_default_provider(&mut self) {
+        if self.providers.is_empty() {
+            self.settings.default_ai_provider_id = None;
+            return;
+        }
+
+        let default_flags: Vec<String> = self
+            .provider_order
+            .iter()
+            .filter(|id| {
+                self.providers
+                    .get(*id)
+                    .map(|p| p.is_default)
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+
+        let resolved_id = if default_flags.len() == 1 {
+            // Unique is_default provider flag preferred over settings ID
+            Some(default_flags[0].clone())
+        } else {
+            // Flags absent or ambiguous: use valid settings ID or stable first-provider fallback
+            if let Some(ref settings_id) = self.settings.default_ai_provider_id {
+                if self.providers.contains_key(settings_id) {
+                    Some(settings_id.clone())
+                } else {
+                    self.provider_order.first().cloned()
+                }
+            } else {
+                self.provider_order.first().cloned()
+            }
+        };
+
+        self.settings.default_ai_provider_id = resolved_id.clone();
+        for (id, provider) in self.providers.iter_mut() {
+            provider.is_default = resolved_id.as_deref() == Some(id.as_str());
         }
     }
 
@@ -264,14 +330,39 @@ impl SettingsStore {
         self.settings.clone()
     }
 
-    pub fn save_settings(&mut self, settings: AppSettings) -> Result<AppSettings, String> {
+    pub fn save_settings(&mut self, mut settings: AppSettings) -> Result<AppSettings, String> {
         if settings.terminal_font_size < 10 || settings.terminal_font_size > 32 {
             return Err("终端字号必须在 10~32 之间".to_string());
         }
         if settings.terminal_scrollback_lines < 100 || settings.terminal_scrollback_lines > 50000 {
             return Err("终端历史行数必须在 100~50000 之间".to_string());
         }
+        let mut default_changed = false;
+        if self.providers.is_empty() {
+            settings.default_ai_provider_id = None;
+        } else {
+            let normalized_default = match settings.default_ai_provider_id.as_deref() {
+                Some(id) if self.providers.contains_key(id) => Some(id.to_string()),
+                _ => self.provider_order.first().cloned(),
+            };
+            settings.default_ai_provider_id = normalized_default;
+
+            let target_default = settings.default_ai_provider_id.clone();
+            if target_default != self.settings.default_ai_provider_id {
+                default_changed = true;
+            }
+            for (id, p) in self.providers.iter_mut() {
+                let should_be = target_default.as_ref() == Some(id);
+                if p.is_default != should_be {
+                    p.is_default = should_be;
+                    default_changed = true;
+                }
+            }
+        }
         self.settings = settings;
+        if default_changed {
+            self.persist_providers();
+        }
         self.persist_settings();
         Ok(self.settings.clone())
     }
@@ -522,19 +613,59 @@ impl SettingsStore {
             }
         }
 
-        if config.is_default {
-            for p in self.providers.values_mut() {
-                p.is_default = false;
-            }
-            self.settings.default_ai_provider_id = Some(config.id.clone());
-        }
+        let was_default = self.settings.default_ai_provider_id.as_deref()
+            == Some(config.id.as_str())
+            || self
+                .providers
+                .get(&config.id)
+                .map(|p| p.is_default)
+                .unwrap_or(false);
 
         if !self.providers.contains_key(&config.id) {
             self.provider_order.push(config.id.clone());
         }
 
+        let other_provider = self
+            .provider_order
+            .iter()
+            .find(|id| *id != &config.id)
+            .cloned();
+
+        if config.is_default {
+            for p in self.providers.values_mut() {
+                p.is_default = false;
+            }
+            self.settings.default_ai_provider_id = Some(config.id.clone());
+            config.is_default = true;
+        } else if let Some(next_default) = other_provider {
+            if was_default {
+                // With multiple providers, unchecking the default selects the first other provider.
+                self.settings.default_ai_provider_id = Some(next_default.clone());
+                for (p_id, p) in self.providers.iter_mut() {
+                    p.is_default = p_id == &next_default;
+                }
+            } else {
+                // Editing nondefault preserves valid selection, or falls back to first other provider
+                // if current selection was missing/invalid.
+                let valid_default = match self.settings.default_ai_provider_id.as_ref() {
+                    Some(id) if self.providers.contains_key(id) && id != &config.id => id.clone(),
+                    _ => next_default,
+                };
+                self.settings.default_ai_provider_id = Some(valid_default.clone());
+                for (p_id, p) in self.providers.iter_mut() {
+                    p.is_default = p_id == &valid_default;
+                }
+            }
+            config.is_default = false;
+        } else {
+            // Sole configured provider: keep it as default so UI does not lie and restart agrees.
+            self.settings.default_ai_provider_id = Some(config.id.clone());
+            config.is_default = true;
+        }
+
         self.providers.insert(config.id.clone(), config.clone());
         self.persist_providers();
+        self.persist_settings();
         Ok(config)
     }
 
@@ -569,12 +700,26 @@ impl SettingsStore {
         }
 
         // Step 3: Remove from config only after safe invalidation
-        if self.providers.remove(trimmed_id).is_some() {
+        if let Some(removed_provider) = self.providers.remove(trimmed_id) {
             self.provider_order.retain(|item| item != trimmed_id);
-            if self.settings.default_ai_provider_id.as_deref() == Some(trimmed_id) {
+            let was_default = self.settings.default_ai_provider_id.as_deref() == Some(trimmed_id)
+                || removed_provider.is_default;
+            if was_default {
+                // Deleting default similarly picks a deterministic remaining provider or None.
                 self.settings.default_ai_provider_id = self.provider_order.first().cloned();
+                let new_default = self.settings.default_ai_provider_id.clone();
+                for (p_id, p) in self.providers.iter_mut() {
+                    p.is_default = new_default.as_ref() == Some(p_id);
+                }
+            } else {
+                // Deleting nondefault preserves selection.
+                let current_default = self.settings.default_ai_provider_id.clone();
+                for (p_id, p) in self.providers.iter_mut() {
+                    p.is_default = current_default.as_ref() == Some(p_id);
+                }
             }
             self.persist_providers();
+            self.persist_settings();
             Ok(true)
         } else {
             Ok(false)
@@ -619,6 +764,8 @@ impl SettingsStore {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::field_reassign_with_default)]
+
     use super::*;
     use std::fs;
     use std::sync::RwLock;
@@ -1204,8 +1351,8 @@ mod tests {
     }
 
     /// The in-flight "testing" marker is not persisted: a provider is never left
-    /// reporting "testing" after the process restarts, and it never clobbers a
-    /// previously recorded verdict on disk.
+    /// reporting "testing" after the process restarts, and saving routine preferences
+    /// while a test is in flight does not persist the transient "testing" status.
     #[test]
     fn the_in_flight_testing_marker_is_not_persisted() {
         let temp_dir = std::env::temp_dir().join(format!(
@@ -1224,6 +1371,13 @@ mod tests {
                 store.get_provider("deepseek").unwrap().status,
                 ProviderStatus::Testing
             );
+
+            // Routine preferences save while a connection test is in flight must not persist Testing
+            let mut pref = store.get_settings();
+            pref.terminal_font_size = 18;
+            store
+                .save_settings(pref)
+                .expect("save non-default preference");
         }
 
         // ...but the persisted verdict is unchanged.
@@ -1233,6 +1387,654 @@ mod tests {
             ProviderStatus::Connected,
             "a transient 'testing' marker must never be persisted"
         );
+        assert_eq!(
+            reopened.get_settings().terminal_font_size,
+            18,
+            "routine preference change must be persisted"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Verifies that changing default provider updates both settings and provider flags,
+    /// and that the new default and synchronized flags survive a store restart.
+    #[test]
+    fn test_change_default_survives_restart_with_flags_and_settings_agreeing() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("shellaxon_default_change_{}", uuid::Uuid::new_v4()));
+        let storage = StorageManager::new(&temp_dir);
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        {
+            let mut store = SettingsStore::new(secrets.clone(), Some(storage.clone()));
+            assert_eq!(
+                store.get_settings().default_ai_provider_id.as_deref(),
+                Some("deepseek")
+            );
+            assert!(store.get_provider("deepseek").unwrap().is_default);
+            assert!(!store.get_provider("openai").unwrap().is_default);
+
+            let mut openai = store.get_provider("openai").unwrap().clone();
+            openai.is_default = true;
+            let saved = store.save_provider(openai, None).expect("save provider");
+            assert!(saved.is_default);
+            assert_eq!(
+                store.get_settings().default_ai_provider_id.as_deref(),
+                Some("openai")
+            );
+            assert!(store.get_provider("openai").unwrap().is_default);
+            assert!(!store.get_provider("deepseek").unwrap().is_default);
+        }
+
+        let reopened = SettingsStore::new(secrets, Some(storage));
+        assert_eq!(
+            reopened.get_settings().default_ai_provider_id.as_deref(),
+            Some("openai")
+        );
+        assert!(reopened.get_provider("openai").unwrap().is_default);
+        assert!(!reopened.get_provider("deepseek").unwrap().is_default);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Verifies that saving the currently default provider with is_default = false
+    /// or deleting the default provider falls back to a deterministic remaining provider (or None),
+    /// keeping settings ID and provider flags synchronized and surviving restart.
+    #[test]
+    fn test_unset_and_delete_default_fallback() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "shellaxon_default_fallback_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let storage = StorageManager::new(&temp_dir);
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        // 1. Unset default by saving currently default provider with is_default = false
+        {
+            let mut store = SettingsStore::new(secrets.clone(), Some(storage.clone()));
+            let mut deepseek = store.get_provider("deepseek").unwrap().clone();
+            assert!(deepseek.is_default);
+            deepseek.is_default = false;
+
+            let saved = store.save_provider(deepseek, None).expect("save unset");
+            assert!(!saved.is_default);
+            // Next provider in order (openai) becomes deterministic default
+            assert_eq!(
+                store.get_settings().default_ai_provider_id.as_deref(),
+                Some("openai")
+            );
+            assert!(store.get_provider("openai").unwrap().is_default);
+            assert!(!store.get_provider("deepseek").unwrap().is_default);
+        }
+
+        // Verify fallback survived restart
+        {
+            let mut store = SettingsStore::new(secrets.clone(), Some(storage.clone()));
+            assert_eq!(
+                store.get_settings().default_ai_provider_id.as_deref(),
+                Some("openai")
+            );
+            assert!(store.get_provider("openai").unwrap().is_default);
+
+            // 2. Delete the default provider ("openai")
+            let deleted = store.delete_provider("openai").expect("delete default");
+            assert!(deleted);
+            assert!(store.get_provider("openai").is_none());
+
+            // Next remaining provider in order becomes deterministic default ("deepseek" since deepseek is first in order)
+            assert_eq!(
+                store.get_settings().default_ai_provider_id.as_deref(),
+                Some("deepseek")
+            );
+            assert!(store.get_provider("deepseek").unwrap().is_default);
+        }
+
+        // Verify delete fallback survived restart
+        {
+            let reopened = SettingsStore::new(secrets, Some(storage));
+            assert_eq!(
+                reopened.get_settings().default_ai_provider_id.as_deref(),
+                Some("deepseek")
+            );
+            assert!(reopened.get_provider("deepseek").unwrap().is_default);
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Verifies that editing or deleting nondefault providers strictly preserves the default selection.
+    #[test]
+    fn test_nondefault_edits_and_deletes_preserve_default() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "shellaxon_nondefault_preserve_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let storage = StorageManager::new(&temp_dir);
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        {
+            let mut store = SettingsStore::new(secrets.clone(), Some(storage.clone()));
+            assert_eq!(
+                store.get_settings().default_ai_provider_id.as_deref(),
+                Some("deepseek")
+            );
+
+            // Edit nondefault provider ("openai")
+            let mut openai = store.get_provider("openai").unwrap().clone();
+            openai.timeout_secs = 45;
+            openai.is_default = false;
+            let saved = store.save_provider(openai, None).expect("save nondefault");
+            assert_eq!(saved.timeout_secs, 45);
+            assert!(!saved.is_default);
+
+            // Default is strictly preserved
+            assert_eq!(
+                store.get_settings().default_ai_provider_id.as_deref(),
+                Some("deepseek")
+            );
+            assert!(store.get_provider("deepseek").unwrap().is_default);
+            assert!(!store.get_provider("openai").unwrap().is_default);
+
+            // Delete nondefault provider ("ollama")
+            let deleted = store.delete_provider("ollama").expect("delete nondefault");
+            assert!(deleted);
+            assert_eq!(
+                store.get_settings().default_ai_provider_id.as_deref(),
+                Some("deepseek")
+            );
+            assert!(store.get_provider("deepseek").unwrap().is_default);
+        }
+
+        let reopened = SettingsStore::new(secrets, Some(storage));
+        assert_eq!(
+            reopened.get_settings().default_ai_provider_id.as_deref(),
+            Some("deepseek")
+        );
+        assert!(reopened.get_provider("deepseek").unwrap().is_default);
+        assert_eq!(reopened.get_provider("openai").unwrap().timeout_secs, 45);
+        assert!(!reopened.get_provider("openai").unwrap().is_default);
+        assert!(reopened.get_provider("ollama").is_none());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Verifies reconciliation between legacy split settings.json and providers.json:
+    /// - unique flag in providers.json overrides stale settings ID
+    /// - absent flags use valid settings ID
+    /// - absent flags with missing settings ID fall back to first provider
+    /// - ambiguous flags normalize to valid settings ID
+    #[test]
+    fn test_legacy_settings_and_providers_split_reconciliation() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "shellaxon_split_reconcile_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let storage = StorageManager::new(&temp_dir);
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        // Scenario A: Unique is_default flag in providers.json overrides stale settings ID in settings.json
+        {
+            let mut settings = AppSettings::default();
+            settings.default_ai_provider_id = Some("deepseek".to_string());
+            let s_envelope = PersistedEnvelope::new(settings, chrono::Utc::now().timestamp());
+            storage.save_envelope("settings.json", &s_envelope).unwrap();
+
+            let providers = vec![
+                AiProviderConfig {
+                    id: "deepseek".to_string(),
+                    name: "DeepSeek".to_string(),
+                    protocol: "DeepSeek 官方".to_string(),
+                    base_url: "https://api.deepseek.com".to_string(),
+                    model: "deepseek-chat".to_string(),
+                    has_api_key: false,
+                    masked_key: "".to_string(),
+                    status: ProviderStatus::Unconfigured,
+                    timeout_secs: 30,
+                    is_default: false,
+                    generation: crate::settings::model::GenerationParams::default(),
+                },
+                AiProviderConfig {
+                    id: "openai".to_string(),
+                    name: "OpenAI".to_string(),
+                    protocol: "OpenAI 官方".to_string(),
+                    base_url: "https://api.openai.com/v1".to_string(),
+                    model: "gpt-4o".to_string(),
+                    has_api_key: false,
+                    masked_key: "".to_string(),
+                    status: ProviderStatus::Unconfigured,
+                    timeout_secs: 30,
+                    is_default: true, // Unique flag
+                    generation: crate::settings::model::GenerationParams::default(),
+                },
+            ];
+            let p_envelope = PersistedEnvelope::new(providers, chrono::Utc::now().timestamp());
+            storage
+                .save_envelope("providers.json", &p_envelope)
+                .unwrap();
+
+            let store = SettingsStore::new(secrets.clone(), Some(storage.clone()));
+            assert_eq!(
+                store.get_settings().default_ai_provider_id.as_deref(),
+                Some("openai"),
+                "Unique provider flag must override stale settings ID"
+            );
+            assert!(store.get_provider("openai").unwrap().is_default);
+            assert!(!store.get_provider("deepseek").unwrap().is_default);
+        }
+
+        // Scenario B: Flags absent (all false) in providers.json, valid settings ID in settings.json
+        {
+            let mut settings = AppSettings::default();
+            settings.default_ai_provider_id = Some("deepseek".to_string());
+            let s_envelope = PersistedEnvelope::new(settings, chrono::Utc::now().timestamp());
+            storage.save_envelope("settings.json", &s_envelope).unwrap();
+
+            let providers = vec![
+                AiProviderConfig {
+                    id: "deepseek".to_string(),
+                    name: "DeepSeek".to_string(),
+                    protocol: "DeepSeek 官方".to_string(),
+                    base_url: "https://api.deepseek.com".to_string(),
+                    model: "deepseek-chat".to_string(),
+                    has_api_key: false,
+                    masked_key: "".to_string(),
+                    status: ProviderStatus::Unconfigured,
+                    timeout_secs: 30,
+                    is_default: false, // absent
+                    generation: crate::settings::model::GenerationParams::default(),
+                },
+                AiProviderConfig {
+                    id: "openai".to_string(),
+                    name: "OpenAI".to_string(),
+                    protocol: "OpenAI 官方".to_string(),
+                    base_url: "https://api.openai.com/v1".to_string(),
+                    model: "gpt-4o".to_string(),
+                    has_api_key: false,
+                    masked_key: "".to_string(),
+                    status: ProviderStatus::Unconfigured,
+                    timeout_secs: 30,
+                    is_default: false, // absent
+                    generation: crate::settings::model::GenerationParams::default(),
+                },
+            ];
+            let p_envelope = PersistedEnvelope::new(providers, chrono::Utc::now().timestamp());
+            storage
+                .save_envelope("providers.json", &p_envelope)
+                .unwrap();
+
+            let store = SettingsStore::new(secrets.clone(), Some(storage.clone()));
+            assert_eq!(
+                store.get_settings().default_ai_provider_id.as_deref(),
+                Some("deepseek"),
+                "Absent flags must resolve to valid settings ID"
+            );
+            assert!(store.get_provider("deepseek").unwrap().is_default);
+            assert!(!store.get_provider("openai").unwrap().is_default);
+        }
+
+        // Scenario C: Flags absent, settings ID is missing/invalid provider
+        {
+            let mut settings = AppSettings::default();
+            settings.default_ai_provider_id = Some("nonexistent_provider".to_string());
+            let s_envelope = PersistedEnvelope::new(settings, chrono::Utc::now().timestamp());
+            storage.save_envelope("settings.json", &s_envelope).unwrap();
+
+            let providers = vec![
+                AiProviderConfig {
+                    id: "deepseek".to_string(),
+                    name: "DeepSeek".to_string(),
+                    protocol: "DeepSeek 官方".to_string(),
+                    base_url: "https://api.deepseek.com".to_string(),
+                    model: "deepseek-chat".to_string(),
+                    has_api_key: false,
+                    masked_key: "".to_string(),
+                    status: ProviderStatus::Unconfigured,
+                    timeout_secs: 30,
+                    is_default: false,
+                    generation: crate::settings::model::GenerationParams::default(),
+                },
+                AiProviderConfig {
+                    id: "openai".to_string(),
+                    name: "OpenAI".to_string(),
+                    protocol: "OpenAI 官方".to_string(),
+                    base_url: "https://api.openai.com/v1".to_string(),
+                    model: "gpt-4o".to_string(),
+                    has_api_key: false,
+                    masked_key: "".to_string(),
+                    status: ProviderStatus::Unconfigured,
+                    timeout_secs: 30,
+                    is_default: false,
+                    generation: crate::settings::model::GenerationParams::default(),
+                },
+            ];
+            let p_envelope = PersistedEnvelope::new(providers, chrono::Utc::now().timestamp());
+            storage
+                .save_envelope("providers.json", &p_envelope)
+                .unwrap();
+
+            let store = SettingsStore::new(secrets.clone(), Some(storage.clone()));
+            assert_eq!(
+                store.get_settings().default_ai_provider_id.as_deref(),
+                Some("deepseek"),
+                "Missing settings ID must fall back to first provider in order, never missing provider"
+            );
+            assert!(store.get_provider("deepseek").unwrap().is_default);
+            assert!(!store.get_provider("openai").unwrap().is_default);
+        }
+
+        // Scenario D: Flags ambiguous (multiple true), valid settings ID selects default and normalizes in memory
+        {
+            let mut settings = AppSettings::default();
+            settings.default_ai_provider_id = Some("openai".to_string());
+            let s_envelope = PersistedEnvelope::new(settings, chrono::Utc::now().timestamp());
+            storage.save_envelope("settings.json", &s_envelope).unwrap();
+
+            let providers = vec![
+                AiProviderConfig {
+                    id: "deepseek".to_string(),
+                    name: "DeepSeek".to_string(),
+                    protocol: "DeepSeek 官方".to_string(),
+                    base_url: "https://api.deepseek.com".to_string(),
+                    model: "deepseek-chat".to_string(),
+                    has_api_key: false,
+                    masked_key: "".to_string(),
+                    status: ProviderStatus::Unconfigured,
+                    timeout_secs: 30,
+                    is_default: true, // ambiguous true
+                    generation: crate::settings::model::GenerationParams::default(),
+                },
+                AiProviderConfig {
+                    id: "openai".to_string(),
+                    name: "OpenAI".to_string(),
+                    protocol: "OpenAI 官方".to_string(),
+                    base_url: "https://api.openai.com/v1".to_string(),
+                    model: "gpt-4o".to_string(),
+                    has_api_key: false,
+                    masked_key: "".to_string(),
+                    status: ProviderStatus::Unconfigured,
+                    timeout_secs: 30,
+                    is_default: true, // ambiguous true
+                    generation: crate::settings::model::GenerationParams::default(),
+                },
+            ];
+            let p_envelope = PersistedEnvelope::new(providers, chrono::Utc::now().timestamp());
+            storage
+                .save_envelope("providers.json", &p_envelope)
+                .unwrap();
+
+            let store = SettingsStore::new(secrets, Some(storage));
+            assert_eq!(
+                store.get_settings().default_ai_provider_id.as_deref(),
+                Some("openai"),
+                "Ambiguous flags must use valid settings ID"
+            );
+            assert!(store.get_provider("openai").unwrap().is_default);
+            assert!(
+                !store.get_provider("deepseek").unwrap().is_default,
+                "In memory, ambiguous flag must be normalized to false"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Regression test for Task 1:
+    /// In `save_provider`, saving the currently default provider with `is_default = false`
+    /// when it is the sole configured provider must keep it as default and return `config.is_default = true`,
+    /// ensuring the UI does not lie and restart agrees on settings ID and flag.
+    /// When multiple providers exist, unchecking the default selects the first other provider.
+    #[test]
+    fn test_sole_provider_uncheck_default_invariant_and_restart() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("shellaxon_sole_default_{}", uuid::Uuid::new_v4()));
+        let storage = StorageManager::new(&temp_dir);
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        {
+            let mut store = SettingsStore::new(secrets.clone(), Some(storage.clone()));
+            // Retain only deepseek as the sole configured provider
+            for p in store.list_providers() {
+                if p.id != "deepseek" {
+                    store.delete_provider(&p.id).expect("delete provider");
+                }
+            }
+            assert_eq!(store.list_providers().len(), 1);
+            assert_eq!(
+                store.get_settings().default_ai_provider_id.as_deref(),
+                Some("deepseek")
+            );
+            assert!(store.get_provider("deepseek").unwrap().is_default);
+
+            // Attempt to uncheck default on the sole provider
+            let mut deepseek = store.get_provider("deepseek").unwrap().clone();
+            deepseek.is_default = false;
+            let saved = store
+                .save_provider(deepseek, None)
+                .expect("save sole provider with is_default=false");
+
+            // Invariant: with one or more providers there is exactly one default.
+            // Sole provider must remain default and return is_default=true so UI does not lie.
+            assert!(
+                saved.is_default,
+                "Returned config must keep is_default=true for sole provider so UI does not lie"
+            );
+            assert_eq!(
+                store.get_settings().default_ai_provider_id.as_deref(),
+                Some("deepseek")
+            );
+            assert!(store.get_provider("deepseek").unwrap().is_default);
+        }
+
+        // Verify that on restart, load_from_storage -> reconcile_default_provider fully agrees
+        {
+            let mut reopened = SettingsStore::new(secrets.clone(), Some(storage.clone()));
+            assert_eq!(reopened.list_providers().len(), 1);
+            assert_eq!(
+                reopened.get_settings().default_ai_provider_id.as_deref(),
+                Some("deepseek"),
+                "Restart settings ID must agree with sole provider"
+            );
+            let ds = reopened.get_provider("deepseek").unwrap();
+            assert!(
+                ds.is_default,
+                "Restart provider flag must agree with sole provider"
+            );
+
+            // Add a second provider to verify multiple providers uncheck behavior
+            let ollama_cfg = AiProviderConfig {
+                id: "ollama".to_string(),
+                name: "Ollama".to_string(),
+                protocol: AuthoritativeProvider::Ollama.default_protocol().to_string(),
+                base_url: "http://127.0.0.1:11434".to_string(),
+                model: "llama3".to_string(),
+                has_api_key: false,
+                masked_key: "本地无需密钥".to_string(),
+                status: ProviderStatus::Ready,
+                timeout_secs: 30,
+                is_default: true,
+                generation: crate::settings::model::GenerationParams::default(),
+            };
+            let saved_ollama = reopened
+                .save_provider(ollama_cfg, None)
+                .expect("add second provider as default");
+            assert!(saved_ollama.is_default);
+            assert_eq!(
+                reopened.get_settings().default_ai_provider_id.as_deref(),
+                Some("ollama")
+            );
+            assert!(!reopened.get_provider("deepseek").unwrap().is_default);
+
+            // Unchecking default with multiple providers selects the first other provider ("deepseek")
+            let mut ollama_uncheck = reopened.get_provider("ollama").unwrap().clone();
+            ollama_uncheck.is_default = false;
+            let saved_uncheck = reopened
+                .save_provider(ollama_uncheck, None)
+                .expect("uncheck default with multiple providers");
+            assert!(!saved_uncheck.is_default);
+            assert_eq!(
+                reopened.get_settings().default_ai_provider_id.as_deref(),
+                Some("deepseek")
+            );
+            assert!(reopened.get_provider("deepseek").unwrap().is_default);
+            assert!(!reopened.get_provider("ollama").unwrap().is_default);
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Regression test for Task 2:
+    /// In `save_settings`:
+    /// - When providers is empty, normalize default ID to None, preventing resurrection of stale IDs.
+    /// - When providers is nonempty, normalize None or absent/stale default ID to the stable first provider,
+    ///   keeping exactly one matching flag and agreeing on restart.
+    /// - Persist providers only when default/flags change (transient Testing is not written during routine save).
+    #[test]
+    fn test_save_settings_normalizes_empty_and_nonempty_defaults_and_restart() {
+        // Part A: Empty provider set + stale caller-supplied default ID
+        let temp_dir_a =
+            std::env::temp_dir().join(format!("shellaxon_empty_stale_{}", uuid::Uuid::new_v4()));
+        let storage_a = StorageManager::new(&temp_dir_a);
+        let secrets_a = Arc::new(InMemorySecretStore::new());
+
+        {
+            let mut store_a = SettingsStore::new(secrets_a.clone(), Some(storage_a.clone()));
+            for p in store_a.list_providers() {
+                store_a.delete_provider(&p.id).expect("delete provider");
+            }
+            assert!(store_a.list_providers().is_empty());
+            assert_eq!(store_a.get_settings().default_ai_provider_id, None);
+
+            // Caller passes a stale, nonempty default ID
+            let mut settings = store_a.get_settings();
+            settings.default_ai_provider_id = Some("stale_resurrected_provider".to_string());
+            let saved = store_a
+                .save_settings(settings)
+                .expect("save settings on empty provider set");
+
+            // Must normalize to None, not resurrecting the stale ID
+            assert_eq!(
+                saved.default_ai_provider_id, None,
+                "Stale provider ID must be normalized to None when zero providers exist"
+            );
+            assert_eq!(store_a.get_settings().default_ai_provider_id, None);
+        }
+
+        // Restart with empty provider set + normalized None
+        {
+            let reopened_a = SettingsStore::new(secrets_a, Some(storage_a));
+            assert!(reopened_a.list_providers().is_empty());
+            assert_eq!(
+                reopened_a.get_settings().default_ai_provider_id,
+                None,
+                "Restart must preserve None default ID for empty provider set"
+            );
+        }
+        let _ = fs::remove_dir_all(&temp_dir_a);
+
+        // Part B: Nonempty provider set + caller-supplied None / absent default ID
+        let temp_dir_b =
+            std::env::temp_dir().join(format!("shellaxon_nonempty_none_{}", uuid::Uuid::new_v4()));
+        let storage_b = StorageManager::new(&temp_dir_b);
+        let secrets_b = Arc::new(InMemorySecretStore::new());
+
+        {
+            let mut store_b = SettingsStore::new(secrets_b.clone(), Some(storage_b.clone()));
+            assert_eq!(
+                store_b.get_settings().default_ai_provider_id.as_deref(),
+                Some("deepseek")
+            );
+            assert!(store_b.get_provider("deepseek").unwrap().is_default);
+
+            // Caller submits None default ID with nonempty providers
+            let mut settings = store_b.get_settings();
+            settings.default_ai_provider_id = None;
+            let saved = store_b
+                .save_settings(settings)
+                .expect("save settings with None");
+
+            // Must normalize to stable first provider ("deepseek") and keep exactly one matching flag
+            assert_eq!(
+                saved.default_ai_provider_id.as_deref(),
+                Some("deepseek"),
+                "None submitted with nonempty providers must normalize to stable first provider"
+            );
+            assert_eq!(
+                store_b.get_settings().default_ai_provider_id.as_deref(),
+                Some("deepseek")
+            );
+            assert!(store_b.get_provider("deepseek").unwrap().is_default);
+            for p in store_b.list_providers() {
+                if p.id != "deepseek" {
+                    assert!(!p.is_default);
+                }
+            }
+
+            // Verify transient Testing status is NOT persisted during routine unchanged preference save
+            store_b.mark_provider_testing("openai");
+            assert_eq!(
+                store_b.get_provider("openai").unwrap().status,
+                ProviderStatus::Testing
+            );
+
+            let mut routine_settings = store_b.get_settings();
+            routine_settings.terminal_font_size = 22;
+            store_b
+                .save_settings(routine_settings)
+                .expect("routine preference save");
+        }
+
+        // Restart and verify consistency: default provider agrees and transient Testing was not persisted
+        {
+            let reopened_b = SettingsStore::new(secrets_b, Some(storage_b));
+            assert_eq!(
+                reopened_b.get_settings().default_ai_provider_id.as_deref(),
+                Some("deepseek")
+            );
+            assert!(reopened_b.get_provider("deepseek").unwrap().is_default);
+            assert_eq!(reopened_b.get_settings().terminal_font_size, 22);
+            assert_ne!(
+                reopened_b.get_provider("openai").unwrap().status,
+                ProviderStatus::Testing,
+                "Transient Testing marker must not have been persisted during routine preference save"
+            );
+        }
+        let _ = fs::remove_dir_all(&temp_dir_b);
+    }
+
+    /// Regression test: when settings.json exists (fresh install saved only routine settings or preferences)
+    /// but providers.json is absent (Ok(None)), restarting the store must initialize safe built-in defaults
+    /// without touching keyring/network, and reconcile with the loaded settings selection.
+    #[test]
+    fn test_missing_providers_file_reconciles_loaded_settings_selection() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "shellaxon_missing_providers_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let storage = StorageManager::new(&temp_dir);
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        // Part 1: Settings saved with "openai" as default AI provider, but providers.json never persisted
+        {
+            let mut settings = AppSettings::default();
+            settings.default_ai_provider_id = Some("openai".to_string());
+            settings.terminal_font_size = 20;
+            let envelope = PersistedEnvelope::new(settings, chrono::Utc::now().timestamp());
+            storage.save_envelope("settings.json", &envelope).unwrap();
+        }
+
+        // Restart store: should initialize built-in defaults and reconcile selection to "openai"
+        {
+            let store = SettingsStore::new(secrets.clone(), Some(storage.clone()));
+            assert_eq!(
+                store.get_settings().default_ai_provider_id.as_deref(),
+                Some("openai"),
+                "Loaded settings selection must be reconciled when providers.json is missing"
+            );
+            assert!(store.get_provider("openai").unwrap().is_default);
+            assert!(!store.get_provider("deepseek").unwrap().is_default);
+            assert_eq!(store.list_providers().len(), 8);
+            assert_eq!(store.get_settings().terminal_font_size, 20);
+        }
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

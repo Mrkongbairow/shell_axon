@@ -8,6 +8,7 @@ import { mount, tick, unmount } from 'svelte';
 // `types: ["svelte", "vite/client"]` list (`vite/client` declares `*?raw`).
 import layoutSrc from '../../src-tauri/src/settings/layout.rs?raw';
 import appSrc from '../App.svelte?raw';
+import topBarSrc from '../components/TopBar.svelte?raw';
 import { DEFAULT_WORKSPACE_LAYOUT } from '../services/tauriClient';
 
 /**
@@ -67,6 +68,48 @@ function parseAppStateDefault(src: string, name: string): boolean {
   return match![1] === 'true';
 }
 
+/** Reads an initial `let <name> = $state(<number>);` from App.svelte. */
+function parseAppNumberStateDefault(src: string, name: string): number {
+  const match = src.match(new RegExp(`let\\s+${name}\\s*=\\s*\\$state\\(\\s*(\\d+)\\s*\\)`));
+  expect(match, `App.svelte must initialise \`${name}\` with a number $state(...)`).not.toBeNull();
+  return Number(match![1]);
+}
+
+/** Reads a `Vec::new()` assignment to `field` inside the Default block. */
+function parseVecField(block: string, field: string): string[] {
+  const match = block.match(new RegExp(`${field}\\s*:\\s*Vec::new\\(\\)`));
+  expect(match, `layout.rs impl Default must set \`${field}\``).not.toBeNull();
+  return [];
+}
+
+/** Reads a `None` assignment to `field` inside the Default block. */
+function parseOptionField(block: string, field: string): string | null {
+  const match = block.match(new RegExp(`${field}\\s*:\\s*None`));
+  expect(match, `layout.rs impl Default must set \`${field}\``).not.toBeNull();
+  return null;
+}
+
+/** Reads a `BTreeMap::new()` assignment to `field` inside the Default block. */
+function parseMapField(block: string, field: string): Record<string, string> {
+  const match = block.match(new RegExp(`${field}\\s*:\\s*(?:std::collections::)?BTreeMap::new\\(\\)`));
+  expect(match, `layout.rs impl Default must set \`${field}\``).not.toBeNull();
+  return {};
+}
+
+/** Reads a `HostToolTab::Sftp` or `HostToolTab::default()` assignment to `field` inside the Default block. */
+function parseHostToolTabField(block: string, field: string): string {
+  const match = block.match(new RegExp(`${field}\\s*:\\s*HostToolTab::(?:Sftp|default\\(\\))`));
+  expect(match, `layout.rs impl Default must set \`${field}\``).not.toBeNull();
+  return 'sftp';
+}
+
+/** Reads an initial `let <name> = $state<'...'>(...);` from App.svelte. */
+function parseAppHostToolTabStateDefault(src: string, name: string): string {
+  const match = src.match(new RegExp(`let\\s+${name}\\s*=\\s*\\$state(?:<[^>]+>)?\\(\\s*'([^']+)'\\s*\\)`));
+  expect(match, `App.svelte must initialise \`${name}\` with a string $state(...)`).not.toBeNull();
+  return match?.[1] ?? '';
+}
+
 /** The native default, parsed straight from the Rust source. */
 function rustDefaultLayout() {
   const block = extractImplDefaultBlock(layoutSrc);
@@ -78,7 +121,18 @@ function rustDefaultLayout() {
     hostPanelWidth: parseSizeFn(layoutSrc, 'default_host_panel_width'),
     aiPanelWidth: parseSizeFn(layoutSrc, 'default_ai_panel_width'),
     sftpPanelHeight: parseSizeFn(layoutSrc, 'default_sftp_panel_height'),
+    openHostIds: parseVecField(block, 'open_host_ids'),
+    activeHostId: parseOptionField(block, 'active_host_id'),
+    sftpLastPaths: parseMapField(block, 'sftp_last_paths'),
+    hostToolTab: parseHostToolTabField(block, 'host_tool_tab'),
   };
+}
+
+/** Reads a boolean default assigned to a component prop (`<name> = true|false`). */
+function parsePropDefault(src: string, name: string): boolean {
+  const match = src.match(new RegExp(`${name}\\s*=\\s*(true|false)`));
+  expect(match, `Component source must define default for \`${name}\``).not.toBeNull();
+  return match![1] === 'true';
 }
 
 describe('workspace layout default parity (anti-drift)', () => {
@@ -93,6 +147,45 @@ describe('workspace layout default parity (anti-drift)', () => {
         sftpPanelVisible: parseAppStateDefault(appSrc, 'isSftpPanelVisible'),
         aiPanelVisible: parseAppStateDefault(appSrc, 'isAiPanelVisible'),
         demoLogVisible: parseAppStateDefault(appSrc, 'isDemoLogVisible'),
+      },
+      SYNC_HINT
+    ).toEqual({
+      hostPanelVisible: rustDefaultLayout().hostPanelVisible,
+      sftpPanelVisible: rustDefaultLayout().sftpPanelVisible,
+      aiPanelVisible: rustDefaultLayout().aiPanelVisible,
+      demoLogVisible: rustDefaultLayout().demoLogVisible,
+    });
+  });
+
+  it('App.svelte first-paint hostToolTab default equals the Rust impl Default', () => {
+    expect(
+      parseAppHostToolTabStateDefault(appSrc, 'hostToolTab'),
+      SYNC_HINT
+    ).toEqual(rustDefaultLayout().hostToolTab);
+  });
+
+  it('App.svelte first-paint dimension defaults equal the Rust impl Default', () => {
+    expect(
+      {
+        hostPanelWidth: parseAppNumberStateDefault(appSrc, 'hostPanelWidth'),
+        aiPanelWidth: parseAppNumberStateDefault(appSrc, 'aiPanelWidth'),
+        sftpPanelHeight: parseAppNumberStateDefault(appSrc, 'sftpPanelHeight'),
+      },
+      SYNC_HINT
+    ).toEqual({
+      hostPanelWidth: rustDefaultLayout().hostPanelWidth,
+      aiPanelWidth: rustDefaultLayout().aiPanelWidth,
+      sftpPanelHeight: rustDefaultLayout().sftpPanelHeight,
+    });
+  });
+
+  it('TopBar.svelte prop defaults equal the Rust impl Default', () => {
+    expect(
+      {
+        hostPanelVisible: parsePropDefault(topBarSrc, 'hostPanelVisible'),
+        sftpPanelVisible: parsePropDefault(topBarSrc, 'sftpPanelVisible'),
+        aiPanelVisible: parsePropDefault(topBarSrc, 'aiPanelVisible'),
+        demoLogVisible: parsePropDefault(topBarSrc, 'demoLogVisible'),
       },
       SYNC_HINT
     ).toEqual({

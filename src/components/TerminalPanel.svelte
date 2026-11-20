@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
-  import type { HostItem, SessionInfo, TerminalLine, TerminalOutputEvent, TerminalStateEvent } from '../types/workspace';
+  import type { HostItem, SessionInfo, TerminalLine, TerminalOutputEvent, TerminalStateEvent, HostLifecycleSummary, RemoteLogContextAttachment } from '../types/workspace';
   import {
     sendTerminalInput,
     getTerminalBuffer,
@@ -9,28 +9,46 @@
     confirmHostKeyTrust,
     listenTerminalOutput,
     listenTerminalState,
+    sanitizeLifecycleReason,
   } from '../services/tauriClient';
+  import { describeDisconnectReason } from '../services/connectionPresentation';
   import { createTerminalAdapter, type ITerminalAdapter } from '../services/terminalAdapter';
+  import {
+    resolveTerminalPreferences,
+    DEFAULT_TERMINAL_PREFERENCES,
+    type TerminalPreferences,
+  } from '../services/terminalPreferences';
+  import RemoteLogPanel from './RemoteLogPanel.svelte';
 
   interface Props {
     activeHost?: HostItem | null;
     activeSession?: SessionInfo | null;
+    activeLifecycle?: HostLifecycleSummary | null;
+    pendingConnect?: boolean;
     onSendAiPrompt?: (prompt: string) => void;
     onExplainError?: (errorSnippet: string) => void;
     onReconnect?: () => void;
     showDemoLog?: boolean;
     onCollapseDemoLog?: () => void;
+    onStageLogContext?: (attachment: RemoteLogContextAttachment) => void;
+    terminalPreferences?: TerminalPreferences;
   }
 
   let {
     activeHost,
     activeSession,
+    activeLifecycle,
+    pendingConnect = false,
     onSendAiPrompt,
     onExplainError,
     onReconnect,
     showDemoLog = true,
     onCollapseDemoLog,
+    onStageLogContext,
+    terminalPreferences = DEFAULT_TERMINAL_PREFERENCES,
   }: Props = $props();
+
+  let effectivePreferences = $derived(resolveTerminalPreferences(terminalPreferences));
 
   let commandInput = $state('');
   let aiPromptText = $state('');
@@ -42,11 +60,19 @@
   let trustError = $state<string | null>(null);
   let terminalScrollEl = $state<HTMLElement | null>(null);
   let xtermContainerEl = $state<HTMLDivElement | null>(null);
+  let isRemoteLogOpen = $state(false);
 
   // Real-time lifecycle state tracked from session or event bridge
-  let runtimeState = $state<string>('disconnected');
+  let runtimeState = $state<string>('idle');
   let runtimeErrorMessage = $state<string | null>(null);
   let runtimeExitStatus = $state<number | null>(null);
+  let runtimeHasEof = $state(false);
+  let currentGeneration = $state(0);
+  let currentSequence = $state(0);
+  let trackedSessionId = $state<string | null>(null);
+  let trackedHostId = $state<string | null>(null);
+  let trackedGeneration = $state<number>(0);
+  let trackedStatus = $state<string>('');
 
   // Per-session adapter and container tracking for multi-session buffer isolation
   interface SessionTabEntry {
@@ -93,7 +119,8 @@
       await confirmHostKeyTrust(challengeId);
       trustConfirmed = true;
     } catch (e) {
-      trustError = e instanceof Error ? e.message : String(e);
+      const rawError = e instanceof Error ? e.message : String(e);
+      trustError = sanitizeLifecycleReason(rawError) || '确认主机信任失败';
       console.error('Failed to confirm host key trust:', e);
     } finally {
       trustingHost = false;
@@ -225,6 +252,24 @@
   }
 
   function handleTerminalStateEvent(event: TerminalStateEvent) {
+    // Exact session check: event must belong to the activeSession!
+    // Host A lifecycle data must never appear on host B.
+    if (!activeSession || activeSession.sessionId !== event.sessionId) {
+      return;
+    }
+
+    // Guard: ignore future events (event.generation > activeSession.generation)
+    // and older events:
+    // When disconnected: allow generation activeSession.generation or activeSession.generation - 1.
+    // When not disconnected: allow only activeSession.generation.
+    const minAcceptableGen =
+      activeSession.status === 'disconnected'
+        ? Math.max(0, activeSession.generation - 1)
+        : activeSession.generation;
+    if (event.generation < minAcceptableGen || event.generation > activeSession.generation) {
+      return;
+    }
+
     const entry = sessionTabs.get(event.sessionId);
     if (entry) {
       if (event.generation < entry.generation) {
@@ -233,25 +278,170 @@
       entry.generation = event.generation;
     }
 
-    if (activeSession && activeSession.sessionId === event.sessionId) {
-      runtimeState = event.state;
-      runtimeErrorMessage = event.errorMessage ?? null;
-      runtimeExitStatus = event.exitStatus ?? null;
+    // Monotonic generation and sequence check
+    if (event.generation < currentGeneration) {
+      return;
+    }
+    if (event.generation === currentGeneration && event.sequence <= currentSequence) {
+      // Out-of-order or duplicate same-generation events must not overwrite newer state
+      return;
+    }
+
+    // Guard: an event saying connected/connecting cannot reactivate an authoritatively disconnected or error session
+    if (
+      (activeSession.status === 'disconnected' || activeSession.status === 'error') &&
+      (event.state === 'connected' || event.state === 'connecting')
+    ) {
+      return;
+    }
+
+    currentGeneration = event.generation;
+    currentSequence = event.sequence;
+    runtimeState = event.state;
+    runtimeErrorMessage = sanitizeLifecycleReason(event.errorMessage) || null;
+    if (event.exitStatus !== undefined && event.exitStatus !== null) {
+      runtimeExitStatus = event.exitStatus;
+    }
+    if (event.state === 'eof') {
+      runtimeHasEof = true;
     }
   }
 
   // Session change synchronization
   $effect(() => {
-    if (activeSession) {
-      runtimeState = activeSession.status;
-      runtimeErrorMessage = activeSession.errorMessage ?? null;
+    const curHostId = activeHost?.id ?? null;
+    const curSessionId = activeSession?.sessionId ?? null;
+    const curGen = activeSession?.generation ?? 0;
+    const curStatus = activeSession?.status ?? '';
 
-      if (activeHost?.isDemo === true) {
-        loadDemoBuffer(activeSession.sessionId);
-      } else {
-        activePrompt = '';
-        terminalLines = [];
-        ensureSessionAdapter(activeSession.sessionId);
+    const isHostOrSessionSwitch = curHostId !== trackedHostId || curSessionId !== trackedSessionId;
+    const isNewConnection = curStatus === 'connecting' || (curGen > trackedGeneration && curStatus === 'connected');
+
+    if (isHostOrSessionSwitch || isNewConnection) {
+      trackedHostId = curHostId;
+      trackedSessionId = curSessionId;
+      trackedGeneration = curGen;
+      trackedStatus = curStatus;
+
+      // Clear/reset old exit code and reason when the active host/session changes or reconnect begins
+      runtimeExitStatus = null;
+      runtimeErrorMessage = null;
+      runtimeHasEof = false;
+      currentSequence = 0;
+      currentGeneration = curGen;
+      runtimeState = activeSession?.status || (pendingConnect ? 'connecting' : (activeHost ? 'idle' : 'no_host'));
+
+      if (activeSession) {
+        runtimeErrorMessage = sanitizeLifecycleReason(activeSession.errorMessage) || null;
+
+        if (activeHost?.isDemo === true) {
+          loadDemoBuffer(activeSession.sessionId);
+        } else {
+          activePrompt = '';
+          terminalLines = [];
+          ensureSessionAdapter(activeSession.sessionId);
+        }
+      }
+    } else {
+      // Status transition within the same session (e.g. connected -> disconnected after PTY exit).
+      // Keep exitStatus/reason intact so user feedback is not wiped out when manager advances generation.
+      trackedHostId = curHostId;
+      trackedSessionId = curSessionId;
+      trackedGeneration = curGen;
+      trackedStatus = curStatus;
+
+      if (curStatus === 'error') {
+        runtimeState = 'error';
+        const sanitizedErr = sanitizeLifecycleReason(activeSession?.errorMessage);
+        runtimeErrorMessage = sanitizedErr || null;
+      } else if (curStatus === 'disconnected') {
+        if (runtimeState === 'connected' || runtimeState === 'connecting') {
+          // If no terminal exit/eof event was received, transition runtimeState to disconnected
+          if (runtimeExitStatus !== null) {
+            runtimeState = 'exit';
+          } else if (runtimeHasEof) {
+            runtimeState = 'eof';
+          } else {
+            runtimeState = 'disconnected';
+          }
+        }
+        if (activeSession?.errorMessage && !runtimeErrorMessage) {
+          runtimeErrorMessage = sanitizeLifecycleReason(activeSession.errorMessage) || null;
+        }
+      } else if (!activeSession) {
+        runtimeState = pendingConnect ? 'connecting' : (activeHost ? 'idle' : 'no_host');
+      }
+    }
+  });
+
+  // Authoritative lifecycle summary sync from App
+  $effect(() => {
+    if (activeLifecycle && activeSession) {
+      // Guard: activeLifecycle must match exact host and active sessionId
+      if (activeLifecycle.hostId && activeHost?.id && activeLifecycle.hostId !== activeHost.id) {
+        return;
+      }
+      if (activeLifecycle.sessionId !== activeSession.sessionId) {
+        return;
+      }
+
+      // Guard: dropped event resilience - stale connected/connecting summary cannot reactivate a disconnected or error session
+      if (
+        (activeSession.status === 'disconnected' || activeSession.status === 'error') &&
+        (activeLifecycle.state === 'connected' ||
+          activeLifecycle.state === 'connecting' ||
+          activeLifecycle.kind === 'connected' ||
+          activeLifecycle.kind === 'connecting')
+      ) {
+        return;
+      }
+
+      // Guard: compatible generation.
+      // When disconnected: allow activeSession.generation or legitimate just-closed activeSession.generation - 1.
+      // Never allow G-2 or older, and never allow future generation > activeSession.generation.
+      // When not disconnected: allow only activeSession.generation.
+      const isCompatibleGen =
+        activeSession.status === 'disconnected'
+          ? (activeLifecycle.generation === activeSession.generation ||
+             activeLifecycle.generation === activeSession.generation - 1)
+          : (activeLifecycle.generation === activeSession.generation);
+
+      if (!isCompatibleGen) {
+        return;
+      }
+
+      const isCurrentOrJustClosedGen =
+        activeLifecycle.generation === currentGeneration ||
+        (activeSession.status === 'disconnected' && activeLifecycle.generation >= currentGeneration - 1);
+      if (
+        activeLifecycle.generation > currentGeneration ||
+        (isCurrentOrJustClosedGen && activeLifecycle.sequence >= currentSequence)
+      ) {
+        currentGeneration = activeLifecycle.generation;
+        currentSequence = activeLifecycle.sequence;
+        runtimeState = activeLifecycle.state;
+        if (activeLifecycle.exitStatus !== null) {
+          runtimeExitStatus = activeLifecycle.exitStatus;
+        }
+        if (activeLifecycle.errorMessage) {
+          runtimeErrorMessage = sanitizeLifecycleReason(activeLifecycle.errorMessage) || null;
+        }
+        if (activeLifecycle.kind === 'eof' || activeLifecycle.state === 'eof') {
+          runtimeHasEof = true;
+        }
+      }
+    }
+  });
+
+  $effect(() => {
+    const prefs = effectivePreferences;
+    for (const [sessionId, entry] of sessionTabs.entries()) {
+      entry.adapter.updateOptions({
+        fontSize: prefs.fontSize,
+        scrollback: prefs.scrollback,
+      });
+      if (activeSession?.sessionId === sessionId && entry.domEl.style.display !== 'none') {
+        entry.adapter.fit();
       }
     }
   });
@@ -271,7 +461,10 @@
       domEl.dataset.sessionId = sessionId;
       xtermContainerEl.appendChild(domEl);
 
-      const adapter = createTerminalAdapter();
+      const adapter = createTerminalAdapter({
+        fontSize: effectivePreferences.fontSize,
+        scrollback: effectivePreferences.scrollback,
+      });
       adapter.open(domEl);
 
       // Route keyboard input directly to the active session
@@ -294,16 +487,35 @@
         sessionId,
         adapter,
         domEl,
-        generation: 0,
+        generation: activeSession?.generation ?? 0,
       };
       sessionTabs.set(sessionId, entry);
       flushPendingTerminalOutput(entry);
+    }
+
+    if (activeHost?.isDemo !== true && entry.adapter.getBufferText().trim() === '') {
+      bootstrapSessionBuffer(sessionId);
     }
 
     // Show and activate the active session's terminal
     entry.domEl.style.display = 'block';
     entry.adapter.fit();
     entry.adapter.focus();
+  }
+
+  async function bootstrapSessionBuffer(sessionId: string) {
+    try {
+      const chunk = await getTerminalBuffer(sessionId);
+      const entry = sessionTabs.get(sessionId);
+      if (!entry) return;
+      if (entry.adapter.getBufferText().trim() === '' && chunk.lines && chunk.lines.length > 0) {
+        for (const line of chunk.lines) {
+          entry.adapter.write(line.content + '\r\n');
+        }
+      }
+    } catch {
+      // Buffer fallback
+    }
   }
 
   async function loadDemoBuffer(sessionId: string) {
@@ -348,7 +560,9 @@
         entry?.adapter.focus();
       }
     } catch (err) {
-      const errorMsg = `错误: ${err instanceof Error ? err.message : String(err)}`;
+      const rawError = err instanceof Error ? err.message : String(err);
+      const sanitized = sanitizeLifecycleReason(rawError) || '未知错误';
+      const errorMsg = `错误: ${sanitized}`;
       if (activeHost?.isDemo === true) {
         terminalLines = [
           ...terminalLines,
@@ -419,8 +633,107 @@
     return sessionTabs.get(activeSession.sessionId)?.adapter;
   }
 
-  const effectiveState = $derived(runtimeState || activeSession?.status || 'disconnected');
-  const effectiveError = $derived(runtimeErrorMessage || activeSession?.errorMessage || null);
+  export function getSessionAdapter(sessionId: string): ITerminalAdapter | undefined {
+    return sessionTabs.get(sessionId)?.adapter;
+  }
+
+  const isLifecycleCompatible = $derived.by(() => {
+    if (!activeLifecycle || !activeSession) return false;
+    if (activeLifecycle.hostId && activeHost?.id && activeLifecycle.hostId !== activeHost.id) return false;
+    if (activeLifecycle.sessionId !== activeSession.sessionId) return false;
+    if (activeSession.status === 'disconnected') {
+      return (
+        activeLifecycle.generation === activeSession.generation ||
+        activeLifecycle.generation === activeSession.generation - 1
+      );
+    }
+    return activeLifecycle.generation === activeSession.generation;
+  });
+
+  const effectiveLifecycle = $derived(isLifecycleCompatible ? activeLifecycle : null);
+
+  const preSessionError = $derived.by<HostLifecycleSummary | null>(() => {
+    if (activeSession) return null;
+    if (!activeHost?.id || !activeLifecycle) return null;
+    if (activeLifecycle.hostId !== activeHost.id) return null;
+    if (
+      activeLifecycle.sessionId === '' &&
+      activeLifecycle.generation === 0 &&
+      activeLifecycle.sequence === 0 &&
+      activeLifecycle.state === 'error' &&
+      activeLifecycle.kind === 'error'
+    ) {
+      return activeLifecycle;
+    }
+    return null;
+  });
+
+  const effectiveState = $derived.by(() => {
+    if (!activeHost) return 'no_host';
+    if (pendingConnect) return 'connecting';
+    if (!activeSession) {
+      if (preSessionError) return 'error';
+      return 'idle';
+    }
+    if (activeSession.status === 'error') return 'error';
+    if (activeSession.status === 'disconnected') {
+      if (runtimeState === 'exit' || runtimeState === 'eof') {
+        return runtimeState;
+      }
+      if (effectiveLifecycle?.state === 'exit' || effectiveLifecycle?.state === 'eof') {
+        return effectiveLifecycle.state;
+      }
+      if (effectiveLifecycle?.kind === 'clean_exit' || effectiveLifecycle?.kind === 'nonzero_exit') {
+        return 'exit';
+      }
+      if (effectiveLifecycle?.kind === 'eof') {
+        return 'eof';
+      }
+      return 'disconnected';
+    }
+    // activeSession.status is 'connecting' or 'connected'
+    if (effectiveLifecycle?.state === 'error') {
+      return 'error';
+    }
+    if (runtimeState === 'first_trust_required' || runtimeState === 'host_key_changed') {
+      return runtimeState;
+    }
+    if (
+      runtimeState === 'error' ||
+      runtimeState === 'exit' ||
+      runtimeState === 'eof' ||
+      runtimeState === 'disconnected'
+    ) {
+      return runtimeState;
+    }
+    return activeSession.status || runtimeState;
+  });
+
+  const effectiveError = $derived.by(() => {
+    if (!activeSession) {
+      return preSessionError?.errorMessage || null;
+    }
+    if (activeSession.status === 'error' && activeSession.errorMessage) {
+      return activeSession.errorMessage;
+    }
+    if (effectiveLifecycle?.state === 'error' && effectiveLifecycle.errorMessage) {
+      return effectiveLifecycle.errorMessage;
+    }
+    if (effectiveLifecycle?.kind === 'abnormal_disconnect' && effectiveLifecycle.errorMessage) {
+      return effectiveLifecycle.errorMessage;
+    }
+    return runtimeErrorMessage || activeSession.errorMessage || null;
+  });
+
+  const sanitizedReason = $derived(sanitizeLifecycleReason(effectiveError));
+  const disconnectPresentation = $derived(describeDisconnectReason(sanitizedReason));
+  const effectiveExitStatus = $derived(
+    runtimeExitStatus !== null
+      ? runtimeExitStatus
+      : (effectiveLifecycle?.exitStatus !== null && effectiveLifecycle?.exitStatus !== undefined
+          ? effectiveLifecycle.exitStatus
+          : null)
+  );
 </script>
 
 <div class="terminal-panel" aria-label="终端控制面板">
@@ -433,13 +746,17 @@
             class="status-indicator-dot"
             class:connected={effectiveState === 'connected'}
             class:connecting={effectiveState === 'connecting'}
-            class:error={effectiveState === 'error'}
+            class:clean-exit={effectiveExitStatus === 0 && !sanitizedReason && (effectiveState === 'exit' || effectiveState === 'disconnected')}
+            class:error={effectiveState === 'error' || (effectiveExitStatus !== null && effectiveExitStatus > 0) || (effectiveState === 'disconnected' && Boolean(sanitizedReason))}
+            class:idle={effectiveState === 'idle' || effectiveState === 'no_host'}
           ></span>
           <span>终端{activeHost?.name ? ` · ${activeHost.name}` : ''}</span>
-          {#if activeHost?.isDemo === true}
-            <span class="demo-sandbox-badge" data-testid="demo-sandbox-indicator">Demo 沙箱模拟</span>
-          {:else}
-            <span class="real-ssh-badge" data-testid="real-ssh-indicator">Real SSH</span>
+          {#if activeHost}
+            {#if activeHost.isDemo === true}
+              <span class="demo-sandbox-badge" data-testid="demo-sandbox-indicator">Demo 沙箱模拟</span>
+            {:else}
+              <span class="real-ssh-badge" data-testid="real-ssh-indicator">Real SSH</span>
+            {/if}
           {/if}
         </div>
         <div class="header-actions">
@@ -449,16 +766,53 @@
               <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
             </svg>
           </button>
+          {#if activeHost && activeHost.isDemo !== true}
+            <button
+              class="pane-action"
+              class:active={isRemoteLogOpen}
+              title={isRemoteLogOpen ? "隐藏远端日志" : "查看远端日志"}
+              aria-label="切换远端日志分屏"
+              data-testid="btn-toggle-remote-log"
+              onclick={() => (isRemoteLogOpen = !isRemoteLogOpen)}
+            >
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                <polyline points="14 2 14 8 20 8" />
+                <line x1="16" y1="13" x2="8" y2="13" />
+                <line x1="16" y1="17" x2="8" y2="17" />
+                <polyline points="10 9 9 9 8 9" />
+              </svg>
+            </button>
+          {/if}
         </div>
       </div>
 
       <!-- Honest Status Banners for Real Connection Lifecycle -->
-      {#if effectiveState === 'connecting'}
+      {#if effectiveState === 'no_host'}
+        <div class="terminal-status-overlay no-host" data-testid="terminal-no-host-state">
+          <div class="status-msg">未选择主机</div>
+          <div class="status-submsg">从左侧连接管理中选择或新建主机以开始操作</div>
+        </div>
+      {:else if effectiveState === 'connecting'}
         <div class="terminal-status-overlay connecting" data-testid="terminal-connecting-state">
           <div class="status-msg">
             <span class="spinner"></span>
             正在建立安全 SSH 连接 ({activeHost?.host ?? 'remote'}:{activeHost?.port ?? 22})...
           </div>
+        </div>
+      {:else if effectiveState === 'idle'}
+        <div class="terminal-status-overlay idle" data-testid="terminal-idle-state">
+          <div class="status-msg">终端尚未连接</div>
+          {#if onReconnect}
+            <button
+              type="button"
+              class="btn-reconnect btn-connect"
+              data-testid="btn-terminal-connect"
+              onclick={() => onReconnect?.()}
+            >
+              连接
+            </button>
+          {/if}
         </div>
       {:else if effectiveState === 'first_trust_required' || (effectiveState === 'error' && pendingChallenge)}
         <div class="terminal-status-overlay trust-prompt" data-testid="terminal-trust-prompt">
@@ -507,23 +861,88 @@
             警告: 主机密钥已变更！可能存在中间人攻击或远程主机已被重新安装。
           </div>
         </div>
-      {:else if effectiveState === 'error' && effectiveError}
+      {:else if effectiveState === 'error'}
         <div class="terminal-status-overlay error" data-testid="terminal-error-state">
-          <div class="status-msg-error">{effectiveError}</div>
-          {#if onReconnect}
-            <button type="button" class="btn-reconnect" data-testid="btn-terminal-reconnect" onclick={onReconnect}>
-              重新连接
-            </button>
+          <div class="status-msg-error">{sanitizedReason || '连接发生错误'}</div>
+          <button
+            type="button"
+            class="btn-reconnect"
+            data-testid="btn-terminal-reconnect"
+            disabled={!onReconnect}
+            onclick={() => onReconnect?.()}
+          >
+            重新连接
+          </button>
+        </div>
+      {:else if effectiveExitStatus === 0 && !sanitizedReason && (effectiveState === 'exit' || effectiveState === 'disconnected')}
+        <div class="terminal-status-overlay clean-exit" data-testid="terminal-clean-exit-state">
+          <div class="status-msg-clean-exit">远程进程已正常退出 (退出码 0)</div>
+          <button
+            type="button"
+            class="btn-reconnect"
+            data-testid="btn-terminal-reconnect"
+            disabled={!onReconnect}
+            onclick={() => onReconnect?.()}
+          >
+            重新连接
+          </button>
+        </div>
+      {:else if effectiveExitStatus !== null && effectiveExitStatus > 0 && !sanitizedReason && (effectiveState === 'exit' || effectiveState === 'disconnected')}
+        <div class="terminal-status-overlay nonzero-exit" data-testid="terminal-nonzero-exit-state">
+          <div class="status-msg-error">远程进程异常退出 (退出码 {effectiveExitStatus})</div>
+          <button
+            type="button"
+            class="btn-reconnect"
+            data-testid="btn-terminal-reconnect"
+            disabled={!onReconnect}
+            onclick={() => onReconnect?.()}
+          >
+            重新连接
+          </button>
+        </div>
+      {:else if effectiveState === 'eof' || (runtimeHasEof && effectiveState === 'disconnected' && !sanitizedReason && effectiveExitStatus === null)}
+        <div class="terminal-status-overlay eof" data-testid="terminal-eof-state">
+          <div class="status-msg-eof">
+            远程通道已收到 EOF 结束符{effectiveExitStatus !== null ? ` (退出码 ${effectiveExitStatus})` : ' (无退出码)'}
+          </div>
+          <button
+            type="button"
+            class="btn-reconnect"
+            data-testid="btn-terminal-reconnect"
+            disabled={!onReconnect}
+            onclick={() => onReconnect?.()}
+          >
+            重新连接
+          </button>
+        </div>
+      {:else if (effectiveState === 'disconnected' && Boolean(sanitizedReason)) || (effectiveState === 'disconnected' && effectiveLifecycle?.kind === 'abnormal_disconnect')}
+        <div class="terminal-status-overlay abnormal-disconnect" data-testid="terminal-abnormal-disconnect-state">
+          <div class="status-msg-error" data-testid="terminal-disconnect-heading">{disconnectPresentation.heading}</div>
+          {#if disconnectPresentation.technicalDetail}
+            <div class="status-technical-detail" data-testid="terminal-technical-detail">技术原因: {disconnectPresentation.technicalDetail}</div>
           {/if}
+          <button
+            type="button"
+            class="btn-reconnect"
+            data-testid="btn-terminal-reconnect"
+            disabled={!onReconnect}
+            onclick={() => onReconnect?.()}
+          >
+            重新连接
+          </button>
         </div>
       {:else if effectiveState === 'disconnected' && activeHost?.isDemo !== true}
         <div class="terminal-status-overlay disconnected" data-testid="terminal-disconnected-state">
           <div class="status-msg">终端连接已断开</div>
-          {#if onReconnect}
-            <button type="button" class="btn-reconnect" data-testid="btn-terminal-reconnect" onclick={onReconnect}>
-              重新连接
-            </button>
-          {/if}
+          <button
+            type="button"
+            class="btn-reconnect"
+            data-testid="btn-terminal-reconnect"
+            disabled={!onReconnect}
+            onclick={() => onReconnect?.()}
+          >
+            重新连接
+          </button>
         </div>
       {/if}
 
@@ -542,6 +961,7 @@
           role="region"
           aria-label="交互式终端输出"
           bind:this={terminalScrollEl}
+          style:font-size="{effectivePreferences.fontSize}px"
         >
           {#each terminalLines as line, idx (idx)}
             {#if line.lineType === 'input'}
@@ -665,6 +1085,18 @@
         </div>
       </div>
     {/if}
+
+    <!-- Right Pane: Real Remote Log Viewer (Strictly gated behind activeHost.isDemo !== true && isRemoteLogOpen) -->
+    {#if activeHost && activeHost.isDemo !== true && isRemoteLogOpen}
+      <div class="terminal-pane right-pane real-log-pane" data-testid="real-remote-log-viewer">
+        <RemoteLogPanel
+          {activeHost}
+          {activeSession}
+          onCollapse={() => (isRemoteLogOpen = false)}
+          {onStageLogContext}
+        />
+      </div>
+    {/if}
   </div>
 
   <!-- Bottom AI Command Generation Prompt Bar -->
@@ -681,7 +1113,6 @@
       aria-label="AI 生成命令输入框"
       data-testid="input-ai-terminal-prompt"
     />
-    <kbd class="shortcut">Ctrl J</kbd>
     <button type="submit" class="send-btn" title="向 AI 提问" aria-label="生成命令">
       <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
         <line x1="22" y1="2" x2="11" y2="13" />
@@ -809,6 +1240,11 @@
     color: var(--text-primary);
   }
 
+  .pane-action.active {
+    background: var(--accent-teal-soft);
+    color: var(--accent-teal);
+  }
+
   .terminal-status-overlay {
     padding: 8px 12px;
     margin: 8px 8px 0 8px;
@@ -847,10 +1283,46 @@
     color: #fca5a5;
   }
 
+  .terminal-status-overlay.idle,
+  .terminal-status-overlay.no-host {
+    background: rgba(100, 116, 139, 0.1);
+    border: 1px solid rgba(100, 116, 139, 0.2);
+    color: var(--text-secondary, #94a3b8);
+  }
+
+  .status-submsg {
+    color: var(--text-muted, #64748b);
+    font-size: 11px;
+  }
+
   .terminal-status-overlay.disconnected {
     background: rgba(100, 116, 139, 0.15);
     border: 1px solid rgba(100, 116, 139, 0.3);
     color: #94a3b8;
+  }
+
+  .terminal-status-overlay.clean-exit {
+    background: rgba(16, 185, 129, 0.15);
+    border: 1px solid rgba(16, 185, 129, 0.3);
+    color: #6ee7b7;
+  }
+
+  .terminal-status-overlay.nonzero-exit {
+    background: rgba(239, 68, 68, 0.15);
+    border: 1px solid rgba(239, 68, 68, 0.4);
+    color: #fca5a5;
+  }
+
+  .terminal-status-overlay.eof {
+    background: rgba(139, 92, 246, 0.15);
+    border: 1px solid rgba(139, 92, 246, 0.35);
+    color: #c4b5fd;
+  }
+
+  .terminal-status-overlay.abnormal-disconnect {
+    background: rgba(239, 68, 68, 0.15);
+    border: 1px solid rgba(239, 68, 68, 0.4);
+    color: #fca5a5;
   }
 
   .status-msg {
@@ -859,11 +1331,29 @@
     gap: 6px;
   }
 
+  .status-msg-clean-exit {
+    color: #6ee7b7;
+    font-weight: 500;
+  }
+
+  .status-msg-eof {
+    color: #c4b5fd;
+    font-weight: 500;
+  }
+
   .status-msg-error {
     word-break: break-word;
   }
 
-  .btn-reconnect {
+  .status-technical-detail {
+    font-size: 11px;
+    font-family: var(--font-mono, monospace);
+    color: var(--text-muted, #94a3b8);
+    word-break: break-all;
+  }
+
+  .btn-reconnect,
+  .btn-connect {
     align-self: flex-start;
     padding: 3px 8px;
     background: var(--bg-surface-elevated);
@@ -874,7 +1364,8 @@
     font-size: 11px;
   }
 
-  .btn-reconnect:hover {
+  .btn-reconnect:hover,
+  .btn-connect:hover {
     background: var(--bg-surface-hover);
   }
 
@@ -1130,16 +1621,6 @@
   .send-btn:hover {
     background: var(--accent-teal-soft);
     color: var(--accent-teal);
-  }
-
-  .shortcut {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    padding: 1px 5px;
-    background: var(--bg-surface-elevated);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-sm);
-    color: var(--text-muted);
   }
 
   .hidden {

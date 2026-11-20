@@ -1,0 +1,2593 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Shellaxon 界面重构交互原型 · 虚构样例</title>
+  <style>
+    /* CSS 重置与基础变量系统 */
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    :root {
+      /* 暗色 Slate 调色板 */
+      --bg-page: #05070a;
+      --bg-app: #0b0e14;
+      --bg-sidebar: #0f141d;
+      --bg-panel: #131924;
+      --bg-surface: #18202d;
+      --bg-surface-hover: #222c3d;
+      --bg-surface-active: #283447;
+      --bg-surface-elevated: #1e2736;
+      --bg-terminal: #07090e;
+      --bg-input: #10151f;
+
+      --border-subtle: #1c2636;
+      --border-default: #253347;
+      --border-strong: #33445d;
+      --border-focus: #10b981;
+
+      --accent-teal: #10b981;
+      --accent-teal-soft: rgba(16, 185, 129, 0.14);
+      --accent-teal-hover: #059669;
+
+      --accent-indigo: #6366f1;
+      --accent-indigo-soft: rgba(99, 102, 241, 0.14);
+      --accent-indigo-hover: #4f46e5;
+
+      --status-warn: #f59e0b;
+      --status-warn-soft: rgba(245, 158, 11, 0.14);
+      --status-danger: #ef4444;
+      --status-danger-soft: rgba(239, 68, 68, 0.14);
+      --status-blue: #3b82f6;
+
+      --text-primary: #f8fafc;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --text-inverse: #020617;
+
+      --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+
+      --radius-sm: 4px;
+      --radius-md: 6px;
+      --radius-lg: 8px;
+      --radius-xl: 12px;
+      --radius-pill: 9999px;
+      --shadow-lg: 0 16px 36px rgba(0, 0, 0, 0.65);
+
+      /* 持久化布局尺寸与边界约束 (对齐 workspaceLayoutSizing.ts) */
+      --host-panel-width: 260px; /* 默认 260px，范围 [200, 560] */
+      --ai-panel-width: 380px;   /* 默认 380px，范围 [280, 720] */
+      --sftp-panel-height: 240px;/* 默认 240px，范围 [140, 720] */
+    }
+
+    body {
+      background-color: var(--bg-page);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.5;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 16px;
+      user-select: none;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* 顶部原型标识条（置于桌面窗口外部，明确离线演示性质） */
+    .prototype-indicator-bar {
+      width: 100%;
+      max-width: 1320px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .proto-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      background: rgba(99, 102, 241, 0.15);
+      border: 1px solid rgba(99, 102, 241, 0.35);
+      color: #c7d2fe;
+      border-radius: var(--radius-pill);
+      font-weight: 500;
+    }
+
+    .proto-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .proto-btn {
+      padding: 4px 10px;
+      font-size: 11px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-default);
+      color: var(--text-secondary);
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+
+    .proto-btn:hover {
+      background: var(--bg-surface-hover);
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+
+    .proto-btn.active {
+      background: var(--accent-indigo-soft);
+      border-color: var(--accent-indigo);
+      color: #a5b4fc;
+      font-weight: 600;
+    }
+
+    /* 桌面模拟窗口外框 */
+    .desktop-window-frame {
+      width: 100%;
+      max-width: 1320px;
+      height: 820px;
+      background: var(--bg-app);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-xl);
+      box-shadow: 0 24px 48px rgba(0, 0, 0, 0.7);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      position: relative;
+    }
+
+    /* 整合型标题与会话多标签栏 (40px) */
+    .app-titlebar {
+      height: 40px;
+      background: var(--bg-sidebar);
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+      flex-shrink: 0;
+      gap: 12px;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .app-logo {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 700;
+      font-size: 13px;
+      letter-spacing: 0.5px;
+      color: var(--text-primary);
+    }
+
+    .logo-badge {
+      width: 22px;
+      height: 22px;
+      background: linear-gradient(135deg, var(--accent-teal), #047857);
+      border-radius: var(--radius-sm);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-inverse);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 800;
+    }
+
+    /* 会话标签页条 */
+    .tab-strip {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      overflow-x: auto;
+      height: 100%;
+    }
+
+    .host-tab {
+      height: 28px;
+      padding: 0 10px;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: var(--radius-sm);
+      color: var(--text-secondary);
+      cursor: pointer;
+      font-size: 12px;
+      font-family: var(--font-mono);
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .host-tab:hover {
+      background: var(--bg-surface);
+      color: var(--text-primary);
+    }
+
+    .host-tab.active {
+      background: var(--bg-panel);
+      border-color: var(--border-default);
+      color: var(--text-primary);
+      font-weight: 600;
+      box-shadow: 0 2px 4px rgba(0, 0, 0, 0.25);
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      flex-shrink: 0;
+    }
+
+    .status-dot.online {
+      background: var(--accent-teal);
+      box-shadow: 0 0 6px rgba(16, 185, 129, 0.6);
+    }
+
+    .status-dot.idle {
+      background: var(--text-muted);
+    }
+
+    .tab-close-btn {
+      width: 14px;
+      height: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 50%;
+      color: var(--text-muted);
+      cursor: pointer;
+      border: none;
+      background: transparent;
+      margin-left: 2px;
+    }
+
+    .tab-close-btn:hover {
+      background: var(--border-strong);
+      color: var(--text-primary);
+    }
+
+    .new-tab-btn {
+      width: 26px;
+      height: 26px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      border: 1px dashed var(--border-default);
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+
+    .new-tab-btn:hover {
+      background: var(--bg-surface);
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+    }
+
+    /* 顶栏右侧辅助状态与窗口按钮 */
+    .titlebar-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .host-spec-pill {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      background: var(--bg-panel);
+      padding: 3px 8px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .layout-preset-selector {
+      display: flex;
+      align-items: center;
+      background: var(--bg-panel);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-sm);
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .preset-chip {
+      padding: 2px 7px;
+      font-size: 11px;
+      border-radius: 3px;
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: all 0.12s;
+    }
+
+    .preset-chip:hover {
+      color: var(--text-primary);
+    }
+
+    .preset-chip.active {
+      background: var(--bg-surface-elevated);
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .window-controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-left: 6px;
+    }
+
+    .win-dot {
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      background: #334155;
+    }
+
+    /* 主工作区外容器 */
+    .app-main-workspace {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+      overflow: hidden;
+      position: relative;
+    }
+
+    /* 48px 全局左侧活动导航条 */
+    .activity-rail {
+      width: 48px;
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 0;
+      flex-shrink: 0;
+      z-index: 20;
+    }
+
+    .rail-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      align-items: center;
+      width: 100%;
+    }
+
+    .rail-btn {
+      width: 36px;
+      height: 36px;
+      border-radius: var(--radius-md);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      cursor: pointer;
+      position: relative;
+      transition: all 0.15s ease;
+    }
+
+    .rail-btn svg {
+      width: 18px;
+      height: 18px;
+    }
+
+    .rail-btn:hover {
+      background: var(--bg-surface-hover);
+      color: var(--text-primary);
+    }
+
+    .rail-btn.active {
+      background: var(--accent-teal-soft);
+      color: var(--accent-teal);
+    }
+
+    .rail-btn.active::before {
+      content: '';
+      position: absolute;
+      left: 0;
+      top: 6px;
+      bottom: 6px;
+      width: 3px;
+      background: var(--accent-teal);
+      border-radius: 0 2px 2px 0;
+    }
+
+    .rail-btn.ai-active {
+      background: var(--accent-indigo-soft);
+      color: var(--accent-indigo);
+    }
+
+    .rail-btn.ai-active::before {
+      content: '';
+      position: absolute;
+      left: 0;
+      top: 6px;
+      bottom: 6px;
+      width: 3px;
+      background: var(--accent-indigo);
+      border-radius: 0 2px 2px 0;
+    }
+
+    /* 主机连接列表面板 (默认 260px，边界 [200, 560]，可完全收折) */
+    .host-panel {
+      width: var(--host-panel-width);
+      min-width: 200px;
+      max-width: 560px;
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+      transition: width 0.2s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.2s;
+      overflow: hidden;
+    }
+
+    .host-panel.collapsed {
+      width: 0 !important;
+      min-width: 0 !important;
+      border-right: none;
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .host-panel-header {
+      height: 38px;
+      padding: 0 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .panel-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .panel-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .mini-icon-btn {
+      width: 22px;
+      height: 22px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+
+    .mini-icon-btn:hover {
+      background: var(--bg-surface-hover);
+      color: var(--text-primary);
+    }
+
+    .host-search-box {
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .search-input-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--bg-input);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-sm);
+      padding: 4px 8px;
+    }
+
+    .search-input-wrap input {
+      background: transparent;
+      border: none;
+      color: var(--text-primary);
+      font-size: 11px;
+      width: 100%;
+      outline: none;
+    }
+
+    .filter-tabs {
+      display: flex;
+      padding: 4px 12px;
+      gap: 4px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .filter-btn {
+      padding: 2px 8px;
+      font-size: 11px;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+
+    .filter-btn.active {
+      background: var(--bg-surface-elevated);
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .host-tree {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px 0;
+    }
+
+    .tree-group-header {
+      padding: 4px 12px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+    }
+
+    .tree-group-header:hover {
+      color: var(--text-secondary);
+    }
+
+    .host-item {
+      padding: 6px 12px 6px 22px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+      transition: background 0.12s;
+    }
+
+    .host-item:hover {
+      background: var(--bg-surface-hover);
+    }
+
+    .host-item.selected {
+      background: var(--bg-surface-active);
+      border-left: 2px solid var(--accent-teal);
+    }
+
+    .host-item-info {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      overflow: hidden;
+    }
+
+    .host-name {
+      font-size: 12px;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-family: var(--font-mono);
+    }
+
+    .host-addr {
+      font-size: 10px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+
+    .host-item-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      opacity: 0;
+      transition: opacity 0.15s;
+    }
+
+    .host-item:hover .host-item-actions {
+      opacity: 1;
+    }
+
+    .panel-footer-card {
+      padding: 10px 12px;
+      border-top: 1px solid var(--border-subtle);
+      background: rgba(0, 0, 0, 0.15);
+      font-size: 11px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .btn-create-host {
+      width: 100%;
+      padding: 6px 10px;
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-default);
+      color: var(--text-primary);
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      font-size: 11px;
+      font-weight: 500;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: all 0.15s;
+    }
+
+    .btn-create-host:hover {
+      background: var(--bg-surface-hover);
+      border-color: var(--border-strong);
+      color: var(--accent-teal);
+    }
+
+    /* 中央终端核心工作区 (保证最小可用尺寸：宽 >= 280px, 高 >= 220px) */
+    .center-terminal-viewport {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 280px;
+      min-height: 220px;
+      background: var(--bg-terminal);
+      position: relative;
+    }
+
+    .terminal-header-strip {
+      height: 30px;
+      background: #090c12;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 12px;
+      font-size: 11px;
+      font-family: var(--font-mono);
+      color: var(--text-secondary);
+    }
+
+    .term-meta-tag {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .term-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .term-screen {
+      flex: 1;
+      padding: 14px 16px;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      line-height: 1.6;
+      color: #e2e8f0;
+      overflow-y: auto;
+      white-space: pre-wrap;
+    }
+
+    .shell-prompt {
+      color: var(--accent-teal);
+      font-weight: 600;
+    }
+
+    .shell-path {
+      color: #38bdf8;
+    }
+
+    .shell-cmd {
+      color: #f8fafc;
+    }
+
+    .term-cursor {
+      display: inline-block;
+      width: 8px;
+      height: 15px;
+      background: var(--accent-teal);
+      vertical-align: middle;
+      animation: blink 1s infinite;
+      margin-left: 2px;
+    }
+
+    @keyframes blink {
+      0%, 49% { opacity: 1; }
+      50%, 100% { opacity: 0; }
+    }
+
+    /* 终端内温和报错卡片 (仅建议排障，不谎报已执行) */
+    .terminal-alert-toast {
+      position: absolute;
+      right: 18px;
+      bottom: 18px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      border-left: 4px solid var(--status-warn);
+      padding: 8px 12px;
+      border-radius: var(--radius-md);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 12px;
+      z-index: 10;
+      animation: slideUp 0.2s ease;
+    }
+
+    @keyframes slideUp {
+      from { transform: translateY(10px); opacity: 0; }
+      to { transform: translateY(0); opacity: 1; }
+    }
+
+    .alert-btn {
+      padding: 3px 8px;
+      background: var(--accent-indigo);
+      color: white;
+      border: none;
+      border-radius: var(--radius-sm);
+      font-size: 11px;
+      cursor: pointer;
+      font-weight: 500;
+    }
+
+    .alert-btn:hover {
+      background: var(--accent-indigo-hover);
+    }
+
+    /* 底部 SFTP 与主机运维工具抽屉面板 (默认 240px，边界 [140, 720]，默认折叠) */
+    .bottom-tool-drawer {
+      height: var(--sftp-panel-height);
+      min-height: 140px;
+      max-height: 720px;
+      background: var(--bg-panel);
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+      transition: height 0.2s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.2s;
+    }
+
+    .bottom-tool-drawer.collapsed {
+      height: 0 !important;
+      min-height: 0 !important;
+      border-top: none;
+      opacity: 0;
+      overflow: hidden;
+      pointer-events: none;
+    }
+
+    .drawer-tabbar {
+      height: 32px;
+      background: var(--bg-sidebar);
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+    }
+
+    .drawer-tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .drawer-tab {
+      padding: 3px 10px;
+      font-size: 11px;
+      color: var(--text-muted);
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      border: none;
+      background: transparent;
+    }
+
+    .drawer-tab.active {
+      background: var(--bg-panel);
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .sftp-toolbar {
+      padding: 6px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border-subtle);
+      gap: 10px;
+    }
+
+    .sftp-path-bar {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--bg-input);
+      border: 1px solid var(--border-default);
+      padding: 3px 8px;
+      border-radius: var(--radius-sm);
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+
+    .sftp-path-bar input {
+      background: transparent;
+      border: none;
+      color: var(--text-primary);
+      width: 100%;
+      outline: none;
+      font-family: inherit;
+    }
+
+    .sftp-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .sftp-btn {
+      padding: 3px 8px;
+      font-size: 11px;
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-default);
+      color: var(--text-secondary);
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .sftp-btn:hover {
+      background: var(--bg-surface-hover);
+      color: var(--text-primary);
+    }
+
+    .sftp-table-container {
+      flex: 1;
+      overflow-y: auto;
+    }
+
+    .sftp-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11px;
+      font-family: var(--font-mono);
+    }
+
+    .sftp-table th {
+      text-align: left;
+      padding: 4px 12px;
+      color: var(--text-muted);
+      border-bottom: 1px solid var(--border-subtle);
+      font-weight: 500;
+    }
+
+    .sftp-table td {
+      padding: 5px 12px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.03);
+      color: var(--text-secondary);
+    }
+
+    .sftp-table tr:hover td {
+      background: var(--bg-surface-hover);
+      color: var(--text-primary);
+    }
+
+    /* 右侧 AI 排障助手抽屉面板 (默认 380px，边界 [280, 720]，默认折叠) */
+    .ai-assistant-drawer {
+      width: var(--ai-panel-width);
+      min-width: 280px;
+      max-width: 720px;
+      background: var(--bg-panel);
+      border-left: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+      transition: width 0.2s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.2s;
+    }
+
+    .ai-assistant-drawer.collapsed {
+      width: 0 !important;
+      min-width: 0 !important;
+      border-left: none;
+      opacity: 0;
+      overflow: hidden;
+      pointer-events: none;
+    }
+
+    .ai-header {
+      height: 38px;
+      padding: 0 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .ai-brand {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: #c7d2fe;
+    }
+
+    .ai-context-chips-bar {
+      padding: 6px 10px;
+      background: rgba(0, 0, 0, 0.2);
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .ctx-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-default);
+      padding: 2px 6px;
+      border-radius: var(--radius-sm);
+      font-size: 10px;
+      color: var(--text-secondary);
+    }
+
+    .ai-chat-stream {
+      flex: 1;
+      padding: 12px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .user-msg-bubble {
+      align-self: flex-end;
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-default);
+      padding: 8px 12px;
+      border-radius: var(--radius-lg) var(--radius-lg) 2px var(--radius-lg);
+      font-size: 12px;
+      max-width: 85%;
+      color: var(--text-primary);
+    }
+
+    .ai-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-lg);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .ai-diagnosis-headline {
+      font-weight: 600;
+      color: #e0e7ff;
+      font-size: 12px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .ai-evidence-box {
+      background: var(--bg-input);
+      border-left: 2px solid var(--accent-indigo);
+      padding: 6px 8px;
+      font-size: 11px;
+      font-family: var(--font-mono);
+      color: var(--text-secondary);
+      border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+    }
+
+    .ai-proposal-box {
+      background: #090d14;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-md);
+      padding: 10px;
+      margin-top: 4px;
+    }
+
+    .proposal-tag {
+      font-size: 10px;
+      text-transform: uppercase;
+      font-weight: 700;
+      color: var(--status-warn);
+      display: flex;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+
+    .proposal-code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: #a7f3d0;
+      background: rgba(0, 0, 0, 0.4);
+      padding: 6px 8px;
+      border-radius: var(--radius-sm);
+      margin-bottom: 8px;
+      overflow-x: auto;
+    }
+
+    .proposal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 6px;
+    }
+
+    .btn-review-exec {
+      padding: 4px 10px;
+      background: var(--accent-indigo);
+      color: white;
+      border: none;
+      border-radius: var(--radius-sm);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+
+    .btn-review-exec:hover {
+      background: var(--accent-indigo-hover);
+    }
+
+    .ai-input-dock {
+      padding: 10px 12px;
+      border-top: 1px solid var(--border-subtle);
+      background: var(--bg-panel);
+    }
+
+    .ai-input-wrap {
+      display: flex;
+      align-items: center;
+      background: var(--bg-input);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-md);
+      padding: 6px 8px;
+      gap: 6px;
+    }
+
+    .ai-input-wrap input {
+      flex: 1;
+      background: transparent;
+      border: none;
+      color: var(--text-primary);
+      font-size: 12px;
+      outline: none;
+    }
+
+    .ai-send-btn {
+      background: var(--accent-indigo);
+      color: white;
+      border: none;
+      border-radius: var(--radius-sm);
+      width: 24px;
+      height: 24px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+
+    /* 模态弹窗遮罩与公共外壳 */
+    .modal-overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(4, 6, 10, 0.75);
+      backdrop-filter: blur(4px);
+      z-index: 100;
+      display: none;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .modal-overlay.open {
+      display: flex;
+    }
+
+    .modal-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-xl);
+      box-shadow: var(--shadow-lg);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      animation: popIn 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    @keyframes popIn {
+      from { transform: scale(0.96); opacity: 0; }
+      to { transform: scale(1); opacity: 1; }
+    }
+
+    .modal-header {
+      padding: 12px 18px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .modal-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .modal-body {
+      padding: 16px 18px;
+      overflow-y: auto;
+    }
+
+    .modal-footer {
+      padding: 12px 18px;
+      border-top: 1px solid var(--border-subtle);
+      background: rgba(0, 0, 0, 0.2);
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+
+    .btn-secondary {
+      padding: 6px 14px;
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border-default);
+      color: var(--text-secondary);
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      font-size: 12px;
+    }
+
+    .btn-secondary:hover {
+      background: var(--bg-surface-hover);
+      color: var(--text-primary);
+    }
+
+    .btn-primary {
+      padding: 6px 16px;
+      background: var(--accent-teal);
+      border: none;
+      color: var(--text-inverse);
+      font-weight: 600;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      font-size: 12px;
+      transition: background 0.15s;
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-teal-hover);
+    }
+
+    /* 新建主机模态框 (520px) */
+    .host-modal-card {
+      width: 520px;
+    }
+
+    .form-grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+
+    .form-row {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      margin-bottom: 12px;
+    }
+
+    .form-label {
+      font-size: 11px;
+      color: var(--text-secondary);
+      font-weight: 500;
+    }
+
+    .form-control {
+      background: var(--bg-input);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-sm);
+      padding: 6px 10px;
+      color: var(--text-primary);
+      font-size: 12px;
+      font-family: inherit;
+      outline: none;
+    }
+
+    .form-control:focus {
+      border-color: var(--accent-teal);
+    }
+
+    .auth-method-selector {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+
+    .auth-pill {
+      flex: 1;
+      text-align: center;
+      padding: 6px;
+      font-size: 11px;
+      background: var(--bg-input);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-sm);
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+
+    .auth-pill.active {
+      background: var(--accent-teal-soft);
+      border-color: var(--accent-teal);
+      color: var(--accent-teal);
+      font-weight: 600;
+    }
+
+    .security-notice-card {
+      background: rgba(16, 185, 129, 0.08);
+      border: 1px solid rgba(16, 185, 129, 0.25);
+      border-radius: var(--radius-sm);
+      padding: 8px 10px;
+      font-size: 11px;
+      color: #a7f3d0;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+
+    /* 精简聚焦的设置模态框 (清晰分类导航 + 服务商列表 + 单一核心配置表单，840px × 560px) */
+    .settings-modal-card {
+      width: 840px;
+      height: 560px;
+    }
+
+    .settings-three-col-layout {
+      display: flex;
+      height: 100%;
+      min-height: 0;
+    }
+
+    .settings-nav-rail {
+      width: 180px;
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--border-subtle);
+      padding: 12px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .settings-nav-item {
+      padding: 8px 10px;
+      font-size: 12px;
+      border-radius: var(--radius-sm);
+      color: var(--text-secondary);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .settings-nav-item.active {
+      background: var(--accent-teal-soft);
+      color: var(--accent-teal);
+      font-weight: 600;
+    }
+
+    .providers-list-col {
+      width: 200px;
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border-subtle);
+      padding: 12px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      flex-shrink: 0;
+      overflow-y: auto;
+    }
+
+    .provider-item-row {
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+      color: var(--text-secondary);
+      border: 1px solid transparent;
+    }
+
+    .provider-item-row:hover {
+      background: var(--bg-surface-hover);
+      color: var(--text-primary);
+    }
+
+    .provider-item-row.active {
+      background: var(--bg-surface-elevated);
+      color: var(--text-primary);
+      border-color: var(--border-default);
+      font-weight: 500;
+    }
+
+    .providers-note {
+      margin-top: auto;
+      padding: 8px;
+      font-size: 10px;
+      color: var(--text-muted);
+      border-top: 1px dashed var(--border-subtle);
+      line-height: 1.4;
+    }
+
+    .provider-config-col {
+      flex: 1;
+      padding: 18px 22px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      background: var(--bg-surface);
+    }
+
+    /* 安全审查模态框 (600px) */
+    .review-modal-card {
+      width: 600px;
+    }
+
+    .review-badge-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: rgba(245, 158, 11, 0.1);
+      border: 1px solid rgba(245, 158, 11, 0.25);
+      padding: 8px 12px;
+      border-radius: var(--radius-sm);
+      margin-bottom: 14px;
+      font-size: 12px;
+    }
+
+    .review-spec-grid {
+      display: grid;
+      grid-template-columns: 80px 1fr;
+      gap: 8px;
+      font-size: 12px;
+      margin-bottom: 12px;
+    }
+
+    .review-spec-grid .label {
+      color: var(--text-muted);
+    }
+
+    .review-spec-grid .val {
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+    }
+
+    .command-preview-box {
+      background: #080b10;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-md);
+      padding: 10px;
+      margin-bottom: 12px;
+    }
+
+    .command-preview-box pre {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      color: #86efac;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    .collapsible-digest-toggle {
+      font-size: 11px;
+      color: var(--text-muted);
+      cursor: pointer;
+      margin-bottom: 10px;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .collapsible-digest-toggle:hover {
+      color: var(--text-secondary);
+    }
+
+    .digest-drawer-content {
+      background: var(--bg-input);
+      padding: 8px;
+      border-radius: var(--radius-sm);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--text-muted);
+      word-break: break-all;
+      margin-bottom: 12px;
+      display: none;
+    }
+
+    .digest-drawer-content.show {
+      display: block;
+    }
+
+    .btn-confirm-review {
+      padding: 6px 16px;
+      background: var(--status-warn);
+      color: #05070a;
+      font-weight: 700;
+      border: none;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      font-size: 12px;
+    }
+
+    .btn-confirm-review:hover {
+      background: #d97706;
+    }
+
+    /* 模拟系统原生确认弹窗 (Simulated Native Prompt 520px) */
+    .system-confirm-card {
+      width: 520px;
+      background: #111827;
+      border: 1px solid #374151;
+      border-radius: var(--radius-lg);
+    }
+  </style>
+</head>
+<body>
+
+  <!-- 外部指示条 (独立于模拟窗口，显式标明离线演示) -->
+  <div class="prototype-indicator-bar">
+    <div class="proto-badge">
+      <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5">
+        <circle cx="12" cy="12" r="10" />
+        <line x1="12" y1="16" x2="12" y2="12" />
+        <line x1="12" y1="8" x2="12.01" y2="8" />
+      </svg>
+      <span>界面设计预览 · 虚构样例 (Offline Prototype - 纯前端视觉演示，无实际系统执行)</span>
+    </div>
+
+    <div class="proto-controls">
+      <span style="font-size: 11px; color: var(--text-muted);">快速唤起设计弹窗：</span>
+      <button class="proto-btn" onclick="openNewHostModal()">+ 新建连接模态</button>
+      <button class="proto-btn" onclick="openSettingsModal()">⚙ AI 模型与服务商设置</button>
+      <button class="proto-btn" onclick="openReviewModal()">🛡️ 安全审查确认对话框</button>
+    </div>
+  </div>
+
+  <!-- 模拟桌面应用窗口 -->
+  <div class="desktop-window-frame">
+
+    <!-- 1. 整合型标题与会话多标签栏 (40px) -->
+    <header class="app-titlebar">
+      <div class="brand-group">
+        <div class="app-logo">
+          <div class="logo-badge">&gt;_</div>
+          <span>Shellaxon</span>
+        </div>
+      </div>
+
+      <!-- 会话标签页栏 -->
+      <div class="tab-strip" role="tablist">
+        <div class="host-tab active" id="tab-web-prod" onclick="selectHostTab('web-prod')">
+          <span class="status-dot online"></span>
+          <span>web-prod-01</span>
+          <button class="tab-close-btn" title="关闭标签页" onclick="event.stopPropagation(); closeHostTab('web-prod')">×</button>
+        </div>
+
+        <div class="host-tab" id="tab-api-gw" onclick="selectHostTab('api-gw')">
+          <span class="status-dot idle"></span>
+          <span>api-gw-02</span>
+          <button class="tab-close-btn" title="关闭标签页" onclick="event.stopPropagation(); closeHostTab('api-gw')">×</button>
+        </div>
+
+        <div class="host-tab" id="tab-db-node" onclick="selectHostTab('db-node')">
+          <span class="status-dot idle"></span>
+          <span>db-node-01</span>
+          <button class="tab-close-btn" title="关闭标签页" onclick="event.stopPropagation(); closeHostTab('db-node')">×</button>
+        </div>
+
+        <button class="new-tab-btn" title="新建主机连接标签" onclick="openNewHostModal()">+</button>
+      </div>
+
+      <!-- 右侧端点状态胶囊与工作区模式选择器 -->
+      <div class="titlebar-actions">
+        <div class="host-spec-pill" id="active-host-badge">
+          <span>SSH 22 · ops@10.0.1.12</span>
+          <span style="color: var(--accent-teal);">● 18ms</span>
+        </div>
+
+        <div class="layout-preset-selector">
+          <button class="preset-chip active" id="btn-mode-terminal" onclick="switchLayoutPreset('terminal')" title="终端专注模式 (默认：主机列表常驻，抽屉按需唤起)">终端专注</button>
+          <button class="preset-chip" id="btn-mode-files" onclick="switchLayoutPreset('files')" title="文件协同模式 (展开底部 SFTP)">文件协同</button>
+          <button class="preset-chip" id="btn-mode-ai" onclick="switchLayoutPreset('ai')" title="AI 排障模式 (展开右侧 AI 抽屉)">AI 排障</button>
+        </div>
+
+        <div class="window-controls">
+          <span class="win-dot" style="background: #eab308;" title="最小化"></span>
+          <span class="win-dot" style="background: #22c55e;" title="最大化"></span>
+          <span class="win-dot" style="background: #ef4444;" title="关闭"></span>
+        </div>
+      </div>
+    </header>
+
+    <!-- 2. 主工作区 -->
+    <div class="app-main-workspace">
+
+      <!-- 48px 左侧全局活动导航条 -->
+      <aside class="activity-rail">
+        <div class="rail-group">
+          <button class="rail-btn active" id="rail-btn-hosts" onclick="toggleHostPanel()" title="主机管理 (展开/完全收折)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="2" y="2" width="20" height="8" rx="2" ry="2" />
+              <rect x="2" y="14" width="20" height="8" rx="2" ry="2" />
+              <line x1="6" y1="6" x2="6.01" y2="6" />
+              <line x1="6" y1="18" x2="6.01" y2="18" />
+            </svg>
+          </button>
+
+          <button class="rail-btn" id="rail-btn-term" onclick="switchLayoutPreset('terminal')" title="终端工作区">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="4 17 10 11 4 5" />
+              <line x1="12" y1="19" x2="20" y2="19" />
+            </svg>
+          </button>
+
+          <button class="rail-btn" id="rail-btn-files" onclick="toggleSftpDrawer()" title="SFTP 文件与主机工具 (展开/完全收折)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+            </svg>
+          </button>
+
+          <button class="rail-btn" id="rail-btn-ai" onclick="toggleAiDrawer()" title="AI 排障助手 (展开/完全收折)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="rail-group">
+          <button class="rail-btn" onclick="openSettingsModal()" title="工作区设置与服务商配置">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+          </button>
+        </div>
+      </aside>
+
+      <!-- 主机管理列表面板 (默认 260px，可折叠并完全释放空间) -->
+      <section class="host-panel" id="host-panel">
+        <div class="host-panel-header">
+          <span class="panel-title">主机管理</span>
+          <div class="panel-header-actions">
+            <button class="mini-icon-btn" onclick="openNewHostModal()" title="新建主机连接">+</button>
+            <button class="mini-icon-btn" onclick="toggleHostPanel()" title="收起主机面板 (100% 空间回收)">✕</button>
+          </div>
+        </div>
+
+        <div class="host-search-box">
+          <div class="search-input-wrap">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+            <input type="text" id="host-search-input" placeholder="搜索主机名称、IP..." oninput="handleHostSearch(this.value)" />
+          </div>
+        </div>
+
+        <div class="filter-tabs">
+          <button class="filter-btn active" id="filter-all" onclick="setHostFilter('all')">全部</button>
+          <button class="filter-btn" id="filter-fav" onclick="setHostFilter('fav')">★ 收藏</button>
+          <button class="filter-btn" id="filter-recent" onclick="setHostFilter('recent')">最近连接</button>
+        </div>
+
+        <div class="host-tree" id="host-list-container">
+          <!-- 生产环境分组 -->
+          <div class="tree-group-header">
+            <span>▼ 生产环境 (3)</span>
+          </div>
+          <div class="host-item selected" onclick="selectHostTab('web-prod')">
+            <div class="host-item-info">
+              <span class="status-dot online"></span>
+              <div>
+                <div class="host-name">web-prod-01</div>
+                <div class="host-addr">SSH · 10.0.1.12</div>
+              </div>
+            </div>
+            <div class="host-item-actions">
+              <button class="mini-icon-btn" onclick="event.stopPropagation(); openEditHostModal('web-prod-01', '10.0.1.12', 22)">✎</button>
+            </div>
+          </div>
+
+          <div class="host-item" onclick="selectHostTab('api-gw')">
+            <div class="host-item-info">
+              <span class="status-dot idle"></span>
+              <div>
+                <div class="host-name">api-gw-02</div>
+                <div class="host-addr">SSH · 10.0.1.13</div>
+              </div>
+            </div>
+            <div class="host-item-actions">
+              <button class="mini-icon-btn" onclick="event.stopPropagation(); openEditHostModal('api-gw-02', '10.0.1.13', 22)">✎</button>
+            </div>
+          </div>
+
+          <div class="host-item" onclick="selectHostTab('db-node')">
+            <div class="host-item-info">
+              <span class="status-dot idle"></span>
+              <div>
+                <div class="host-name">db-node-01</div>
+                <div class="host-addr">SSH · 10.0.1.14</div>
+              </div>
+            </div>
+            <div class="host-item-actions">
+              <button class="mini-icon-btn" onclick="event.stopPropagation(); openEditHostModal('db-node-01', '10.0.1.14', 22)">✎</button>
+            </div>
+          </div>
+
+          <!-- 测试开发分组 -->
+          <div class="tree-group-header" style="margin-top: 8px;">
+            <span>▼ 测试环境 (1)</span>
+          </div>
+          <div class="host-item" onclick="alert('【原型提示】点击了测试环境节点：dev-sandbox-01')">
+            <div class="host-item-info">
+              <span class="status-dot idle"></span>
+              <div>
+                <div class="host-name">dev-sandbox-01</div>
+                <div class="host-addr">SSH · 192.168.1.50</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 逻辑分组分类 (注：仅为端点组织标签，非网络跳板机传输代理) -->
+          <div class="tree-group-header" style="margin-top: 8px;">
+            <span>▼ 网关组 (1)</span>
+          </div>
+          <div class="host-item" onclick="alert('【原型提示】点击了网关分组节点：bastion-gateway')">
+            <div class="host-item-info">
+              <span class="status-dot idle"></span>
+              <div>
+                <div class="host-name">bastion-gateway</div>
+                <div class="host-addr">SSH · 203.0.113.10</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-footer-card">
+          <button class="btn-create-host" onclick="openNewHostModal()">
+            <span>+ 新建主机连接</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- 中央主视窗：终端 + 底部抽屉 -->
+      <main class="center-terminal-viewport">
+        <!-- 终端顶置紧凑信息条 -->
+        <div class="terminal-header-strip">
+          <div class="term-meta-tag">
+            <span style="color: var(--accent-teal);">● ops@web-prod-01: /var/www/app</span>
+            <span style="color: var(--text-muted);">| xterm-256color · UTF-8 · 缓冲区受限保护</span>
+          </div>
+          <div class="term-actions">
+            <button class="mini-icon-btn" onclick="clearTerminalScreen()" title="清屏">⌫</button>
+            <button class="mini-icon-btn" onclick="toggleSftpDrawer()" title="展开/收起底部 SFTP">📂</button>
+          </div>
+        </div>
+
+        <!-- 终端纯粹命令行渲染区 -->
+        <div class="term-screen" id="terminal-screen" onclick="focusTerminalInput()">
+Last login: Thu Oct 29 14:32:10 2026 from 10.0.1.1
+Linux web-prod-01 5.15.0-89-generic #99-Ubuntu SMP x86_64
+
+<span class="shell-prompt">ops@web-prod-01</span>:<span class="shell-path">/var/www/app</span>$ sudo systemctl status app
+● app.service - Production Web Application Backend
+     Loaded: loaded (/etc/systemd/system/app.service; enabled; vendor preset: enabled)
+     Active: <span style="color: #ef4444; font-weight: bold;">inactive (dead)</span> since Thu 2026-10-29 09:30:15 UTC; 5h ago
+    Process: 1420 ExecStart=/usr/bin/node server.js (code=exited, status=0/SUCCESS)
+   Main PID: 1420 (code=exited, status=0/SUCCESS)
+
+<span class="shell-prompt">ops@web-prod-01</span>:<span class="shell-path">/var/www/app</span>$ curl -I http://127.0.0.1:3000
+curl: (7) Failed to connect to 127.0.0.1 port 3000: Connection refused
+
+<span class="shell-prompt">ops@web-prod-01</span>:<span class="shell-path">/var/www/app</span>$ tail -n 2 /var/log/nginx/error.log
+2026/10/29 09:41:02 [error] 1832#1832: *4 connect() failed (111: Connection refused) while connecting to upstream, client: 10.0.2.15, server: app.local, request: "GET /api/health HTTP/1.1", upstream: "http://127.0.0.1:3000/api/health"
+2026/10/29 09:41:05 [error] 1832#1832: *5 connect() failed (111: Connection refused) while connecting to upstream, client: 10.0.2.15, server: app.local, request: "GET /api/users HTTP/1.1", upstream: "http://127.0.0.1:3000/api/users"
+
+<span class="shell-prompt">ops@web-prod-01</span>:<span class="shell-path">/var/www/app</span>$ <span class="shell-cmd" id="term-cmd-line"></span><span class="term-cursor"></span>
+        </div>
+
+        <!-- 终端内温和报错气泡 (点击可无缝唤起 AI 排障) -->
+        <div class="terminal-alert-toast" id="terminal-alert-toast">
+          <div>
+            <strong style="color: var(--status-warn);">检测到异常报错：</strong>
+            <span style="color: var(--text-secondary);">Nginx 报告 502 Bad Gateway (上游端口 3000 拒绝连接)</span>
+          </div>
+          <button class="alert-btn" onclick="triggerAiTroubleshoot()">向 AI 请求排障 →</button>
+        </div>
+
+        <!-- 底部 SFTP 与主机运维工具抽屉面板 -->
+        <div class="bottom-tool-drawer collapsed" id="sftp-drawer">
+          <div class="drawer-tabbar">
+            <div class="drawer-tabs">
+              <button class="drawer-tab active">SFTP 文件浏览器</button>
+              <button class="drawer-tab" onclick="alert('【原型提示】本地端口转发映射列表（后续演进功能）')">端口转发 (0)</button>
+              <button class="drawer-tab" onclick="alert('【原型提示】主机进程监控（后续演进功能）')">进程列表</button>
+              <button class="drawer-tab" onclick="alert('【原型提示】Docker 容器监控（后续演进功能）')">Docker 容器</button>
+              <button class="drawer-tab" onclick="alert('【原型提示】运维命令片段库（后续演进功能）')">命令片段</button>
+            </div>
+            <button class="mini-icon-btn" onclick="toggleSftpDrawer()" title="收起抽屉 (100% 空间回收)">✕</button>
+          </div>
+
+          <div class="sftp-toolbar">
+            <div class="sftp-path-bar">
+              <span style="color: var(--text-muted);">路径:</span>
+              <input type="text" value="/var/www/app" readonly />
+            </div>
+
+            <div class="sftp-actions">
+              <button class="sftp-btn" onclick="alert('【原型提示】模拟触发文件上传选择')">↑ 上传</button>
+              <button class="sftp-btn" onclick="alert('【原型提示】模拟触发下载选中文件')">↓ 下载</button>
+              <button class="sftp-btn" onclick="alert('【原型提示】模拟新建远程文件')">+ 新建</button>
+              <button class="sftp-btn" onclick="alert('【原型提示】模拟刷新 SFTP 目录')">↻ 刷新</button>
+            </div>
+          </div>
+
+          <div class="sftp-table-container">
+            <table class="sftp-table">
+              <thead>
+                <tr>
+                  <th>名称</th>
+                  <th>大小</th>
+                  <th>权限</th>
+                  <th>修改时间</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>📁 logs/</td>
+                  <td>-</td>
+                  <td>drwxr-xr-x</td>
+                  <td>2026-10-29 08:30</td>
+                </tr>
+                <tr>
+                  <td>📁 config/</td>
+                  <td>-</td>
+                  <td>drwxr-xr-x</td>
+                  <td>2026-10-28 16:15</td>
+                </tr>
+                <tr style="background: rgba(99, 102, 241, 0.08);">
+                  <td>📄 app.service</td>
+                  <td>1.2 KB</td>
+                  <td>-rw-r--r--</td>
+                  <td>2026-10-29 09:10</td>
+                </tr>
+                <tr>
+                  <td>📄 nginx.conf</td>
+                  <td>2.4 KB</td>
+                  <td>-rw-r--r--</td>
+                  <td>2026-10-27 11:20</td>
+                </tr>
+                <tr>
+                  <td>🔒 .env (敏感配置文件)</td>
+                  <td>412 B</td>
+                  <td>-rw-------</td>
+                  <td>2026-10-25 14:00</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </main>
+
+      <!-- 3. 右侧 AI 排障助手抽屉面板 (默认 380px，按需展开) -->
+      <aside class="ai-assistant-drawer collapsed" id="ai-drawer">
+        <div class="ai-header">
+          <div class="ai-brand">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
+              <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z" />
+            </svg>
+            <span>AI 排障助手</span>
+            <span style="font-size: 10px; color: var(--text-muted); font-family: var(--font-mono);">(DeepSeek-V3)</span>
+          </div>
+          <button class="mini-icon-btn" onclick="toggleAiDrawer()" title="收起 AI 助手 (100% 空间回收)">✕</button>
+        </div>
+
+        <div class="ai-context-chips-bar">
+          <span style="font-size: 10px; color: var(--text-muted);">绑定上下文:</span>
+          <span class="ctx-chip">🖥️ web-prod-01</span>
+          <span class="ctx-chip">📋 终端最后输出 (50行)</span>
+          <span class="ctx-chip">📄 nginx/error.log</span>
+        </div>
+
+        <div class="ai-chat-stream">
+          <div class="user-msg-bubble">
+            帮我排查当前服务器的 502 Bad Gateway 错误，并给出修复方案。
+          </div>
+
+          <div class="ai-card">
+            <div class="ai-diagnosis-headline">
+              <span style="color: var(--accent-indigo);">● AI 诊断分析提议：</span>
+              <span>初步定位上游服务处于停止状态</span>
+            </div>
+
+            <div class="ai-evidence-box">
+              1. 终端输出报告 app.service 状态为 inactive (dead)<br>
+              2. 本地端口 3000 连接被拒绝 (Connection refused)<br>
+              3. 建议核对服务配置并生成启动提议
+            </div>
+
+            <div class="ai-proposal-box">
+              <div class="proposal-tag">
+                <span>建议受控操作 · web-prod-01</span>
+                <span>需人工审查</span>
+              </div>
+              <div class="proposal-code">sudo systemctl start app</div>
+              <p style="font-size: 11px; color: var(--text-secondary); margin-bottom: 8px;">
+                建议启动上游应用后端服务，并在启动后检查本地端口连通性。本提议需人工核准。
+              </p>
+              <div class="proposal-actions">
+                <button class="proto-btn" onclick="copyToClipboard('sudo systemctl start app')">仅复制代码</button>
+                <button class="btn-review-exec" onclick="openReviewModal()">审查并执行 →</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="ai-input-dock">
+          <div class="ai-input-wrap">
+            <input type="text" id="ai-chat-input" placeholder="向 AI 描述运维问题，生成操作建议与提议..." onkeydown="handleAiInputKey(event)" />
+            <button class="ai-send-btn" onclick="sendAiMockChat()" title="发送提议请求">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+                <line x1="22" y1="2" x2="11" y2="13" />
+                <polygon points="22 2 15 22 11 13 2 9 22 2" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      </aside>
+
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- 模态框 1：新建 / 编辑主机连接 (简洁、渐进式、主按钮为“连接”) -->
+  <!-- ===================================================================== -->
+  <div class="modal-overlay" id="modal-new-host" onclick="handleOverlayClick(event, 'modal-new-host')">
+    <div class="modal-card host-modal-card" onclick="event.stopPropagation()">
+      <div class="modal-header">
+        <span class="modal-title" id="host-modal-title">新建主机连接</span>
+        <button class="mini-icon-btn" onclick="closeModal('modal-new-host')">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="form-row">
+          <label class="form-label">主机显示名称 *</label>
+          <input class="form-control" type="text" id="m-host-name" value="web-prod-01" placeholder="例如: web-prod-01" />
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label class="form-label">主机地址 (IP 或域名) *</label>
+            <input class="form-control" type="text" id="m-host-ip" value="10.0.1.12" placeholder="10.0.1.12" />
+          </div>
+          <div class="form-row">
+            <label class="form-label">端口 *</label>
+            <input class="form-control" type="number" id="m-host-port" value="22" />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label class="form-label">登录用户名 *</label>
+          <input class="form-control" type="text" id="m-host-user" value="ops" placeholder="ops" />
+        </div>
+
+        <div class="form-row">
+          <label class="form-label">认证方式</label>
+          <div class="auth-method-selector">
+            <div class="auth-pill" id="auth-pill-pwd" onclick="switchAuthMethod('pwd')">密码认证</div>
+            <div class="auth-pill active" id="auth-pill-key" onclick="switchAuthMethod('key')">私钥文件</div>
+            <div class="auth-pill" id="auth-pill-agent" onclick="switchAuthMethod('agent')">SSH Agent</div>
+          </div>
+        </div>
+
+        <div class="form-row" id="auth-pwd-row" style="display: none;">
+          <label class="form-label">登录密码 (模拟字段)</label>
+          <input class="form-control" type="password" id="m-host-pwd" placeholder="请输入密码 (离线原型仅作界面输入模拟)" />
+        </div>
+
+        <div class="form-row" id="auth-keypath-row">
+          <label class="form-label">私钥绝对路径</label>
+          <input class="form-control" type="text" id="m-host-keypath" value="~/.ssh/id_ed25519" placeholder="例如: ~/.ssh/id_ed25519" />
+        </div>
+
+        <div class="form-row" id="auth-agent-row" style="display: none;">
+          <div style="font-size: 11px; color: var(--text-secondary); background: var(--bg-input); padding: 8px 10px; border-radius: var(--radius-sm); border: 1px solid var(--border-default); line-height: 1.4;">
+            使用本地 SSH Agent 凭据通道（环境变量 <code>$SSH_AUTH_SOCK</code> 或 Windows OpenSSH Agent 管道），客户端内存不持久化私钥。
+          </div>
+        </div>
+
+        <div class="security-notice-card">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+          </svg>
+          <span>离线原型提示：密码与密钥输入仅供本地交互预览，本原型未向系统钥匙串 (OS Keyring) 或文件写入实际数据。</span>
+        </div>
+
+        <!-- 渐进式折叠高级配置 -->
+        <div style="font-size: 11px; color: var(--accent-indigo); cursor: pointer; margin-top: 4px;" onclick="toggleAdvancedHostSettings()">
+          <span id="adv-arrow">▶</span> 进阶选项 (环境分组标签与本地端口转发)
+        </div>
+        <div id="adv-host-settings" style="display: none; margin-top: 8px;">
+          <div class="form-row">
+            <label class="form-label">所属环境分组</label>
+            <input class="form-control" type="text" value="生产环境" />
+            <span style="font-size: 10px; color: var(--text-muted); margin-top: 2px;">（注：主机列表分组用于组织分类，当前版本通过 SSH 协议直接建立连接）</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button class="btn-secondary" onclick="closeModal('modal-new-host')">取消</button>
+        <button class="btn-primary" onclick="submitHostModal()">连接 (保存并连接)</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- 模态框 2：AI 模型与服务商设置 (清晰三栏式：分类导航 + 服务商列表 + 单一核心配置表单) -->
+  <!-- ===================================================================== -->
+  <div class="modal-overlay" id="modal-settings" onclick="handleOverlayClick(event, 'modal-settings')">
+    <div class="modal-card settings-modal-card" onclick="event.stopPropagation()">
+      <div class="modal-header">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <span class="modal-title">工作区设置</span>
+          <span style="font-size: 11px; color: var(--text-muted);">/ AI 服务与模型配置</span>
+        </div>
+        <button class="mini-icon-btn" onclick="closeModal('modal-settings')">✕</button>
+      </div>
+
+      <div class="settings-three-col-layout">
+        <!-- 第 1 栏：分类导航 -->
+        <aside class="settings-nav-rail">
+          <div class="settings-nav-item">通用偏好</div>
+          <div class="settings-nav-item">外观与快捷键</div>
+          <div class="settings-nav-item">SSH 与主机密钥</div>
+          <div class="settings-nav-item active">AI 服务与模型</div>
+          <div class="settings-nav-item">操作审计日志</div>
+          <div class="settings-nav-item">本地存储状态</div>
+        </aside>
+
+        <!-- 第 2 栏：服务商列表 -->
+        <div class="providers-list-col">
+          <div style="font-size: 11px; font-weight: 600; color: var(--text-muted); padding: 4px 6px;">AI 服务商</div>
+          <div class="provider-item-row active" onclick="switchProvider(this, 'deepseek')">
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <span class="status-dot online"></span>
+              <span style="font-weight: 600;">DeepSeek 官方</span>
+            </div>
+            <span style="font-size: 10px; color: var(--accent-teal);">已配置</span>
+          </div>
+
+          <div class="provider-item-row" onclick="switchProvider(this, 'openai')">
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <span class="status-dot idle"></span>
+              <span>OpenAI 官方</span>
+            </div>
+            <span style="font-size: 10px; color: var(--text-muted);">待配置</span>
+          </div>
+
+          <div class="provider-item-row" onclick="switchProvider(this, 'anthropic')">
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <span class="status-dot idle"></span>
+              <span>Anthropic</span>
+            </div>
+            <span style="font-size: 10px; color: var(--text-muted);">待配置</span>
+          </div>
+
+          <div class="provider-item-row" onclick="switchProvider(this, 'gemini')">
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <span class="status-dot idle"></span>
+              <span>Google Gemini</span>
+            </div>
+            <span style="font-size: 10px; color: var(--text-muted);">待配置</span>
+          </div>
+
+          <div class="provider-item-row" onclick="switchProvider(this, 'ollama')">
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <span class="status-dot online"></span>
+              <span>Ollama (本地)</span>
+            </div>
+            <span style="font-size: 10px; color: var(--accent-teal);">已连接</span>
+          </div>
+
+          <div class="providers-note">
+            注：当前配置聚焦已支持的标准协议服务商；多路由策略与自定义网关属于后续规划，不作为现阶段控件。
+          </div>
+        </div>
+
+        <!-- 第 3 栏：单一核心配置主体表单 -->
+        <div class="provider-config-col">
+          <div>
+            <h3 style="font-size: 15px; font-weight: 600;" id="provider-title">DeepSeek 官方服务商</h3>
+            <p style="font-size: 11px; color: var(--text-secondary);" id="provider-desc">连接 DeepSeek 官方标准 API，提供命令建议与排障分析提议。</p>
+          </div>
+
+          <div class="form-row">
+            <label class="form-label">API Base URL *</label>
+            <input class="form-control" type="text" id="p-base-url" value="https://api.deepseek.com/v1" />
+          </div>
+
+          <div class="form-row">
+            <label class="form-label" id="p-key-label">API Key <span style="font-size: 10px; color: var(--text-muted);" id="p-key-note">（模拟密钥字段）</span></label>
+            <input class="form-control" type="password" id="p-api-key" value="sk-••••••••••••••••••••" />
+          </div>
+
+          <div style="display: flex; gap: 8px; align-items: center;">
+            <button class="btn-secondary" onclick="testProviderConnection()">测试连接</button>
+            <span id="test-conn-feedback" style="font-size: 11px; color: var(--accent-teal); font-weight: 500; display: none;"></span>
+          </div>
+
+          <hr style="border: none; border-top: 1px solid var(--border-subtle); margin: 2px 0;">
+
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label class="form-label">默认模型</label>
+              <input class="form-control" type="text" id="p-model-name" value="deepseek-chat" />
+            </div>
+            <div class="form-row">
+              <label class="form-label">Temperature 温度 (高级参数)</label>
+              <input class="form-control" type="number" step="0.1" value="0.2" />
+            </div>
+          </div>
+
+          <div class="security-notice-card" style="margin-bottom: 0;">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+            </svg>
+            <span style="font-size: 10.5px; line-height: 1.4;">
+              安全规范说明：所有 AI 输出仅具有提议权。真实远程执行必须经过人工在系统原生对话框中单次核准 (ConfirmPerOperation)，本原型保存操作不写入物理磁盘。
+            </span>
+          </div>
+
+          <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: auto; padding-top: 10px;">
+            <button class="btn-secondary" onclick="closeModal('modal-settings')">取消</button>
+            <button class="btn-primary" onclick="saveSettingsMock()">保存配置</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- 模态框 3：安全审查与操作评估对话框 (平静、严肃、去恐慌化) -->
+  <!-- ===================================================================== -->
+  <div class="modal-overlay" id="modal-review" onclick="handleOverlayClick(event, 'modal-review')">
+    <div class="modal-card review-modal-card" onclick="event.stopPropagation()">
+      <div class="modal-header">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="var(--status-warn)" stroke-width="2.2">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+          </svg>
+          <span class="modal-title">操作审查与安全评估 · 按需人工确认 (ConfirmPerOperation)</span>
+        </div>
+        <button class="mini-icon-btn" onclick="closeModal('modal-review')">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="review-badge-strip">
+          <span><strong>目标端点：</strong>web-prod-01 (10.0.1.12:22)</span>
+          <span style="color: var(--status-warn); font-weight: 600;">审查状态: 待授权</span>
+        </div>
+
+        <div class="review-spec-grid">
+          <span class="label">绑定会话:</span>
+          <span class="val">#session-18320 (代次: 1)</span>
+
+          <span class="label">所需能力:</span>
+          <span class="val">service:control (系统守护进程服务控制)</span>
+
+          <span class="label">提议依据:</span>
+          <span style="color: var(--text-secondary);">上游应用停止监听 3000 端口，建议拉起 app.service 以恢复流量</span>
+        </div>
+
+        <div class="command-preview-box">
+          <div style="font-size: 10px; color: var(--text-muted); margin-bottom: 4px;">待审查完整指令 (完全字面量防篡改):</div>
+          <pre><code>sudo systemctl start app</code></pre>
+        </div>
+
+        <div class="collapsible-digest-toggle" onclick="toggleDigestDetails()">
+          <span id="digest-arrow">▶</span>
+          <span>安全校验元数据 (SHA-256 Digest & 单次 Nonce 验证)</span>
+        </div>
+
+        <div class="digest-drawer-content" id="digest-content">
+          Canonical SHA-256 Digest: 8f3b92a1c0de74e2b6781290fae1bc9845d0e21a884e9b7201cba6ef8291f0c2<br>
+          Approval Nonce: nonce-7a91bf20e543 · Expiry: 30秒内单次有效
+        </div>
+
+        <p style="font-size: 11px; color: var(--text-muted); line-height: 1.4;">
+          点击“确认审查并调起系统授权”后，应用将<strong>唤起宿主机操作系统原生确认步骤</strong>，本原型绝不执行自动化静默提权。
+        </p>
+      </div>
+
+      <div class="modal-footer">
+        <button class="btn-secondary" onclick="closeModal('modal-review')">取消并关闭</button>
+        <button class="btn-confirm-review" onclick="requestNativeConfirmation()">确认审查并调起系统授权 →</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- 模态框 4：模拟操作系统原生授权步骤 (Simulated Native Confirmation) -->
+  <!-- ===================================================================== -->
+  <div class="modal-overlay" id="modal-system-confirm" onclick="handleOverlayClick(event, 'modal-system-confirm')">
+    <div class="modal-card system-confirm-card" onclick="event.stopPropagation()">
+      <div class="modal-header" style="background: #1f2937; border-bottom: 1px solid #374151;">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="#60a5fa" stroke-width="2.2">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+          </svg>
+          <span class="modal-title" style="font-size: 13px; color: #f3f4f6;">【模拟系统确认】系统原生授权对话框 (Simulated Native Prompt)</span>
+        </div>
+        <button class="mini-icon-btn" onclick="closeModal('modal-system-confirm')">✕</button>
+      </div>
+
+      <div class="modal-body" style="background: #111827;">
+        <p style="font-size: 12px; color: #e5e7eb; margin-bottom: 10px;">
+          Shellaxon 桌面客户端请求在受控会话中调度远程操作：
+        </p>
+
+        <div style="background: #030712; border: 1px solid #374151; border-radius: 6px; padding: 10px; font-family: var(--font-mono); font-size: 11px; color: #d1d5db; margin-bottom: 12px; line-height: 1.6;">
+          <div><span style="color: #9ca3af;">目标主机：</span>web-prod-01 (10.0.1.12:22)</div>
+          <div><span style="color: #9ca3af;">动作指令：</span><span style="color: #34d399; font-weight: bold;">sudo systemctl start app</span></div>
+          <div><span style="color: #9ca3af;">授权权限：</span>service:control</div>
+          <div><span style="color: #9ca3af;">防篡改Non:</span>nonce-7a91bf20e543 (有效窗口 30s)</div>
+        </div>
+
+        <div style="font-size: 11px; color: #9ca3af; line-height: 1.4; border-left: 2px solid #3b82f6; padding-left: 8px;">
+          <strong>离线交互说明：</strong>在真实桌面端环境中，此处将由操作系统原生窗口（macOS Security Prompt / Windows UAC / Polkit）直接接管，需操作员物理确认；确认后由 Rust 安全 Broker 校验并派发。当前为离线静态原型，确认后不向远程服务器发送任何网络请求。
+        </div>
+      </div>
+
+      <div class="modal-footer" style="background: #1f2937; border-top: 1px solid #374151;">
+        <button class="btn-secondary" onclick="closeModal('modal-system-confirm')">取消 (Cancel)</button>
+        <button class="btn-primary" style="background: #2563eb;" onclick="finishSimulatedReview()">模拟确认授权 (Simulate Confirm)</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // 状态管理
+    const state = {
+      activePreset: 'terminal', // 'terminal' | 'files' | 'ai'
+      isHostPanelOpen: true,    // 默认保持主机面板可见
+      isSftpDrawerOpen: false,  // 默认关闭，按需唤起
+      isAiDrawerOpen: false,    // 默认关闭，按需唤起
+      activeTab: 'web-prod',
+      currentProvider: 'deepseek',
+      authMethod: 'key'
+    };
+
+    // 标签页切换
+    function selectHostTab(tabId) {
+      state.activeTab = tabId;
+      document.querySelectorAll('.host-tab').forEach(el => el.classList.remove('active'));
+      const activeEl = document.getElementById('tab-' + tabId);
+      if (activeEl) activeEl.classList.add('active');
+
+      const badge = document.getElementById('active-host-badge');
+      if (tabId === 'web-prod') {
+        badge.innerHTML = '<span>SSH 22 · ops@10.0.1.12</span><span style="color: var(--accent-teal);">● 18ms</span>';
+      } else if (tabId === 'api-gw') {
+        badge.innerHTML = '<span>SSH 22 · ops@10.0.1.13</span><span style="color: var(--text-muted);">● 就绪</span>';
+      } else if (tabId === 'db-node') {
+        badge.innerHTML = '<span>SSH 22 · dba@10.0.1.14</span><span style="color: var(--text-muted);">● 就绪</span>';
+      }
+    }
+
+    function closeHostTab(tabId) {
+      const el = document.getElementById('tab-' + tabId);
+      if (el) el.style.display = 'none';
+      if (state.activeTab === tabId) {
+        selectHostTab('web-prod');
+      }
+    }
+
+    // 场景预设切换 (明确的一致默认：终端优先，抽屉按需滑出)
+    function switchLayoutPreset(preset) {
+      state.activePreset = preset;
+      document.querySelectorAll('.preset-chip').forEach(el => el.classList.remove('active'));
+      const btn = document.getElementById('btn-mode-' + preset);
+      if (btn) btn.classList.add('active');
+
+      const sftpDrawer = document.getElementById('sftp-drawer');
+      const aiDrawer = document.getElementById('ai-drawer');
+      const railFiles = document.getElementById('rail-btn-files');
+      const railAi = document.getElementById('rail-btn-ai');
+
+      if (preset === 'terminal') {
+        // 终端专注：主机面板保持，关闭辅助抽屉，空间完全归还终端
+        sftpDrawer.classList.add('collapsed');
+        aiDrawer.classList.add('collapsed');
+        railFiles.classList.remove('active');
+        railAi.classList.remove('ai-active');
+        state.isSftpDrawerOpen = false;
+        state.isAiDrawerOpen = false;
+      } else if (preset === 'files') {
+        // 文件协同模式：展开底部 SFTP 抽屉
+        sftpDrawer.classList.remove('collapsed');
+        aiDrawer.classList.add('collapsed');
+        railFiles.classList.add('active');
+        railAi.classList.remove('ai-active');
+        state.isSftpDrawerOpen = true;
+        state.isAiDrawerOpen = false;
+      } else if (preset === 'ai') {
+        // AI 排障模式：展开右侧 AI 抽屉
+        sftpDrawer.classList.add('collapsed');
+        aiDrawer.classList.remove('collapsed');
+        railFiles.classList.remove('active');
+        railAi.classList.add('ai-active');
+        state.isSftpDrawerOpen = false;
+        state.isAiDrawerOpen = true;
+      }
+    }
+
+    // 主机列表展开/收起 (100% 空间平滑回收)
+    function toggleHostPanel() {
+      const panel = document.getElementById('host-panel');
+      const railBtn = document.getElementById('rail-btn-hosts');
+      state.isHostPanelOpen = !state.isHostPanelOpen;
+
+      if (state.isHostPanelOpen) {
+        panel.classList.remove('collapsed');
+        railBtn.classList.add('active');
+      } else {
+        panel.classList.add('collapsed');
+        railBtn.classList.remove('active');
+      }
+    }
+
+    // SFTP 抽屉展开/收起
+    function toggleSftpDrawer() {
+      const sftpDrawer = document.getElementById('sftp-drawer');
+      const railFiles = document.getElementById('rail-btn-files');
+      state.isSftpDrawerOpen = !state.isSftpDrawerOpen;
+
+      if (state.isSftpDrawerOpen) {
+        sftpDrawer.classList.remove('collapsed');
+        railFiles.classList.add('active');
+      } else {
+        sftpDrawer.classList.add('collapsed');
+        railFiles.classList.remove('active');
+      }
+    }
+
+    // AI 抽屉展开/收起
+    function toggleAiDrawer() {
+      const aiDrawer = document.getElementById('ai-drawer');
+      const railAi = document.getElementById('rail-btn-ai');
+      state.isAiDrawerOpen = !state.isAiDrawerOpen;
+
+      if (state.isAiDrawerOpen) {
+        aiDrawer.classList.remove('collapsed');
+        railAi.classList.add('ai-active');
+      } else {
+        aiDrawer.classList.add('collapsed');
+        railAi.classList.remove('ai-active');
+      }
+    }
+
+    // 模态框打开与关闭控制
+    function openModal(id) {
+      document.getElementById(id).classList.add('open');
+    }
+
+    function closeModal(id) {
+      document.getElementById(id).classList.remove('open');
+    }
+
+    function handleOverlayClick(e, id) {
+      if (e.target.id === id) {
+        closeModal(id);
+      }
+    }
+
+    // 全局 ESC 键关闭模态框
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        document.querySelectorAll('.modal-overlay.open').forEach(el => el.classList.remove('open'));
+      }
+    });
+
+    // 主机连接表单弹窗
+    function openNewHostModal() {
+      document.getElementById('host-modal-title').textContent = '新建主机连接';
+      document.getElementById('m-host-name').value = 'new-server-01';
+      document.getElementById('m-host-ip').value = '192.168.1.100';
+      document.getElementById('m-host-port').value = '22';
+      document.getElementById('m-host-user').value = 'ops';
+      switchAuthMethod('key');
+      openModal('modal-new-host');
+    }
+
+    function openEditHostModal(name, ip, port) {
+      document.getElementById('host-modal-title').textContent = '编辑主机配置 · ' + name;
+      document.getElementById('m-host-name').value = name;
+      document.getElementById('m-host-ip').value = ip;
+      document.getElementById('m-host-port').value = port;
+      switchAuthMethod('key');
+      openModal('modal-new-host');
+    }
+
+    function submitHostModal() {
+      const name = document.getElementById('m-host-name').value || 'web-node';
+      alert('【离线原型提示】模拟发起连接：' + name + '\n本界面仅供前端静态交互与视觉审查，未向系统 Keyring 写入数据，未发起实际 SSH 网络连接。');
+      closeModal('modal-new-host');
+    }
+
+    function switchAuthMethod(method) {
+      state.authMethod = method;
+      document.querySelectorAll('.auth-pill').forEach(el => el.classList.remove('active'));
+      const pill = document.getElementById('auth-pill-' + method);
+      if (pill) pill.classList.add('active');
+
+      const pwdRow = document.getElementById('auth-pwd-row');
+      const keyRow = document.getElementById('auth-keypath-row');
+      const agentRow = document.getElementById('auth-agent-row');
+
+      if (method === 'pwd') {
+        pwdRow.style.display = 'flex';
+        keyRow.style.display = 'none';
+        agentRow.style.display = 'none';
+      } else if (method === 'key') {
+        pwdRow.style.display = 'none';
+        keyRow.style.display = 'flex';
+        agentRow.style.display = 'none';
+      } else if (method === 'agent') {
+        pwdRow.style.display = 'none';
+        keyRow.style.display = 'none';
+        agentRow.style.display = 'flex';
+      }
+    }
+
+    function toggleAdvancedHostSettings() {
+      const adv = document.getElementById('adv-host-settings');
+      const arrow = document.getElementById('adv-arrow');
+      if (adv.style.display === 'none') {
+        adv.style.display = 'block';
+        arrow.textContent = '▼';
+      } else {
+        adv.style.display = 'none';
+        arrow.textContent = '▶';
+      }
+    }
+
+    // 设置模态框控制
+    function openSettingsModal() {
+      openModal('modal-settings');
+    }
+
+    // 服务商切换（显式接收当前触发元素与服务商标识，避免隐式全局 event，完整支持所有服务商）
+    function switchProvider(el, prov) {
+      state.currentProvider = prov;
+      document.querySelectorAll('.provider-item-row').forEach(row => row.classList.remove('active'));
+      if (el) el.classList.add('active');
+
+      const title = document.getElementById('provider-title');
+      const desc = document.getElementById('provider-desc');
+      const baseUrl = document.getElementById('p-base-url');
+      const modelName = document.getElementById('p-model-name');
+      const apiKey = document.getElementById('p-api-key');
+      const keyNote = document.getElementById('p-key-note');
+      const feedback = document.getElementById('test-conn-feedback');
+
+      // 重置连通性测试结果提示
+      feedback.style.display = 'none';
+      feedback.textContent = '';
+
+      if (prov === 'deepseek') {
+        title.textContent = 'DeepSeek 官方服务商';
+        desc.textContent = '连接 DeepSeek 官方标准 API，提供命令建议与排障分析提议。';
+        baseUrl.value = 'https://api.deepseek.com/v1';
+        modelName.value = 'deepseek-chat';
+        apiKey.value = 'sk-••••••••••••••••••••';
+        apiKey.disabled = false;
+        keyNote.textContent = '（模拟密钥字段）';
+      } else if (prov === 'openai') {
+        title.textContent = 'OpenAI 官方服务商';
+        desc.textContent = '连接 OpenAI 官方标准 API，支持 GPT-4o 等系列模型。';
+        baseUrl.value = 'https://api.openai.com/v1';
+        modelName.value = 'gpt-4o';
+        apiKey.value = 'sk-••••••••••••••••••••';
+        apiKey.disabled = false;
+        keyNote.textContent = '（模拟密钥字段）';
+      } else if (prov === 'anthropic') {
+        title.textContent = 'Anthropic 官方服务商';
+        desc.textContent = '连接 Anthropic 官方标准 API，支持 Claude 3.5 Sonnet 模型。';
+        baseUrl.value = 'https://api.anthropic.com/v1';
+        modelName.value = 'claude-3-5-sonnet-20241022';
+        apiKey.value = 'sk-ant-••••••••••••••••';
+        apiKey.disabled = false;
+        keyNote.textContent = '（模拟密钥字段）';
+      } else if (prov === 'gemini') {
+        title.textContent = 'Google Gemini 官方服务商';
+        desc.textContent = '连接 Google Gemini 官方标准 API，支持 Gemini 1.5 Pro 等模型。';
+        baseUrl.value = 'https://generativelanguage.googleapis.com/v1beta';
+        modelName.value = 'gemini-1.5-pro';
+        apiKey.value = 'AIza••••••••••••••••••';
+        apiKey.disabled = false;
+        keyNote.textContent = '（模拟密钥字段）';
+      } else if (prov === 'ollama') {
+        title.textContent = 'Ollama 本地服务商';
+        desc.textContent = '连接本地 Ollama 服务实例，完全本地离线运行，无需外网凭据。';
+        baseUrl.value = 'http://127.0.0.1:11434/v1';
+        modelName.value = 'qwen2.5:14b';
+        apiKey.value = '无需密钥 (Local Ollama)';
+        apiKey.disabled = true;
+        keyNote.textContent = '（本地服务无需密钥）';
+      }
+    }
+
+    function testProviderConnection() {
+      const feedback = document.getElementById('test-conn-feedback');
+      feedback.style.display = 'inline-block';
+      feedback.style.color = 'var(--text-muted)';
+      feedback.textContent = '正在检测模拟连通性...';
+      setTimeout(() => {
+        feedback.style.color = 'var(--accent-teal)';
+        feedback.textContent = '✔ 模拟连通性正常 · 响应 118ms (仅离线前端演示，无实际网络请求)';
+      }, 350);
+    }
+
+    function saveSettingsMock() {
+      alert('【离线原型提示】模拟保存配置。\n此为静态交互原型，未向本地 OS Keyring 或配置文件写入实际数据。');
+      closeModal('modal-settings');
+    }
+
+    // 安全审查确认流程
+    function openReviewModal() {
+      openModal('modal-review');
+    }
+
+    function toggleDigestDetails() {
+      const content = document.getElementById('digest-content');
+      const arrow = document.getElementById('digest-arrow');
+      if (content.classList.contains('show')) {
+        content.classList.remove('show');
+        arrow.textContent = '▶';
+      } else {
+        content.classList.add('show');
+        arrow.textContent = '▼';
+      }
+    }
+
+    // 审查确认后唤起模拟的系统原生确认步骤（不直接声明已执行）
+    function requestNativeConfirmation() {
+      closeModal('modal-review');
+      openModal('modal-system-confirm');
+    }
+
+    // 完成模拟系统原生授权
+    function finishSimulatedReview() {
+      closeModal('modal-system-confirm');
+      document.getElementById('terminal-alert-toast').style.display = 'none';
+
+      // 仅输出清晰的离线原型模拟完成标记，不伪造远程服务器执行结果
+      const screen = document.getElementById('terminal-screen');
+      screen.innerHTML += '\n<span style="color: var(--text-muted); font-size: 11px;">[离线原型演示] 已模拟完成系统原生确认流程（此为界面交互闭环验证，无实际远程命令发送与执行）。</span>\n';
+
+      alert('【离线原型提示】模拟原生授权确认流程完成。\n在真实桌面应用中，此步将调起宿主机安全对话框并经 Rust Broker 隔离执行；当前静态原型未发起实际远程操作。');
+    }
+
+    function triggerAiTroubleshoot() {
+      switchLayoutPreset('ai');
+    }
+
+    function handleHostSearch(query) {
+      const q = query.trim().toLowerCase();
+      document.querySelectorAll('.host-item').forEach(el => {
+        const text = el.textContent.toLowerCase();
+        if (text.includes(q)) {
+          el.style.display = 'flex';
+        } else {
+          el.style.display = 'none';
+        }
+      });
+    }
+
+    function setHostFilter(f) {
+      document.querySelectorAll('.filter-btn').forEach(el => el.classList.remove('active'));
+      const btn = document.getElementById('filter-' + f);
+      if (btn) btn.classList.add('active');
+    }
+
+    function clearTerminalScreen() {
+      document.getElementById('terminal-screen').innerHTML = '<span class="shell-prompt">ops@web-prod-01</span>:<span class="shell-path">/var/www/app</span>$ <span class="term-cursor"></span>';
+    }
+
+    function focusTerminalInput() {
+      // 保持终端视觉焦点
+    }
+
+    function copyToClipboard(text) {
+      alert('【原型模拟】已复制建议命令到剪贴板:\n' + text);
+    }
+
+    function handleAiInputKey(e) {
+      if (e.key === 'Enter') {
+        sendAiMockChat();
+      }
+    }
+
+    // AI 模拟回复（严格恪守“建议提议”语境，绝不谎称已执行远端操作）
+    function sendAiMockChat() {
+      const input = document.getElementById('ai-chat-input');
+      const val = input.value.trim();
+      if (!val) return;
+
+      const stream = document.querySelector('.ai-chat-stream');
+      const userBubble = document.createElement('div');
+      userBubble.className = 'user-msg-bubble';
+      userBubble.textContent = val;
+      stream.appendChild(userBubble);
+      input.value = '';
+
+      setTimeout(() => {
+        const reply = document.createElement('div');
+        reply.className = 'ai-card';
+        reply.innerHTML = '<div class="ai-diagnosis-headline"><span style="color: var(--accent-indigo);">● AI 诊断建议（待人工核验）：</span><span>推荐检查服务状态</span></div><p style="font-size: 11px; color: var(--text-secondary); line-height: 1.4;">建议检查服务配置文件及上游端口监听状态：建议运行 <code>systemctl status &lt;service&gt;</code> 或 <code>ss -tulpn</code> 确认端口监听情况；生成待审查提议供人工核验。AI 仅生成建议提议，不执行实际操作。</p>';
+        stream.appendChild(reply);
+        stream.scrollTop = stream.scrollHeight;
+      }, 300);
+    }
+  </script>
+</body>
+</html>

@@ -197,12 +197,14 @@ pub(crate) fn close_reason_is_benign(close_reason: &str, exit_status: Option<u32
 /// normalised and bounded, so an AI request can be assembled from text the user
 /// can preview. Retaining it here — rather than reconstructing output later — is
 /// what makes the exported context the real terminal content.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_pty_actor<F>(
     session_id: String,
     generation: u64,
     mut channel: russh::Channel<russh::client::Msg>,
     mut cmd_rx: mpsc::Receiver<PtyCommand>,
     cancel_token: Arc<AtomicBool>,
+    keepalive_timeout_signal: Arc<AtomicBool>,
     sinks: PtyOutputSinks,
     on_close_callback: F,
 ) where
@@ -352,7 +354,15 @@ pub async fn run_pty_actor<F>(
                         break;
                     }
                     None => {
-                        close_reason = "channel_stream_ended".to_string();
+                        if cancel_token.load(Ordering::SeqCst) {
+                            close_reason = "cancelled_by_user".to_string();
+                        } else if exit_status_code.is_none()
+                            && keepalive_timeout_signal.load(Ordering::SeqCst)
+                        {
+                            close_reason = "keepalive_timeout".to_string();
+                        } else {
+                            close_reason = "channel_stream_ended".to_string();
+                        }
                         break;
                     }
                     _ => {}
@@ -372,7 +382,9 @@ pub async fn run_pty_actor<F>(
         error_message: if close_reason_is_benign(&close_reason, exit_status_code) {
             None
         } else {
-            Some(close_reason.clone())
+            Some(crate::security::redaction::sanitize_error_message(
+                &close_reason,
+            ))
         },
         timestamp_utc: chrono::Utc::now().timestamp(),
     };
@@ -507,7 +519,81 @@ mod tests {
         assert!(!close_reason_is_benign("channel_stream_ended", None));
 
         // Genuine faults stay errors regardless of exit status.
+        assert!(!close_reason_is_benign("keepalive_timeout", None));
         assert!(!close_reason_is_benign("channel_data_error: boom", Some(0)));
         assert!(!close_reason_is_benign("command_sender_dropped", None));
+    }
+
+    #[test]
+    fn test_terminal_state_event_exit_and_eof_semantics() {
+        let sink = InMemoryEventSink::new();
+        let session_id = "sess-pty-lifecycle".to_string();
+        let generation = 3;
+
+        // Clean exit 0
+        let exit_ev = TerminalStateEvent {
+            session_id: session_id.clone(),
+            generation,
+            sequence: 1,
+            state: TerminalLifecycleState::Exit,
+            exit_status: Some(0),
+            error_message: None,
+            timestamp_utc: 1700000010,
+        };
+        sink.emit_state(&exit_ev).unwrap();
+
+        // Remote EOF
+        let eof_ev = TerminalStateEvent {
+            session_id: session_id.clone(),
+            generation,
+            sequence: 2,
+            state: TerminalLifecycleState::Eof,
+            exit_status: Some(0),
+            error_message: None,
+            timestamp_utc: 1700000011,
+        };
+        sink.emit_state(&eof_ev).unwrap();
+
+        // Final clean disconnect
+        let disc_ev = TerminalStateEvent {
+            session_id: session_id.clone(),
+            generation,
+            sequence: 3,
+            state: TerminalLifecycleState::Disconnected,
+            exit_status: Some(0),
+            error_message: None,
+            timestamp_utc: 1700000012,
+        };
+        sink.emit_state(&disc_ev).unwrap();
+
+        let events = sink.state_events();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].state, TerminalLifecycleState::Exit);
+        assert_eq!(events[0].exit_status, Some(0));
+        assert_eq!(events[0].error_message, None);
+
+        assert_eq!(events[1].state, TerminalLifecycleState::Eof);
+        assert_eq!(events[1].exit_status, Some(0));
+        assert_eq!(events[1].sequence, 2);
+
+        assert_eq!(events[2].state, TerminalLifecycleState::Disconnected);
+        assert_eq!(events[2].exit_status, Some(0));
+        assert_eq!(events[2].error_message, None);
+        assert_eq!(events[2].sequence, 3);
+    }
+
+    #[test]
+    fn test_abnormal_disconnect_reason_sanitization_and_bounding() {
+        let sensitive_reason =
+            "channel_data_error: connection dropped with password=SuperSecretPassword123 and token=Bearer test-token-12345";
+        let sanitized = crate::security::redaction::sanitize_error_message(sensitive_reason);
+        assert!(!sanitized.contains("SuperSecretPassword123"));
+        assert!(sanitized.contains("[REDACTED_SECRET]"));
+
+        // Oversized reason is truncated and bounded to MAX_ERROR_MESSAGE_BYTES
+        let oversized = format!("channel_data_error: {}", "A".repeat(2048));
+        let bounded = crate::security::redaction::sanitize_error_message(&oversized);
+        assert!(bounded.len() <= crate::security::redaction::MAX_ERROR_MESSAGE_BYTES + 32);
+        assert!(bounded.contains("[error truncated]"));
     }
 }

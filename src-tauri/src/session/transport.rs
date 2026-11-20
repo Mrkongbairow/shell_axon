@@ -73,6 +73,7 @@ pub enum TransportError {
 }
 
 /// Outcome of attempting a native SSH connection.
+#[derive(Debug)]
 pub enum ConnectionAttemptOutcome {
     Connected {
         session_id: String,
@@ -96,6 +97,27 @@ pub struct SshClientHandler {
     known_hosts: KnownHostsStore,
     now_utc: i64,
     verification_outcome: Arc<Mutex<Option<HostKeyVerificationResult>>>,
+    pub(crate) keepalive_timeout_signalled: Arc<AtomicBool>,
+}
+
+#[cfg(test)]
+impl SshClientHandler {
+    pub(crate) fn new_test_handler(
+        host: String,
+        port: u16,
+        known_hosts: KnownHostsStore,
+        now_utc: i64,
+        verification_outcome: Arc<Mutex<Option<HostKeyVerificationResult>>>,
+    ) -> Self {
+        Self {
+            host,
+            port,
+            known_hosts,
+            now_utc,
+            verification_outcome,
+            keepalive_timeout_signalled: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 impl russh::client::Handler for SshClientHandler {
@@ -132,6 +154,135 @@ impl russh::client::Handler for SshClientHandler {
             }
         }
     }
+
+    async fn disconnected(
+        &mut self,
+        reason: russh::client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        if let russh::client::DisconnectReason::Error(russh::Error::KeepaliveTimeout) = &reason {
+            self.keepalive_timeout_signalled
+                .store(true, Ordering::SeqCst);
+        }
+        match reason {
+            russh::client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            russh::client::DisconnectReason::Error(e) => Err(e),
+        }
+    }
+}
+
+/// State of the private atomic SFTP channel acquisition gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AtomicSftpGateState {
+    Idle = 0,
+    Opening = 1,
+    Acquired = 2,
+    Indeterminate = 3,
+}
+
+pub(crate) const GATE_IDLE: u8 = 0;
+pub(crate) const GATE_OPENING: u8 = 1;
+pub(crate) const GATE_ACQUIRED: u8 = 2;
+pub(crate) const GATE_INDETERMINATE: u8 = 3;
+
+/// Errors when attempting to transition the atomic SFTP acquisition gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum AtomicGateError {
+    #[error("atomic SFTP acquisition is busy (opening or currently active)")]
+    Busy,
+    #[error("atomic SFTP channel open outcome is indeterminate; reconnect required")]
+    Indeterminate,
+}
+
+/// Shared per-handle gate governing atomic SFTP channel acquisition.
+#[derive(Debug)]
+pub(crate) struct AtomicSftpGate {
+    state: std::sync::atomic::AtomicU8,
+}
+
+impl AtomicSftpGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: std::sync::atomic::AtomicU8::new(GATE_IDLE),
+        }
+    }
+
+    pub(crate) fn state(&self) -> AtomicSftpGateState {
+        match self.state.load(std::sync::atomic::Ordering::SeqCst) {
+            GATE_IDLE => AtomicSftpGateState::Idle,
+            GATE_OPENING => AtomicSftpGateState::Opening,
+            GATE_ACQUIRED => AtomicSftpGateState::Acquired,
+            GATE_INDETERMINATE => AtomicSftpGateState::Indeterminate,
+            _ => AtomicSftpGateState::Indeterminate,
+        }
+    }
+
+    /// Attempts atomic CAS transition from Idle to Opening.
+    pub(crate) fn try_start_opening(&self) -> Result<(), AtomicGateError> {
+        match self.state.compare_exchange(
+            GATE_IDLE,
+            GATE_OPENING,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        ) {
+            Ok(_) => Ok(()),
+            Err(GATE_INDETERMINATE) => Err(AtomicGateError::Indeterminate),
+            Err(_) => Err(AtomicGateError::Busy),
+        }
+    }
+
+    /// Latches the gate permanently into Indeterminate state.
+    pub(crate) fn mark_indeterminate(&self) {
+        self.state
+            .store(GATE_INDETERMINATE, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Releases Opening state back to Idle (e.g. pre-dispatch cancellation or explicit remote refusal).
+    pub(crate) fn release_opening_to_idle(&self) -> Result<(), AtomicGateError> {
+        self.state
+            .compare_exchange(
+                GATE_OPENING,
+                GATE_IDLE,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .map(|_| ())
+            .map_err(|actual| match actual {
+                GATE_INDETERMINATE => AtomicGateError::Indeterminate,
+                _ => AtomicGateError::Busy,
+            })
+    }
+
+    /// Transitions Opening state to Acquired upon successful acquisition.
+    pub(crate) fn mark_acquired(&self) -> Result<(), AtomicGateError> {
+        self.state
+            .compare_exchange(
+                GATE_OPENING,
+                GATE_ACQUIRED,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .map(|_| ())
+            .map_err(|actual| match actual {
+                GATE_INDETERMINATE => AtomicGateError::Indeterminate,
+                _ => AtomicGateError::Busy,
+            })
+    }
+
+    /// Releases Acquired state back to Idle when the acquired bundle is dropped cleanly.
+    pub(crate) fn release_acquired(&self) -> Result<(), AtomicGateError> {
+        self.state
+            .compare_exchange(
+                GATE_ACQUIRED,
+                GATE_IDLE,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .map(|_| ())
+            .map_err(|actual| match actual {
+                GATE_INDETERMINATE => AtomicGateError::Indeterminate,
+                _ => AtomicGateError::Busy,
+            })
+    }
 }
 
 /// Active authenticated SSH session holding a live protocol handle.
@@ -146,12 +297,30 @@ pub struct SshSessionHandle {
     pub generation: u64,
     pub connected_at_utc: i64,
     pub disconnected: Arc<AtomicBool>,
+    pub(crate) atomic_sftp_gate: Arc<AtomicSftpGate>,
+    pub(crate) keepalive_timeout_signalled: Arc<AtomicBool>,
 }
 
 impl SshSessionHandle {
     /// Returns the authoritative endpoint ("host:port") bound at connection creation.
     pub fn endpoint(&self) -> String {
         format!("{}:{}", self.host, self.port)
+    }
+
+    /// Returns a reference to the shared atomic SFTP acquisition gate.
+    pub(crate) fn atomic_sftp_gate(&self) -> &Arc<AtomicSftpGate> {
+        &self.atomic_sftp_gate
+    }
+
+    /// Checks if this session has received a positive keepalive timeout signal.
+    #[allow(dead_code)]
+    pub(crate) fn is_keepalive_timeout_signalled(&self) -> bool {
+        self.keepalive_timeout_signalled.load(Ordering::SeqCst)
+    }
+
+    /// Returns a clone of the positive keepalive timeout signal.
+    pub(crate) fn keepalive_timeout_signal(&self) -> Arc<AtomicBool> {
+        self.keepalive_timeout_signalled.clone()
     }
 
     /// Acquires an asynchronous lock on the underlying russh client handle.
@@ -426,6 +595,11 @@ pub fn compute_public_key_fingerprint(key: &PublicKey) -> String {
     }
 }
 
+enum SshDial {
+    Tcp(tokio::net::TcpStream),
+    Jump(russh::ChannelStream<russh::client::Msg>),
+}
+
 /// Manages native SSH transport connections, real protocol handshakes, and session handles.
 pub struct SshTransportHandler {
     known_hosts: KnownHostsStore,
@@ -433,6 +607,11 @@ pub struct SshTransportHandler {
     config: TransportConfig,
     active_handles: Arc<AsyncMutex<HashMap<String, Arc<SshSessionHandle>>>>,
     session_generations: Arc<AsyncMutex<HashMap<String, u64>>>,
+    /// Target session id -> jump session id. The jump session stays up so the
+    /// direct-tcpip channel carrying the target SSH connection stays open.
+    jump_upstreams: Arc<AsyncMutex<HashMap<String, String>>>,
+    #[cfg(test)]
+    pub(crate) test_agent_connector: Option<crate::session::agent::TestAgentConnector>,
 }
 
 impl SshTransportHandler {
@@ -447,7 +626,19 @@ impl SshTransportHandler {
             config,
             active_handles: Arc::new(AsyncMutex::new(HashMap::new())),
             session_generations: Arc::new(AsyncMutex::new(HashMap::new())),
+            jump_upstreams: Arc::new(AsyncMutex::new(HashMap::new())),
+            #[cfg(test)]
+            test_agent_connector: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_test_agent_connector(
+        mut self,
+        connector: crate::session::agent::TestAgentConnector,
+    ) -> Self {
+        self.test_agent_connector = Some(connector);
+        self
     }
 
     async fn is_cancelled_or_stale(
@@ -511,8 +702,130 @@ impl SshTransportHandler {
         }
 
         // Real native SSH connection path
-        self.connect_real_host(host, session_id, cancel_token, generation, now_utc)
+        self.connect_real_host(
+            host,
+            session_id,
+            cancel_token,
+            generation,
+            now_utc,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Connects `host` through an already described SSH jump host.
+    ///
+    /// The jump host is connected with the normal SSH path, including its own
+    /// host-key check. Its key is never recorded as the target's key. The target
+    /// SSH handshake then runs over a `direct-tcpip` channel and is checked again.
+    pub async fn connect_with_jump(
+        &self,
+        host: &HostProfile,
+        jump: Option<&HostProfile>,
+        session_id: &str,
+        cancel_token: &Arc<AtomicBool>,
+        now_utc: i64,
+    ) -> ConnectionAttemptOutcome {
+        let Some(jump) = jump else {
+            return self.connect(host, session_id, cancel_token, now_utc).await;
+        };
+        if let Err(message) = crate::hosts::jump::validate_jump_choice(host, jump) {
+            return ConnectionAttemptOutcome::Failed {
+                error: TransportError::ProtocolError(message),
+            };
+        }
+        if cancel_token.load(Ordering::SeqCst) {
+            return ConnectionAttemptOutcome::Failed {
+                error: TransportError::Cancelled,
+            };
+        }
+        if host.protocol != HostProtocol::Ssh {
+            return ConnectionAttemptOutcome::Failed {
+                error: TransportError::ProtocolError(format!(
+                    "{} 真实传输尚未接入；当前生产连接仅支持 SSH",
+                    host.protocol.as_str()
+                )),
+            };
+        }
+
+        let jump_session_id = format!("{session_id}#jump");
+        let jump_outcome = self
+            .connect(jump, &jump_session_id, cancel_token, now_utc)
+            .await;
+        match jump_outcome {
+            ConnectionAttemptOutcome::Connected { .. } => {}
+            ConnectionAttemptOutcome::FirstTrustRequired {
+                host: jump_host,
+                port,
+                ..
+            } => {
+                let _ = self.disconnect_session(&jump_session_id).await;
+                return ConnectionAttemptOutcome::Failed {
+                    error: TransportError::ProtocolError(format!(
+                        "跳板机 {jump_host}:{port} 的主机密钥尚未确认。请先直接连接该跳板机并确认指纹，再连接目标。"
+                    )),
+                };
+            }
+            ConnectionAttemptOutcome::Failed { error } => {
+                let _ = self.disconnect_session(&jump_session_id).await;
+                return ConnectionAttemptOutcome::Failed {
+                    error: TransportError::ProtocolError(format!("跳板机连接失败: {error}")),
+                };
+            }
+        }
+
+        let jump_handle = match self.get_session_handle(&jump_session_id).await {
+            Some(handle) => handle,
+            None => {
+                return ConnectionAttemptOutcome::Failed {
+                    error: TransportError::ProtocolError("跳板机会话没有保留下来".to_string()),
+                };
+            }
+        };
+        let channel = match jump_handle
+            .open_direct_tcpip(host.host.trim(), u32::from(host.port), "127.0.0.1", 0)
             .await
+        {
+            Ok(channel) => channel,
+            Err(error) => {
+                let _ = self.disconnect_session(&jump_session_id).await;
+                return ConnectionAttemptOutcome::Failed { error };
+            }
+        };
+
+        let (generation, old_handle) = {
+            let mut gens = self.session_generations.lock().await;
+            let next_gen = gens.get(session_id).copied().unwrap_or(0) + 1;
+            gens.insert(session_id.to_string(), next_gen);
+            let mut handles = self.active_handles.lock().await;
+            (next_gen, handles.remove(session_id))
+        };
+        if let Some(handle) = old_handle {
+            let _ = handle.disconnect().await;
+        }
+
+        let via = format!("{} ({}:{})", jump.name, jump.host, jump.port);
+        let outcome = self
+            .connect_real_host(
+                host,
+                session_id,
+                cancel_token,
+                generation,
+                now_utc,
+                Some(channel.into_stream()),
+                Some(via),
+            )
+            .await;
+        if matches!(outcome, ConnectionAttemptOutcome::Connected { .. }) {
+            self.jump_upstreams
+                .lock()
+                .await
+                .insert(session_id.to_string(), jump_session_id);
+        } else {
+            let _ = self.disconnect_session(&jump_session_id).await;
+        }
+        outcome
     }
 
     fn connect_demo_profile(
@@ -542,6 +855,7 @@ impl SshTransportHandler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn connect_real_host(
         &self,
         host: &HostProfile,
@@ -549,6 +863,8 @@ impl SshTransportHandler {
         cancel_token: &Arc<AtomicBool>,
         generation: u64,
         now_utc: i64,
+        dial_override: Option<russh::ChannelStream<russh::client::Msg>>,
+        via_jump: Option<String>,
     ) -> ConnectionAttemptOutcome {
         // 1. Initial cancellation check
         if self
@@ -667,49 +983,95 @@ impl SshTransportHandler {
                 (None, Some(parsed_key))
             }
             AuthMethod::Agent => {
-                #[cfg(windows)]
-                let agent_available = std::path::Path::new(r"\\.\pipe\openssh-ssh-agent").exists();
                 #[cfg(not(windows))]
-                let agent_available = std::env::var("SSH_AUTH_SOCK").is_ok();
-
-                if !agent_available {
+                {
                     return ConnectionAttemptOutcome::Failed {
                         error: TransportError::UnsupportedAuthMethod(
-                            "当前系统平台未检测到可用的 SSH Agent 守护进程或命名管道 (openssh-ssh-agent)".to_string(),
+                            "SSH Agent 认证当前仅在 Windows 平台受支持 (命名管道 \\\\.\\pipe\\openssh-ssh-agent)".to_string(),
                         ),
                     };
                 }
-
-                // If platform agent is reachable, proceed with precise failure if not integrated
-                return ConnectionAttemptOutcome::Failed {
-                    error: TransportError::UnsupportedAuthMethod(
-                        "SSH Agent 协议在当前构建中未配置直通管道，请使用密码或私钥认证"
-                            .to_string(),
-                    ),
-                };
+                #[cfg(windows)]
+                {
+                    // In Step 2, do NOT open the pipe or contact the agent:
+                    // TOFU and host key verification (Step 5) must precede opening/signing with Agent.
+                    (None, None)
+                }
             }
         };
 
-        // 3. DNS resolution with timeout and cancellation checks
-        if self
-            .is_cancelled_or_stale(session_id, generation, cancel_token)
-            .await
-        {
-            return ConnectionAttemptOutcome::Failed {
-                error: TransportError::Cancelled,
-            };
-        }
-
-        let addr_str = format!("{}:{}", host.host.trim(), host.port);
-        let addrs: Vec<SocketAddr> =
-            match tokio::time::timeout(self.config.timeout, tokio::net::lookup_host(&addr_str))
+        // 3. Reach the target. A jump supplies an already opened direct-tcpip stream.
+        // Direct connections still resolve DNS and open TCP themselves.
+        let dialed = if let Some(stream) = dial_override {
+            SshDial::Jump(stream)
+        } else {
+            if self
+                .is_cancelled_or_stale(session_id, generation, cancel_token)
                 .await
             {
-                Ok(Ok(iter)) => iter.collect(),
-                Ok(Err(_)) => {
-                    return ConnectionAttemptOutcome::Failed {
-                        error: TransportError::DnsResolutionFailed(host.host.clone()),
+                return ConnectionAttemptOutcome::Failed {
+                    error: TransportError::Cancelled,
+                };
+            }
+
+            let addr_str = format!("{}:{}", host.host.trim(), host.port);
+            let addrs: Vec<SocketAddr> =
+                match tokio::time::timeout(self.config.timeout, tokio::net::lookup_host(&addr_str))
+                    .await
+                {
+                    Ok(Ok(iter)) => iter.collect(),
+                    Ok(Err(_)) => {
+                        return ConnectionAttemptOutcome::Failed {
+                            error: TransportError::DnsResolutionFailed(host.host.clone()),
+                        };
+                    }
+                    Err(_) => {
+                        return ConnectionAttemptOutcome::Failed {
+                            error: TransportError::ConnectionTimeout(host.host.clone(), host.port),
+                        };
+                    }
+                };
+
+            if addrs.is_empty() {
+                return ConnectionAttemptOutcome::Failed {
+                    error: TransportError::DnsResolutionFailed(host.host.clone()),
+                };
+            }
+
+            if self
+                .is_cancelled_or_stale(session_id, generation, cancel_token)
+                .await
+            {
+                return ConnectionAttemptOutcome::Failed {
+                    error: TransportError::Cancelled,
+                };
+            }
+
+            let target_addr = addrs[0];
+            let tcp_stream = match tokio::time::timeout(
+                self.config.timeout,
+                tokio::net::TcpStream::connect(&target_addr),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => {
+                    let err = match e.kind() {
+                        std::io::ErrorKind::TimedOut => {
+                            TransportError::ConnectionTimeout(host.host.clone(), host.port)
+                        }
+                        std::io::ErrorKind::ConnectionRefused => TransportError::ConnectionRefused(
+                            host.host.clone(),
+                            host.port,
+                            "连接被远端主机拒绝".to_string(),
+                        ),
+                        _ => TransportError::ConnectionRefused(
+                            host.host.clone(),
+                            host.port,
+                            e.to_string(),
+                        ),
                     };
+                    return ConnectionAttemptOutcome::Failed { error: err };
                 }
                 Err(_) => {
                     return ConnectionAttemptOutcome::Failed {
@@ -717,54 +1079,7 @@ impl SshTransportHandler {
                     };
                 }
             };
-
-        if addrs.is_empty() {
-            return ConnectionAttemptOutcome::Failed {
-                error: TransportError::DnsResolutionFailed(host.host.clone()),
-            };
-        }
-
-        if self
-            .is_cancelled_or_stale(session_id, generation, cancel_token)
-            .await
-        {
-            return ConnectionAttemptOutcome::Failed {
-                error: TransportError::Cancelled,
-            };
-        }
-
-        // 4. Real TCP connection with timeout and cancellation checks
-        let target_addr = addrs[0];
-        let tcp_stream = match tokio::time::timeout(
-            self.config.timeout,
-            tokio::net::TcpStream::connect(&target_addr),
-        )
-        .await
-        {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(e)) => {
-                let err = match e.kind() {
-                    std::io::ErrorKind::TimedOut => {
-                        TransportError::ConnectionTimeout(host.host.clone(), host.port)
-                    }
-                    std::io::ErrorKind::ConnectionRefused => TransportError::ConnectionRefused(
-                        host.host.clone(),
-                        host.port,
-                        "连接被远端主机拒绝".to_string(),
-                    ),
-                    _ => TransportError::ConnectionRefused(
-                        host.host.clone(),
-                        host.port,
-                        e.to_string(),
-                    ),
-                };
-                return ConnectionAttemptOutcome::Failed { error: err };
-            }
-            Err(_) => {
-                return ConnectionAttemptOutcome::Failed {
-                    error: TransportError::ConnectionTimeout(host.host.clone(), host.port),
-                };
-            }
+            SshDial::Tcp(tcp_stream)
         };
 
         if self
@@ -778,23 +1093,28 @@ impl SshTransportHandler {
 
         // 5. Russh client protocol handshake with host-key verification
         let outcome_holder = Arc::new(Mutex::new(None));
+        let keepalive_timeout_signalled = Arc::new(AtomicBool::new(false));
         let handler = SshClientHandler {
             host: host.host.clone(),
             port: host.port,
             known_hosts: self.known_hosts.clone(),
             now_utc,
             verification_outcome: outcome_holder.clone(),
+            keepalive_timeout_signalled: keepalive_timeout_signalled.clone(),
         };
 
-        let client_config = Arc::new(russh::client::Config {
-            inactivity_timeout: Some(Duration::from_secs(300)),
-            ..Default::default()
-        });
+        let client_config = Arc::new(build_russh_client_config());
 
-        let connect_result = tokio::time::timeout(
-            self.config.timeout,
-            russh::client::connect_stream(client_config, tcp_stream, handler),
-        )
+        let connect_result = tokio::time::timeout(self.config.timeout, async move {
+            match dialed {
+                SshDial::Tcp(stream) => {
+                    russh::client::connect_stream(client_config, stream, handler).await
+                }
+                SshDial::Jump(stream) => {
+                    russh::client::connect_stream(client_config, stream, handler).await
+                }
+            }
+        })
         .await;
 
         let mut client_handle = match connect_result {
@@ -916,7 +1236,7 @@ impl SshTransportHandler {
                     };
                 }
             }
-        } else if let Some(ref priv_key) = private_key_opt {
+        } else if let Some(priv_key) = private_key_opt {
             // 0.60.3 起 `authenticate_publickey` 要求 `PrivateKeyWithHashAlg`；
             // 对 RSA 密钥必须显式协商 sha2 哈希（0.45 的 `Arc<KeyPair>` 内部自动完成），
             // 否则会退回已被现代服务端拒绝的 ssh-rsa(SHA-1)。非 RSA 密钥忽略该参数。
@@ -926,7 +1246,7 @@ impl SshTransportHandler {
                 .ok()
                 .flatten()
                 .flatten();
-            let key = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(priv_key.clone()), hash_alg);
+            let key = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(priv_key), hash_alg);
             match client_handle
                 .authenticate_publickey(&host.username, key)
                 .await
@@ -940,6 +1260,341 @@ impl SshTransportHandler {
                         },
                     };
                 }
+            }
+        } else if host.auth_method == AuthMethod::Agent {
+            // 1. Establish single Agent-phase deadline after trusted SSH handshake
+            let agent_deadline = tokio::time::Instant::now() + self.config.timeout;
+
+            if self
+                .is_cancelled_or_stale(session_id, generation, cancel_token)
+                .await
+            {
+                let _ = client_handle
+                    .disconnect(russh::Disconnect::ByApplication, "Cancelled", "en")
+                    .await;
+                return ConnectionAttemptOutcome::Failed {
+                    error: TransportError::Cancelled,
+                };
+            }
+
+            // 2. Prepare agent keys (connect agent + request identities under deadline & cancellation)
+            let (mut agent_signer, ordinary_keys) = match crate::session::agent::prepare_agent_keys(
+                agent_deadline,
+                cancel_token,
+                &self.session_generations,
+                session_id,
+                generation,
+                #[cfg(test)]
+                self.test_agent_connector.as_ref(),
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(error) => {
+                    let _ = client_handle
+                        .disconnect(
+                            russh::Disconnect::ByApplication,
+                            "Agent prepare failed",
+                            "en",
+                        )
+                        .await;
+                    return ConnectionAttemptOutcome::Failed { error };
+                }
+            };
+
+            if self
+                .is_cancelled_or_stale(session_id, generation, cancel_token)
+                .await
+            {
+                let _ = client_handle
+                    .disconnect(russh::Disconnect::ByApplication, "Cancelled", "en")
+                    .await;
+                return ConnectionAttemptOutcome::Failed {
+                    error: TransportError::Cancelled,
+                };
+            }
+
+            // 3. Explicit RSA Decision
+            let has_rsa = ordinary_keys
+                .iter()
+                .any(|(k, _)| matches!(k.algorithm(), russh::keys::ssh_key::Algorithm::Rsa { .. }));
+
+            enum RsaNegotiationOutcome {
+                Supported(russh::keys::ssh_key::HashAlg),
+                LegacyOnly,
+                NegotiationError(String),
+                ExtensionAbsentProbeSha256,
+            }
+
+            let rsa_outcome = if has_rsa {
+                let rsa_negotiation_fut = client_handle.best_supported_rsa_hash();
+                let rsa_res = tokio::select! {
+                    res = rsa_negotiation_fut => res,
+                    abort = crate::session::agent::watch_cancel_or_stale_or_deadline(
+                        cancel_token,
+                        &self.session_generations,
+                        session_id,
+                        generation,
+                        agent_deadline,
+                    ) => {
+                        let _ = client_handle
+                            .disconnect(russh::Disconnect::ByApplication, "Abort", "en")
+                            .await;
+                        match abort {
+                            crate::session::agent::AbortReason::Cancelled
+                            | crate::session::agent::AbortReason::StaleGeneration => {
+                                return ConnectionAttemptOutcome::Failed {
+                                    error: TransportError::Cancelled,
+                                };
+                            }
+                            crate::session::agent::AbortReason::DeadlineExceeded => {
+                                return ConnectionAttemptOutcome::Failed {
+                                    error: TransportError::AuthenticationFailed {
+                                        method: "agent".to_string(),
+                                        detail: "SSH Agent RSA 算法协商超时".to_string(),
+                                    },
+                                };
+                            }
+                        }
+                    }
+                };
+
+                match rsa_res {
+                    Ok(Some(Some(hash_alg))) => RsaNegotiationOutcome::Supported(hash_alg),
+                    Ok(Some(None)) => RsaNegotiationOutcome::LegacyOnly,
+                    Ok(None) => RsaNegotiationOutcome::ExtensionAbsentProbeSha256,
+                    Err(e) => RsaNegotiationOutcome::NegotiationError(e.to_string()),
+                }
+            } else {
+                RsaNegotiationOutcome::ExtensionAbsentProbeSha256
+            };
+
+            let mut agent_auth_success = false;
+            let mut rejected_keys = 0usize;
+            let mut skipped_rsa_count = 0usize;
+            let mut last_rsa_rejection_reason: Option<String> = None;
+
+            let total_to_attempt = ordinary_keys
+                .len()
+                .min(crate::session::agent::MAX_AGENT_IDENTITIES_ATTEMPT);
+
+            for (idx, (key, comment)) in
+                ordinary_keys.into_iter().take(total_to_attempt).enumerate()
+            {
+                if self
+                    .is_cancelled_or_stale(session_id, generation, cancel_token)
+                    .await
+                {
+                    let _ = client_handle
+                        .disconnect(russh::Disconnect::ByApplication, "Cancelled", "en")
+                        .await;
+                    return ConnectionAttemptOutcome::Failed {
+                        error: TransportError::Cancelled,
+                    };
+                }
+
+                if tokio::time::Instant::now() >= agent_deadline {
+                    let _ = client_handle
+                        .disconnect(russh::Disconnect::ByApplication, "Timeout", "en")
+                        .await;
+                    return ConnectionAttemptOutcome::Failed {
+                        error: TransportError::AuthenticationFailed {
+                            method: "agent".to_string(),
+                            detail: format!(
+                                "SSH Agent 认证阶段超时 (身份 [{}/{}] {})",
+                                idx + 1,
+                                total_to_attempt,
+                                comment
+                            ),
+                        },
+                    };
+                }
+
+                let is_rsa = matches!(key.algorithm(), russh::keys::ssh_key::Algorithm::Rsa { .. });
+
+                let hash_alg = if is_rsa {
+                    match &rsa_outcome {
+                        RsaNegotiationOutcome::Supported(alg) => Some(*alg),
+                        RsaNegotiationOutcome::ExtensionAbsentProbeSha256 => {
+                            Some(russh::keys::ssh_key::HashAlg::Sha256)
+                        }
+                        RsaNegotiationOutcome::LegacyOnly => {
+                            skipped_rsa_count += 1;
+                            last_rsa_rejection_reason = Some(
+                                "远端服务器仅支持已被废弃的 SHA-1 RSA 算法 (ssh-rsa)，拒绝使用不安全的 SHA-1 进行 Agent 签名".to_string(),
+                            );
+                            continue;
+                        }
+                        RsaNegotiationOutcome::NegotiationError(err) => {
+                            skipped_rsa_count += 1;
+                            last_rsa_rejection_reason =
+                                Some(format!("RSA 签名算法协商失败: {}", err));
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let auth_fut = client_handle.authenticate_publickey_with(
+                    &host.username,
+                    key,
+                    hash_alg,
+                    &mut agent_signer,
+                );
+
+                let auth_res = tokio::select! {
+                    res = auth_fut => res,
+                    abort = crate::session::agent::watch_cancel_or_stale_or_deadline(
+                        cancel_token,
+                        &self.session_generations,
+                        session_id,
+                        generation,
+                        agent_deadline,
+                    ) => {
+                        let _ = client_handle
+                            .disconnect(russh::Disconnect::ByApplication, "Abort", "en")
+                            .await;
+                        match abort {
+                            crate::session::agent::AbortReason::Cancelled
+                            | crate::session::agent::AbortReason::StaleGeneration => {
+                                return ConnectionAttemptOutcome::Failed {
+                                    error: TransportError::Cancelled,
+                                };
+                            }
+                            crate::session::agent::AbortReason::DeadlineExceeded => {
+                                return ConnectionAttemptOutcome::Failed {
+                                    error: TransportError::AuthenticationFailed {
+                                        method: "agent".to_string(),
+                                        detail: format!(
+                                            "SSH Agent 签名认证超时 (身份 [{}/{}] {})",
+                                            idx + 1,
+                                            total_to_attempt,
+                                            comment
+                                        ),
+                                    },
+                                };
+                            }
+                        }
+                    }
+                };
+
+                if self
+                    .is_cancelled_or_stale(session_id, generation, cancel_token)
+                    .await
+                {
+                    let _ = client_handle
+                        .disconnect(russh::Disconnect::ByApplication, "Cancelled", "en")
+                        .await;
+                    return ConnectionAttemptOutcome::Failed {
+                        error: TransportError::Cancelled,
+                    };
+                }
+
+                match auth_res {
+                    Ok(russh::client::AuthResult::Success) => {
+                        agent_auth_success = true;
+                        break;
+                    }
+                    Ok(russh::client::AuthResult::Failure { .. }) => {
+                        rejected_keys += 1;
+                    }
+                    Err(russh::AgentAuthError::Key(russh::keys::Error::AgentFailure)) => {
+                        if self
+                            .is_cancelled_or_stale(session_id, generation, cancel_token)
+                            .await
+                        {
+                            let _ = client_handle
+                                .disconnect(russh::Disconnect::ByApplication, "Cancelled", "en")
+                                .await;
+                            return ConnectionAttemptOutcome::Failed {
+                                error: TransportError::Cancelled,
+                            };
+                        }
+                        let _ = client_handle
+                            .disconnect(russh::Disconnect::ByApplication, "Agent failure", "en")
+                            .await;
+                        return ConnectionAttemptOutcome::Failed {
+                            error: TransportError::AuthenticationFailed {
+                                method: "agent".to_string(),
+                                detail: format!(
+                                    "SSH Agent 拒绝为公钥签名 (身份 [{}/{}] {})",
+                                    idx + 1,
+                                    total_to_attempt,
+                                    comment
+                                ),
+                            },
+                        };
+                    }
+                    Err(russh::AgentAuthError::Key(russh::keys::Error::AgentProtocolError)) => {
+                        let _ = client_handle
+                            .disconnect(russh::Disconnect::ByApplication, "Protocol error", "en")
+                            .await;
+                        return ConnectionAttemptOutcome::Failed {
+                            error: TransportError::ProtocolError(
+                                "SSH Agent 签名响应协议格式错误或数据帧异常".to_string(),
+                            ),
+                        };
+                    }
+                    Err(e) => {
+                        if self
+                            .is_cancelled_or_stale(session_id, generation, cancel_token)
+                            .await
+                        {
+                            let _ = client_handle
+                                .disconnect(russh::Disconnect::ByApplication, "Cancelled", "en")
+                                .await;
+                            return ConnectionAttemptOutcome::Failed {
+                                error: TransportError::Cancelled,
+                            };
+                        }
+                        let _ = client_handle
+                            .disconnect(russh::Disconnect::ByApplication, "Auth error", "en")
+                            .await;
+                        return ConnectionAttemptOutcome::Failed {
+                            error: TransportError::AuthenticationFailed {
+                                method: "agent".to_string(),
+                                detail: format!("SSH Agent 签名阶段发生协议错误: {}", e),
+                            },
+                        };
+                    }
+                }
+            }
+
+            if agent_auth_success {
+                russh::client::AuthResult::Success
+            } else {
+                let _ = client_handle
+                    .disconnect(
+                        russh::Disconnect::ByApplication,
+                        "All keys rejected or skipped",
+                        "en",
+                    )
+                    .await;
+
+                let detail = if skipped_rsa_count > 0 && rejected_keys == 0 {
+                    last_rsa_rejection_reason.unwrap_or_else(|| {
+                        "SSH Agent 中的 RSA 身份不被远端服务器支持 (拒绝使用不安全的 SHA-1)"
+                            .to_string()
+                    })
+                } else {
+                    format!(
+                        "远端服务器拒绝了 SSH Agent 提供的所有公钥身份认证 (共尝试 {} 个公钥{})",
+                        rejected_keys,
+                        if skipped_rsa_count > 0 {
+                            format!("，跳过 {} 个不受支持的 RSA 密钥", skipped_rsa_count)
+                        } else {
+                            String::new()
+                        }
+                    )
+                };
+
+                return ConnectionAttemptOutcome::Failed {
+                    error: TransportError::AuthenticationFailed {
+                        method: "agent".to_string(),
+                        detail,
+                    },
+                };
             }
         } else {
             russh::client::AuthResult::Failure {
@@ -986,6 +1641,8 @@ impl SshTransportHandler {
             generation,
             connected_at_utc: now_utc,
             disconnected,
+            atomic_sftp_gate: Arc::new(AtomicSftpGate::new()),
+            keepalive_timeout_signalled,
         });
 
         {
@@ -1022,6 +1679,13 @@ impl SshTransportHandler {
             ),
             timestamp_utc: now_utc,
         });
+        if let Some(via) = via_jump.as_ref() {
+            lines.push(TerminalLine {
+                line_type: TerminalLineType::System,
+                content: format!("经由跳板机 {via} 的 direct-tcpip 转发；目标主机密钥单独校验"),
+                timestamp_utc: now_utc,
+            });
+        }
 
         ConnectionAttemptOutcome::Connected {
             session_id: session_id.to_string(),
@@ -1041,24 +1705,31 @@ impl SshTransportHandler {
         gens.get(session_id).copied().unwrap_or(0)
     }
 
-    /// Explicitly disconnects an active session handle and closes transport.
-    pub async fn disconnect_session(&self, session_id: &str) -> Result<bool, String> {
-        // Invalidate generation and remove handle atomically under lock
+    /// Drops one session handle without following a jump upstream.
+    async fn disconnect_retained(&self, session_id: &str) -> bool {
         let handle_opt = {
             let mut gens = self.session_generations.lock().await;
             let next_gen = gens.get(session_id).copied().unwrap_or(0) + 1;
             gens.insert(session_id.to_string(), next_gen);
-
             let mut lock = self.active_handles.lock().await;
             lock.remove(session_id)
         };
-
         if let Some(handle) = handle_opt {
             let _ = handle.disconnect().await;
-            Ok(true)
+            true
         } else {
-            Ok(false)
+            false
         }
+    }
+
+    /// Explicitly disconnects an active session handle and closes transport.
+    pub async fn disconnect_session(&self, session_id: &str) -> Result<bool, String> {
+        let removed = self.disconnect_retained(session_id).await;
+        let jump_id = self.jump_upstreams.lock().await.remove(session_id);
+        if let Some(jump_id) = jump_id {
+            let _ = self.disconnect_retained(&jump_id).await;
+        }
+        Ok(removed)
     }
 
     /// Disconnects only if the handle's generation matches the requested generation,
@@ -1089,18 +1760,126 @@ impl SshTransportHandler {
 
         if let Some(handle) = handle_opt {
             let _ = handle.disconnect().await;
+            let jump_id = self.jump_upstreams.lock().await.remove(session_id);
+            if let Some(jump_id) = jump_id {
+                let _ = self.disconnect_retained(&jump_id).await;
+            }
             Ok(true)
         } else {
             Ok(false)
         }
     }
+
+    #[cfg(test)]
+    pub(crate) async fn insert_test_session_handle(
+        &self,
+        session_id: &str,
+        generation: u64,
+        handle: Arc<SshSessionHandle>,
+    ) {
+        let mut gens = self.session_generations.lock().await;
+        gens.insert(session_id.to_string(), generation);
+        let mut handles = self.active_handles.lock().await;
+        handles.insert(session_id.to_string(), handle);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn lock_active_handles_for_test(
+        &self,
+    ) -> tokio::sync::MutexGuard<'_, std::collections::HashMap<String, Arc<SshSessionHandle>>> {
+        self.active_handles.lock().await
+    }
+}
+
+/// Constructs the production russh client configuration with keepalive probes
+/// to prevent silent 300-second idle disconnects while bounding dead-peer detection.
+fn build_russh_client_config() -> russh::client::Config {
+    russh::client::Config {
+        inactivity_timeout: Some(Duration::from_secs(300)),
+        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_max: 3,
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]
+mod idle_liveness_tests;
+
+#[cfg(test)]
+mod disconnect_cause_tests;
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+impl SshSessionHandle {
+    pub(crate) fn new_test_handle(
+        session_id: String,
+        host_id: String,
+        host: String,
+        port: u16,
+        client_handle: Arc<AsyncMutex<russh::client::Handle<SshClientHandler>>>,
+        cancel_token: Arc<AtomicBool>,
+        generation: u64,
+        connected_at_utc: i64,
+        disconnected: Arc<AtomicBool>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            session_id,
+            host_id,
+            host,
+            port,
+            client_handle,
+            cancel_token,
+            generation,
+            connected_at_utc,
+            disconnected,
+            atomic_sftp_gate: Arc::new(AtomicSftpGate::new()),
+            keepalive_timeout_signalled: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub(crate) fn new_test_handle_with_cause(
+        session_id: String,
+        host_id: String,
+        host: String,
+        port: u16,
+        client_handle: Arc<AsyncMutex<russh::client::Handle<SshClientHandler>>>,
+        cancel_token: Arc<AtomicBool>,
+        generation: u64,
+        connected_at_utc: i64,
+        disconnected: Arc<AtomicBool>,
+        keepalive_timeout_signalled: Arc<AtomicBool>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            session_id,
+            host_id,
+            host,
+            port,
+            client_handle,
+            cancel_token,
+            generation,
+            connected_at_utc,
+            disconnected,
+            atomic_sftp_gate: Arc::new(AtomicSftpGate::new()),
+            keepalive_timeout_signalled,
+        })
+    }
+}
+
+#[cfg(test)]
+mod jump_positive_tests;
+
+#[cfg(test)]
 pub mod tests {
+    #![allow(
+        clippy::field_reassign_with_default,
+        clippy::too_many_arguments,
+        clippy::type_complexity
+    )]
+
     use super::*;
     use crate::hosts::model::HostProtocol;
     use crate::settings::secrets::InMemorySecretStore;
+    use std::sync::atomic::AtomicUsize;
 
     #[derive(Clone, Debug)]
     pub struct TestExecResponse {
@@ -1128,6 +1907,10 @@ pub mod tests {
         pub input_bytes: Arc<Mutex<Vec<Vec<u8>>>>,
         pub executed_commands: Arc<Mutex<Vec<String>>>,
         pub exec_responder: Option<TestExecResponder>,
+        pub pubkey_validator: Option<Arc<dyn Fn(&PublicKey) -> bool + Send + Sync>>,
+        pub auth_reached: Option<Arc<tokio::sync::Notify>>,
+        pub auth_pause: Option<Arc<tokio::sync::Notify>>,
+        pub auth_delay: Option<Duration>,
     }
 
     impl russh::server::Handler for TestServerHandler {
@@ -1151,9 +1934,29 @@ pub mod tests {
         async fn auth_publickey(
             &mut self,
             _user: &str,
-            _public_key: &PublicKey,
+            public_key: &PublicKey,
         ) -> Result<russh::server::Auth, Self::Error> {
-            Ok(russh::server::Auth::Accept)
+            if let Some(ref reached) = self.auth_reached {
+                reached.notify_one();
+            }
+            if let Some(ref pause) = self.auth_pause {
+                pause.notified().await;
+            }
+            if let Some(delay) = self.auth_delay {
+                tokio::time::sleep(delay).await;
+            }
+            if let Some(ref validator) = self.pubkey_validator {
+                if validator(public_key) {
+                    Ok(russh::server::Auth::Accept)
+                } else {
+                    Ok(russh::server::Auth::Reject {
+                        proceed_with_methods: None,
+                        partial_success: false,
+                    })
+                }
+            } else {
+                Ok(russh::server::Auth::Accept)
+            }
         }
 
         async fn channel_open_session(
@@ -1169,7 +1972,7 @@ pub mod tests {
         /// the client could only be shown to open a channel, not to carry bytes.
         async fn channel_open_direct_tcpip(
             &mut self,
-            mut channel: russh::Channel<russh::server::Msg>,
+            channel: russh::Channel<russh::server::Msg>,
             host_to_connect: &str,
             port_to_connect: u32,
             _originator_address: &str,
@@ -1177,51 +1980,19 @@ pub mod tests {
             _session: &mut russh::server::Session,
         ) -> Result<bool, Self::Error> {
             let target = format!("{host_to_connect}:{port_to_connect}");
-            let stream = match tokio::net::TcpStream::connect(&target).await {
-                Ok(s) => s,
-                Err(_) => return Ok(false),
-            };
-
-            let mut stream = stream;
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 16 * 1024];
-                loop {
-                    tokio::select! {
-                        msg = channel.wait() => {
-                            match msg {
-                                Some(russh::ChannelMsg::Data { data }) => {
-                                    use tokio::io::AsyncWriteExt;
-                                    if stream.write_all(&data).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                Some(russh::ChannelMsg::Eof) | None => break,
-                                _ => {}
-                            }
-                        }
-                        read = async {
-                            use tokio::io::AsyncReadExt;
-                            let n = stream.read(&mut buf).await;
-                            (n, buf.clone())
-                        } => {
-                            let (n, data) = read;
-                            match n {
-                                Ok(0) => {
-                                    let _ = channel.eof().await;
-                                    break;
-                                }
-                                Ok(n) => {
-                                    if channel.data(&data[..n]).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
+                tokio::task::yield_now().await;
+                let mut stream = match tokio::net::TcpStream::connect(&target).await {
+                    Ok(stream) => stream,
+                    Err(_) => {
+                        let _ = channel.eof().await;
+                        return;
                     }
-                }
+                };
+                let _ = stream.set_nodelay(true);
+                let mut channel = channel.into_stream();
+                let _ = tokio::io::copy_bidirectional(&mut channel, &mut stream).await;
             });
-
             Ok(true)
         }
 
@@ -1374,6 +2145,10 @@ pub mod tests {
                                 input_bytes: in_clone.clone(),
                                 executed_commands: exec_clone.clone(),
                                 exec_responder: resp_clone.clone(),
+                                pubkey_validator: None,
+                                auth_pause: None,
+                                auth_reached: None,
+                                auth_delay: None,
                             };
                             tokio::spawn(async move {
                                 // 0.60.3: `run_stream` 返回 `RunningSession`（实现 `Future`），
@@ -1406,6 +2181,216 @@ pub mod tests {
     ) -> (u16, PublicKey, tokio::sync::oneshot::Sender<()>) {
         let (port, pubkey, _, _, tx) = start_test_ssh_server_with_trackers(password).await;
         (port, pubkey, tx)
+    }
+
+    pub async fn start_test_ssh_server_with_pubkey_validator(
+        password: &str,
+        pubkey_validator: Arc<dyn Fn(&PublicKey) -> bool + Send + Sync>,
+    ) -> (u16, PublicKey, tokio::sync::oneshot::Sender<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mut rng = ssh_key::rand_core::OsRng;
+        let sk_priv = ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).unwrap();
+        let openssh_str = sk_priv.to_openssh(ssh_key::LineEnding::LF).unwrap();
+        let keypair = russh::keys::decode_secret_key(openssh_str.as_str(), None).unwrap();
+        let public_key = keypair.public_key().clone();
+
+        let server_config = russh::server::Config {
+            auth_rejection_time: Duration::from_millis(10),
+            keys: vec![keypair],
+            ..Default::default()
+        };
+        let config = Arc::new(server_config);
+        let expected_password = password.to_string();
+        let window_changes = Arc::new(Mutex::new(Vec::new()));
+        let input_bytes = Arc::new(Mutex::new(Vec::new()));
+        let executed_commands = Arc::new(Mutex::new(Vec::new()));
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
+
+        let wc_clone = window_changes.clone();
+        let in_clone = input_bytes.clone();
+        let exec_clone = executed_commands.clone();
+        let validator_clone = pubkey_validator.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    res = listener.accept() => {
+                        if let Ok((stream, _)) = res {
+                            let cfg = config.clone();
+                            let handler = TestServerHandler {
+                                expected_password: expected_password.clone(),
+                                window_changes: wc_clone.clone(),
+                                input_bytes: in_clone.clone(),
+                                executed_commands: exec_clone.clone(),
+                                exec_responder: None,
+                                pubkey_validator: Some(validator_clone.clone()),
+                                auth_pause: None,
+                                auth_reached: None,
+                                auth_delay: None,
+                            };
+                            tokio::spawn(async move {
+                                if let Ok(session) =
+                                    russh::server::run_stream(cfg, stream, handler).await
+                                {
+                                    let _ = session.await;
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
+        (port, public_key, shutdown_tx)
+    }
+
+    /// Owned mock SSH server fixture with full task tracking and guaranteed stop completion.
+    #[derive(Clone)]
+    pub struct OwnedMockSshServer {
+        pub port: u16,
+        pub public_key: PublicKey,
+        shutdown_tx: tokio::sync::broadcast::Sender<()>,
+        server_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+        session_tasks: Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+        session_handles: Arc<tokio::sync::Mutex<Vec<russh::server::Handle>>>,
+    }
+
+    impl OwnedMockSshServer {
+        pub async fn start(
+            password: &str,
+            pubkey_validator: Option<Arc<dyn Fn(&PublicKey) -> bool + Send + Sync>>,
+            preferred_keys: Option<&'static [russh::keys::ssh_key::Algorithm]>,
+            auth_pause: Option<Arc<tokio::sync::Notify>>,
+        ) -> Self {
+            Self::start_custom(
+                password,
+                pubkey_validator,
+                preferred_keys,
+                None,
+                auth_pause,
+                None,
+            )
+            .await
+        }
+
+        pub async fn start_custom(
+            password: &str,
+            pubkey_validator: Option<Arc<dyn Fn(&PublicKey) -> bool + Send + Sync>>,
+            preferred_keys: Option<&'static [russh::keys::ssh_key::Algorithm]>,
+            auth_reached: Option<Arc<tokio::sync::Notify>>,
+            auth_pause: Option<Arc<tokio::sync::Notify>>,
+            auth_delay: Option<Duration>,
+        ) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+
+            let mut rng = ssh_key::rand_core::OsRng;
+            let sk_priv =
+                ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).unwrap();
+            let openssh_str = sk_priv.to_openssh(ssh_key::LineEnding::LF).unwrap();
+            let keypair = russh::keys::decode_secret_key(openssh_str.as_str(), None).unwrap();
+            let public_key = keypair.public_key().clone();
+
+            let mut server_config = russh::server::Config {
+                auth_rejection_time: Duration::from_millis(10),
+                keys: vec![keypair],
+                ..Default::default()
+            };
+            if let Some(pref) = preferred_keys {
+                server_config.preferred.key = std::borrow::Cow::Borrowed(pref);
+            }
+            let config = Arc::new(server_config);
+            let expected_password = password.to_string();
+            let window_changes = Arc::new(Mutex::new(Vec::new()));
+            let input_bytes = Arc::new(Mutex::new(Vec::new()));
+            let executed_commands = Arc::new(Mutex::new(Vec::new()));
+
+            let (shutdown_tx, _) = tokio::sync::broadcast::channel(1);
+            let session_tasks = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let session_handles = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+            let mut shutdown_rx = shutdown_tx.subscribe();
+            let session_tasks_clone = session_tasks.clone();
+            let session_handles_clone = session_handles.clone();
+
+            let server_task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.recv() => break,
+                        res = listener.accept() => {
+                            if let Ok((stream, _)) = res {
+                                let cfg = config.clone();
+                                let handler = TestServerHandler {
+                                    expected_password: expected_password.clone(),
+                                    window_changes: window_changes.clone(),
+                                    input_bytes: input_bytes.clone(),
+                                    executed_commands: executed_commands.clone(),
+                                    exec_responder: None,
+                                    pubkey_validator: pubkey_validator.clone(),
+                                    auth_reached: auth_reached.clone(),
+                                    auth_pause: auth_pause.clone(),
+                                    auth_delay,
+                                };
+                                let handles_clone = session_handles_clone.clone();
+                                let session_handle = tokio::spawn(async move {
+                                    if let Ok(session) = russh::server::run_stream(cfg, stream, handler).await {
+                                        handles_clone.lock().await.push(session.handle());
+                                        let _ = session.await;
+                                    }
+                                });
+                                session_tasks_clone.lock().await.push(session_handle);
+                            }
+                        }
+                    }
+                }
+            });
+
+            Self {
+                port,
+                public_key,
+                shutdown_tx,
+                server_task: Arc::new(tokio::sync::Mutex::new(Some(server_task))),
+                session_tasks,
+                session_handles,
+            }
+        }
+
+        pub async fn disconnect_sessions(&self) {
+            let mut handles = self.session_handles.lock().await;
+            for h in handles.drain(..) {
+                let _ = h
+                    .disconnect(
+                        russh::Disconnect::ByApplication,
+                        "Server terminated session".to_string(),
+                        "en".to_string(),
+                    )
+                    .await;
+            }
+        }
+
+        pub async fn abort_sessions(&self) {
+            let mut sessions = self.session_tasks.lock().await;
+            for s in sessions.drain(..) {
+                s.abort();
+                let _ = s.await;
+            }
+        }
+
+        pub async fn stop(&self) {
+            let _ = self.shutdown_tx.send(());
+            let task = self.server_task.lock().await.take();
+            if let Some(h) = task {
+                h.abort();
+                let _ = h.await;
+            }
+            let mut sessions = self.session_tasks.lock().await;
+            for s in sessions.drain(..) {
+                s.abort();
+                let _ = s.await;
+            }
+        }
     }
 
     #[tokio::test]
@@ -1615,6 +2600,78 @@ pub mod tests {
             },
             _ => panic!("Expected connection failure"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_jump_host_does_not_connect_before_its_own_key_is_trusted() {
+        let (jump_port, _jump_key, _jump_shutdown) = start_test_ssh_server("JumpPassword!").await;
+        let (target_port, _target_key, _target_shutdown) =
+            start_test_ssh_server("TargetPassword!").await;
+        let known_hosts = KnownHostsStore::new(None);
+        let secrets = Arc::new(InMemorySecretStore::new());
+        secrets
+            .set_secret(&host_password_key("jump"), "JumpPassword!")
+            .unwrap();
+        secrets
+            .set_secret(&host_password_key("target"), "TargetPassword!")
+            .unwrap();
+        let handler = SshTransportHandler::new(
+            known_hosts.clone(),
+            secrets,
+            TransportConfig {
+                timeout: Duration::from_secs(5),
+                retry_attempts: 1,
+            },
+        );
+        let jump = HostProfile {
+            id: "jump".to_string(),
+            name: "bastion".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: jump_port,
+            protocol: HostProtocol::Ssh,
+            username: "testuser".to_string(),
+            auth_method: AuthMethod::Password,
+            key_path: None,
+            group: "未分组".to_string(),
+            os: "Linux".to_string(),
+            notes: String::new(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+        let target = HostProfile {
+            id: "target".to_string(),
+            name: "web".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: target_port,
+            protocol: HostProtocol::Ssh,
+            username: "testuser".to_string(),
+            auth_method: AuthMethod::Password,
+            key_path: None,
+            group: "未分组".to_string(),
+            os: "Linux".to_string(),
+            notes: String::new(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let untrusted = handler
+            .connect_with_jump(&target, Some(&jump), "sess-via", &cancel, 10)
+            .await;
+        match untrusted {
+            ConnectionAttemptOutcome::Failed { error } => {
+                let text = error.to_string();
+                assert!(text.contains("主机密钥尚未确认"), "{text}");
+            }
+            other => panic!("untrusted jump must fail closed, got {other:?}"),
+        }
+        assert!(handler.get_session_handle("sess-via").await.is_none());
+        assert!(handler.get_session_handle("sess-via#jump").await.is_none());
     }
 
     #[tokio::test]
@@ -2464,5 +3521,2208 @@ pub mod tests {
             )
             .await;
         assert!(matches!(res, Err(SshExecError::Timeout(_))));
+    }
+
+    // =========================================================================
+    // Windows OpenSSH Agent Native Auth Regressions & KeyFile Positive
+    // =========================================================================
+
+    fn generate_test_agent_key() -> (Arc<russh::keys::ssh_key::PrivateKey>, PublicKey) {
+        let mut rng = ssh_key::rand_core::OsRng;
+        let sk_priv = ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).unwrap();
+        let openssh_str = sk_priv.to_openssh(ssh_key::LineEnding::LF).unwrap();
+        let keypair = russh::keys::decode_secret_key(openssh_str.as_str(), None).unwrap();
+        let pubkey = keypair.public_key().clone();
+        (Arc::new(keypair), pubkey)
+    }
+
+    const SYNTHETIC_PUBLIC_RSA_TEST_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\n\
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABFwAAAAdzc2gtcn\n\
+NhAAAAAwEAAQAAAQEAyC1p6kWYomHnVdRgqqiNjKXV4yiiozI/rf/4sAekwfFDyEIyja3T\n\
+QpUdn8FjvuuVvj8U5ZFcaQQ+YKQGYP2z0Paqm6wY0hu3YE6MGaEgUyc8p3r8zMnsP92RQl\n\
+xi8W7ngZYpZKdny6rKb8bRA1wHVgA6JtSySjb/MWz5pnAzWTiZSPMpPPaIjwKrOgtLuTXp\n\
+RdKKKlnxW3rKy4z38EroRgNtgo/b2D1N5vRwKEyJVwaXnk7WLYn5qnWN9h7x/RexbiaLCj\n\
+vTXgCA8s8bham/hiHFYb+5ZmbPlfm4rAWU5ZIYptAKsWIx3rfFsMtfegzBbdKiDPFLFwPp\n\
+u+MHUDRzlwAAA9ip88vWqfPL1gAAAAdzc2gtcnNhAAABAQDILWnqRZiiYedV1GCqqI2Mpd\n\
+XjKKKjMj+t//iwB6TB8UPIQjKNrdNClR2fwWO+65W+PxTlkVxpBD5gpAZg/bPQ9qqbrBjS\n\
+G7dgTowZoSBTJzynevzMyew/3ZFCXGLxbueBlilkp2fLqspvxtEDXAdWADom1LJKNv8xbP\n\
+mmcDNZOJlI8yk89oiPAqs6C0u5NelF0ooqWfFbesrLjPfwSuhGA22Cj9vYPU3m9HAoTIlX\n\
+BpeeTtYtifmqdY32HvH9F7FuJosKO9NeAIDyzxuFqb+GIcVhv7lmZs+V+bisBZTlkhim0A\n\
+qxYjHet8Wwy196DMFt0qIM8UsXA+m74wdQNHOXAAAAAwEAAQAAAQB8MuEiP6giKAh2Ulzf\n\
+xdB9UW9Rj6bJBqZH+Sd9YGCzDFR37cqb6RvIlehZdI3EqTqxXUZD4Vqqtb1WDK8AgqiMoF\n\
+7eU3ra8eNm15VJWZVKwm95om8zSJ1SStCTkeq5zYvJ9Tcdglh+HyuXCo4oPXM3wtBRw2oT\n\
+begL7IdA4yCY29H0Mu3GvJ/rdXujPTCKudXg9vWu7AIAOvhNoxRGo7P5aD+Ca/2T1Lwx8W\n\
+GBcZKUjBIQ7GqguGUzPshNToAXvhTh52gBNMBqbQbntjXhvtJ6USw5+CSisglvUQo56Ghk\n\
+IUCHxhswWAPRbZltl/rg1RqCSY51AeL3WjxgpaeIMNmxAAAAgBpMjppPxuwriK7KlgroV5\n\
+WInelCzj99Sg7rcdcPtn5cvoGKsm+f3I7tMWmETlsJM2Fja7oLSXySxRzQJd6o3zlwmlEE\n\
+9y1Ux82iIgN2TONHcIlY6BehQ/uxGEwwf0yEZJZsfBaVgVOrCinv+/XF1FXQcUOXLDBDtf\n\
+vPo2d8t968AAAAgQDrAPkcLQabCEyAkZLBO5OnlzbkwBP0o0oiOOfpb8hiK6iLLLdrdSTV\n\
+nef/cmUkt7Z3R1JpNeTcpZVWJ6sYm2MclwVr6kNWz9UUK/XKQjWntratt+LRtX/hKvxylW\n\
+5VLFEe64FgoXE2thC+5rta4vaxS0lGWTE/8eejS4MQa+C1ewAAAIEA2g/jX6pSBmGru99g\n\
+rmcN/8j+pl9yUQGX0XQ2+ACnoKBg8o/LkgU5IeChCY4Op06FaP/ss5lgtCIZ4LjqdAr5Kf\n\
+m3eoLMJCrc9U2MAeyN6sASRI7aAVJ/oQI/1f3lCbo5waEs+cbjy/GbCK7hihGXDjzG7S6a\n\
+tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
+-----END OPENSSH PRIVATE KEY-----\n";
+
+    static TEST_RSA_KEY: std::sync::OnceLock<(Arc<russh::keys::ssh_key::PrivateKey>, PublicKey)> =
+        std::sync::OnceLock::new();
+
+    fn generate_test_rsa_agent_key() -> (Arc<russh::keys::ssh_key::PrivateKey>, PublicKey) {
+        let (k, p) = TEST_RSA_KEY.get_or_init(|| {
+            let keypair = russh::keys::decode_secret_key(SYNTHETIC_PUBLIC_RSA_TEST_KEY, None)
+                .expect("Valid synthetic public RSA test key");
+            let pubkey = keypair.public_key().clone();
+            (Arc::new(keypair), pubkey)
+        });
+        (k.clone(), p.clone())
+    }
+
+    pub trait IntoAgentHandle {
+        fn into_agent_handle(self) -> Option<crate::session::agent::tests::FakeAgentHandle>;
+    }
+    impl IntoAgentHandle for crate::session::agent::tests::FakeAgentHandle {
+        fn into_agent_handle(self) -> Option<crate::session::agent::tests::FakeAgentHandle> {
+            Some(self)
+        }
+    }
+    impl IntoAgentHandle for &crate::session::agent::tests::FakeAgentHandle {
+        fn into_agent_handle(self) -> Option<crate::session::agent::tests::FakeAgentHandle> {
+            Some(self.clone())
+        }
+    }
+    impl IntoAgentHandle for Option<crate::session::agent::tests::FakeAgentHandle> {
+        fn into_agent_handle(self) -> Option<crate::session::agent::tests::FakeAgentHandle> {
+            self
+        }
+    }
+    impl IntoAgentHandle for () {
+        fn into_agent_handle(self) -> Option<crate::session::agent::tests::FakeAgentHandle> {
+            None
+        }
+    }
+
+    pub trait IntoMockServer {
+        fn into_mock_server(self) -> Option<OwnedMockSshServer>;
+    }
+    impl IntoMockServer for OwnedMockSshServer {
+        fn into_mock_server(self) -> Option<OwnedMockSshServer> {
+            Some(self)
+        }
+    }
+    impl IntoMockServer for &OwnedMockSshServer {
+        fn into_mock_server(self) -> Option<OwnedMockSshServer> {
+            Some(self.clone())
+        }
+    }
+    impl IntoMockServer for Option<OwnedMockSshServer> {
+        fn into_mock_server(self) -> Option<OwnedMockSshServer> {
+            self
+        }
+    }
+    impl IntoMockServer for () {
+        fn into_mock_server(self) -> Option<OwnedMockSshServer> {
+            None
+        }
+    }
+
+    /// Local scoped test runner guaranteeing owned FakeAgent and OwnedMockSshServer
+    /// stop and join completion even if scenario assertions fail or scenario construction panics.
+    pub async fn run_scoped_agent_scenario<A, S, F, Fut>(agent: A, server: S, scenario: F)
+    where
+        A: IntoAgentHandle,
+        S: IntoMockServer,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let agent = agent.into_agent_handle();
+        let server = server.into_mock_server();
+
+        let fut_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(scenario));
+        let scenario_task = match fut_res {
+            Ok(fut) => Some(tokio::spawn(fut)),
+            Err(construction_panic) => {
+                if let Some(ref a) = agent {
+                    a.stop().await;
+                }
+                if let Some(ref s) = server {
+                    s.stop().await;
+                }
+                std::panic::resume_unwind(construction_panic);
+            }
+        };
+
+        let outcome = if let Some(task) = scenario_task {
+            task.await
+        } else {
+            Ok(())
+        };
+
+        if let Some(ref a) = agent {
+            a.stop().await;
+        }
+        if let Some(ref s) = server {
+            s.stop().await;
+        }
+
+        match outcome {
+            Ok(()) => {}
+            Err(join_err) => {
+                if join_err.is_panic() {
+                    std::panic::resume_unwind(join_err.into_panic());
+                } else {
+                    panic!("Scenario task failed or cancelled: {:?}", join_err);
+                }
+            }
+        }
+    }
+
+    fn generate_test_certificate_blob() -> Vec<u8> {
+        let mut rng = ssh_key::rand_core::OsRng;
+        let ca_key = ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).unwrap();
+        let subject_key =
+            ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).unwrap();
+
+        let mut cert_builder = ssh_key::certificate::Builder::new_with_random_nonce(
+            &mut rng,
+            subject_key.public_key(),
+            1_600_000_000,
+            2_000_000_000,
+        )
+        .unwrap();
+        cert_builder.all_principals_valid().unwrap();
+        let cert = cert_builder.sign(&ca_key).unwrap();
+        cert.to_bytes().unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_key_file_auth_positive_lifecycle() {
+        let fixtures_root = std::env::var("SHELLAXON_TEST_FIXTURES_DIR").unwrap_or_else(|_| {
+            "D:\\irain\\shell_axon\\.agy-worker-state\\ssh-agent-auth-implementation-repair-20261102-02.fixtures"
+                .to_string()
+        });
+        let key_dir = std::path::PathBuf::from(fixtures_root)
+            .join(format!("keyfile-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&key_dir).unwrap();
+        let key_file_path = key_dir.join("id_ed25519");
+
+        let mut rng = ssh_key::rand_core::OsRng;
+        let sk_priv = ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).unwrap();
+        let openssh_str = sk_priv.to_openssh(ssh_key::LineEnding::LF).unwrap();
+        std::fs::write(&key_file_path, openssh_str.as_bytes()).unwrap();
+
+        let keypair = russh::keys::decode_secret_key(openssh_str.as_str(), None).unwrap();
+        let pubkey = keypair.public_key().clone();
+
+        let expected_pk = pubkey.clone();
+        let validator = Arc::new(move |pk: &PublicKey| pk == &expected_pk);
+        let server = OwnedMockSshServer::start("any", Some(validator), None, None).await;
+        let port = server.port;
+        let fingerprint = compute_public_key_fingerprint(&server.public_key);
+
+        let known_hosts = KnownHostsStore::new(None);
+        known_hosts
+            .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let handler = SshTransportHandler::new(known_hosts, secrets, TransportConfig::default());
+
+        let host = HostProfile {
+            id: "test-keyfile-pos".to_string(),
+            name: "test-keyfile-pos".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::KeyFile,
+            key_path: Some(key_file_path.to_string_lossy().to_string()),
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        run_scoped_agent_scenario((), server, move || async move {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let outcome = handler
+                .connect(&host, "sess-keyfile-pos", &cancel, 1700000010)
+                .await;
+            assert!(matches!(
+                outcome,
+                ConnectionAttemptOutcome::Connected { .. }
+            ));
+
+            assert!(handler
+                .get_session_handle("sess-keyfile-pos")
+                .await
+                .is_some());
+            handler
+                .disconnect_session("sess-keyfile-pos")
+                .await
+                .unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_unavailable_endpoint_without_touching_real_pipe() {
+        let server = OwnedMockSshServer::start("any", None, None, None).await;
+        let port = server.port;
+        let fingerprint = compute_public_key_fingerprint(&server.public_key);
+
+        let known_hosts = KnownHostsStore::new(None);
+        known_hosts
+            .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        // Fake connector returning unavailable endpoint without touching real pipe
+        let connector: crate::session::agent::TestAgentConnector =
+            Arc::new(|| Box::pin(async { Err("fake named pipe not found".to_string()) }));
+
+        let handler = SshTransportHandler::new(known_hosts, secrets, TransportConfig::default())
+            .with_test_agent_connector(connector);
+
+        let host = HostProfile {
+            id: "test-agent-unavailable".to_string(),
+            name: "test-agent-unavailable".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        run_scoped_agent_scenario((), server, move || async move {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let outcome = handler
+                .connect(&host, "sess-agent-unavailable", &cancel, 1700000010)
+                .await;
+
+            match outcome {
+                ConnectionAttemptOutcome::Failed { error } => match error {
+                    TransportError::AuthenticationFailed { method, detail } => {
+                        assert_eq!(method, "agent");
+                        assert!(detail.contains("不可用") || detail.contains("无法连接"));
+                    }
+                    other => panic!("Expected AuthenticationFailed, got {:?}", other),
+                },
+                other => panic!("Expected connection failure, got {:?}", other),
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_zero_identities_fails_honestly() {
+        let server = OwnedMockSshServer::start("any", None, None, None).await;
+        let port = server.port;
+        let fingerprint = compute_public_key_fingerprint(&server.public_key);
+
+        let known_hosts = KnownHostsStore::new(None);
+        known_hosts
+            .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let fake_agent = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::ZeroIdentities,
+        );
+        let (connector, agent_handle) = fake_agent.spawn_connector();
+
+        let handler = SshTransportHandler::new(known_hosts, secrets, TransportConfig::default())
+            .with_test_agent_connector(connector);
+
+        let host = HostProfile {
+            id: "test-agent-zero-id".to_string(),
+            name: "test-agent-zero-id".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        run_scoped_agent_scenario(agent_handle, server, move || async move {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let outcome = handler
+                .connect(&host, "sess-agent-zero-id", &cancel, 1700000010)
+                .await;
+
+            match outcome {
+                ConnectionAttemptOutcome::Failed { error } => match error {
+                    TransportError::AuthenticationFailed { method, detail } => {
+                        assert_eq!(method, "agent");
+                        assert!(
+                            detail.contains("未找到任何可用身份"),
+                            "detail was: {}",
+                            detail
+                        );
+                    }
+                    other => panic!("Expected AuthenticationFailed, got {:?}", other),
+                },
+                other => panic!("Expected connection failure, got {:?}", other),
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_cert_only_unsupported_fails_honestly() {
+        let server = OwnedMockSshServer::start("any", None, None, None).await;
+        let port = server.port;
+        let fingerprint = compute_public_key_fingerprint(&server.public_key);
+
+        let known_hosts = KnownHostsStore::new(None);
+        known_hosts
+            .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let cert_blob = generate_test_certificate_blob();
+        let fake_agent = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::CertOnly { cert_blob },
+        );
+        let (connector, agent_handle) = fake_agent.spawn_connector();
+
+        let handler = SshTransportHandler::new(known_hosts, secrets, TransportConfig::default())
+            .with_test_agent_connector(connector);
+
+        let host = HostProfile {
+            id: "test-agent-cert-only".to_string(),
+            name: "test-agent-cert-only".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        run_scoped_agent_scenario(agent_handle, server, move || async move {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let outcome = handler
+                .connect(&host, "sess-agent-cert-only", &cancel, 1700000010)
+                .await;
+
+            match outcome {
+                ConnectionAttemptOutcome::Failed { error } => match error {
+                    TransportError::AuthenticationFailed { method, detail } => {
+                        assert_eq!(method, "agent");
+                        assert!(detail.contains("仅包含证书身份"), "detail was: {}", detail);
+                        assert!(
+                            detail.contains("仅支持普通公钥身份认证"),
+                            "detail was: {}",
+                            detail
+                        );
+                    }
+                    other => panic!("Expected AuthenticationFailed, got {:?}", other),
+                },
+                other => panic!("Expected connection failure, got {:?}", other),
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_sign_refusal_fails_honestly() {
+        let server = OwnedMockSshServer::start("any", None, None, None).await;
+        let port = server.port;
+        let fingerprint = compute_public_key_fingerprint(&server.public_key);
+
+        let known_hosts = KnownHostsStore::new(None);
+        known_hosts
+            .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let (priv_key, _) = generate_test_agent_key();
+        let fake_agent = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::SignRefusal {
+                keys: vec![priv_key],
+            },
+        );
+        let (connector, agent_handle) = fake_agent.spawn_connector();
+
+        let handler = SshTransportHandler::new(known_hosts, secrets, TransportConfig::default())
+            .with_test_agent_connector(connector);
+
+        let host = HostProfile {
+            id: "test-agent-sign-refusal".to_string(),
+            name: "test-agent-sign-refusal".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        run_scoped_agent_scenario(agent_handle, server, move || async move {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let outcome = handler
+                .connect(&host, "sess-agent-sign-refusal", &cancel, 1700000010)
+                .await;
+
+            match outcome {
+                ConnectionAttemptOutcome::Failed { error } => match error {
+                    TransportError::AuthenticationFailed { method, detail } => {
+                        assert_eq!(method, "agent");
+                        assert!(detail.contains("拒绝为公钥签名"), "detail was: {}", detail);
+                    }
+                    other => panic!("Expected AuthenticationFailed, got {:?}", other),
+                },
+                other => panic!("Expected connection failure, got {:?}", other),
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_rejected_identity_then_allowed_ordinary_key_success() {
+        let (priv_key1, _pubkey1) = generate_test_agent_key();
+        let (priv_key2, pubkey2) = generate_test_agent_key();
+
+        // Server only accepts pubkey2
+        let expected_pubkey = pubkey2.clone();
+        let validator = Arc::new(move |pk: &PublicKey| pk == &expected_pubkey);
+
+        let server = OwnedMockSshServer::start("any", Some(validator), None, None).await;
+        let port = server.port;
+        let fingerprint = compute_public_key_fingerprint(&server.public_key);
+
+        let known_hosts = KnownHostsStore::new(None);
+        known_hosts
+            .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        // Agent provides both keys (Key1 first, Key2 second)
+        let fake_agent = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::Normal {
+                keys: vec![priv_key1, priv_key2],
+            },
+        );
+        let (connector, agent_handle) = fake_agent.spawn_connector();
+
+        let handler = SshTransportHandler::new(known_hosts, secrets, TransportConfig::default())
+            .with_test_agent_connector(connector);
+
+        let host = HostProfile {
+            id: "test-agent-key2-success".to_string(),
+            name: "test-agent-key2-success".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        run_scoped_agent_scenario(agent_handle, server, move || async move {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let outcome = handler
+                .connect(&host, "sess-agent-key2-success", &cancel, 1700000010)
+                .await;
+
+            match outcome {
+                ConnectionAttemptOutcome::Connected {
+                    session_id,
+                    initial_lines,
+                } => {
+                    assert_eq!(session_id, "sess-agent-key2-success");
+                    assert!(!initial_lines.is_empty());
+                }
+                other => panic!(
+                    "Expected successful connection on second key, got {:?}",
+                    other
+                ),
+            }
+
+            assert!(handler
+                .get_session_handle("sess-agent-key2-success")
+                .await
+                .is_some());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_all_keys_rejected_by_server_fails() {
+        let (priv_key1, _) = generate_test_agent_key();
+        let (priv_key2, _) = generate_test_agent_key();
+
+        // Server rejects all public keys
+        let validator = Arc::new(|_: &PublicKey| false);
+        let server = OwnedMockSshServer::start("any", Some(validator), None, None).await;
+        let port = server.port;
+        let fingerprint = compute_public_key_fingerprint(&server.public_key);
+
+        let known_hosts = KnownHostsStore::new(None);
+        known_hosts
+            .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let fake_agent = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::Normal {
+                keys: vec![priv_key1, priv_key2],
+            },
+        );
+        let (connector, agent_handle) = fake_agent.spawn_connector();
+
+        let handler = SshTransportHandler::new(known_hosts, secrets, TransportConfig::default())
+            .with_test_agent_connector(connector);
+
+        let host = HostProfile {
+            id: "test-agent-all-rejected".to_string(),
+            name: "test-agent-all-rejected".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        run_scoped_agent_scenario(agent_handle, server, move || async move {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let outcome = handler
+                .connect(&host, "sess-agent-all-rejected", &cancel, 1700000010)
+                .await;
+
+            match outcome {
+                ConnectionAttemptOutcome::Failed { error } => match error {
+                    TransportError::AuthenticationFailed { method, detail } => {
+                        assert_eq!(method, "agent");
+                        assert!(
+                            detail.contains("拒绝了 SSH Agent 提供的所有公钥身份认证"),
+                            "detail: {}",
+                            detail
+                        );
+                    }
+                    other => panic!("Expected AuthenticationFailed, got {:?}", other),
+                },
+                other => panic!("Expected connection failure, got {:?}", other),
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_malformed_and_oversized_frames_fail_closed() {
+        let server = OwnedMockSshServer::start("any", None, None, None).await;
+        let port = server.port;
+        let fingerprint = compute_public_key_fingerprint(&server.public_key);
+
+        let known_hosts = KnownHostsStore::new(None);
+        known_hosts
+            .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        // 1. Oversized frame (> 256 KiB)
+        let fake_oversized = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::OversizedFrame,
+        );
+        let (connector_oversized, handle_oversized) = fake_oversized.spawn_connector();
+        let handler_oversized = SshTransportHandler::new(
+            known_hosts.clone(),
+            secrets.clone(),
+            TransportConfig::default(),
+        )
+        .with_test_agent_connector(connector_oversized);
+
+        let host = HostProfile {
+            id: "test-agent-oversized".to_string(),
+            name: "test-agent-oversized".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        let handle_oversized_for_scenario = handle_oversized.clone();
+        let host_oversized = host.clone();
+        run_scoped_agent_scenario(handle_oversized_for_scenario, server, move || async move {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let outcome = handler_oversized
+                .connect(&host_oversized, "sess-agent-oversized", &cancel, 1700000010)
+                .await;
+            match outcome {
+                ConnectionAttemptOutcome::Failed { error } => match error {
+                    TransportError::ProtocolError(msg) => {
+                        assert!(
+                            msg.contains("超出安全限制") || msg.contains("协议错误"),
+                            "msg: {}",
+                            msg
+                        );
+                    }
+                    other => {
+                        panic!("Expected ProtocolError on oversized frame, got {:?}", other)
+                    }
+                },
+                other => panic!("Expected connection failure, got {:?}", other),
+            }
+        })
+        .await;
+
+        // 2. Malformed / truncated frame
+        let server_malformed = OwnedMockSshServer::start("any", None, None, None).await;
+        let port_malformed = server_malformed.port;
+        let fingerprint_malformed = compute_public_key_fingerprint(&server_malformed.public_key);
+        known_hosts
+            .trust_host_key(
+                "127.0.0.1",
+                port_malformed,
+                &fingerprint_malformed,
+                "ssh-ed25519",
+                1700000000,
+            )
+            .unwrap();
+
+        let fake_malformed = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::MalformedFrame,
+        );
+        let (connector_malformed, handle_malformed) = fake_malformed.spawn_connector();
+        let handler_malformed =
+            SshTransportHandler::new(known_hosts, secrets, TransportConfig::default())
+                .with_test_agent_connector(connector_malformed);
+
+        let mut host_malformed = host;
+        host_malformed.id = "test-agent-malformed".to_string();
+        host_malformed.name = "test-agent-malformed".to_string();
+        host_malformed.port = port_malformed;
+
+        let handle_malformed_for_scenario = handle_malformed.clone();
+        run_scoped_agent_scenario(
+            handle_malformed_for_scenario,
+            server_malformed,
+            move || async move {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let outcome2 = handler_malformed
+                    .connect(&host_malformed, "sess-agent-malformed", &cancel, 1700000020)
+                    .await;
+                match outcome2 {
+                    ConnectionAttemptOutcome::Failed { error } => {
+                        assert!(matches!(
+                            error,
+                            TransportError::AuthenticationFailed { .. }
+                                | TransportError::ProtocolError(_)
+                        ));
+                    }
+                    other => panic!(
+                        "Expected connection failure on malformed frame, got {:?}",
+                        other
+                    ),
+                }
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_timeout_cancel_and_stale_generation_protection_precancel() {
+        let server = OwnedMockSshServer::start("any", None, None, None).await;
+        let port = server.port;
+        let fingerprint = compute_public_key_fingerprint(&server.public_key);
+
+        let known_hosts = KnownHostsStore::new(None);
+        known_hosts
+            .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let (priv_key, _) = generate_test_agent_key();
+
+        // 1. Cancellation before connect
+        let fake_agent = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::Normal {
+                keys: vec![priv_key],
+            },
+        );
+        let (connector, agent_handle) = fake_agent.spawn_connector();
+
+        let handler = SshTransportHandler::new(known_hosts, secrets, TransportConfig::default())
+            .with_test_agent_connector(connector);
+
+        let host = HostProfile {
+            id: "test-agent-cancel".to_string(),
+            name: "test-agent-cancel".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        let handler_ref = Arc::new(handler);
+        let handler_clone = handler_ref.clone();
+
+        run_scoped_agent_scenario(agent_handle, server, move || async move {
+            let cancel = Arc::new(AtomicBool::new(true)); // Pre-cancelled
+            let outcome = handler_clone
+                .connect(&host, "sess-agent-cancel", &cancel, 1700000010)
+                .await;
+            assert!(matches!(
+                outcome,
+                ConnectionAttemptOutcome::Failed {
+                    error: TransportError::Cancelled
+                }
+            ));
+            assert!(
+                handler_clone
+                    .get_session_handle("sess-agent-cancel")
+                    .await
+                    .is_none(),
+                "Expected no stale handle on pre-cancelled connect"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_timeout_cancel_and_stale_generation_protection_enum_invalidation() {
+        let server = OwnedMockSshServer::start("any", None, None, None).await;
+        let port = server.port;
+        let fingerprint = compute_public_key_fingerprint(&server.public_key);
+
+        let known_hosts = KnownHostsStore::new(None);
+        known_hosts
+            .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let (priv_key, _) = generate_test_agent_key();
+
+        // 2. Mid-enumeration wait and generation invalidation
+        let reached_enum = Arc::new(tokio::sync::Notify::new());
+        let pause_enum = Arc::new(tokio::sync::Notify::new());
+        let fake_enum_delay = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::DelayedIdentities {
+                keys: vec![priv_key],
+                pause_notify: pause_enum.clone(),
+                reached_notify: Some(reached_enum.clone()),
+            },
+        );
+        let (connector_enum, agent_enum) = fake_enum_delay.spawn_connector();
+        let handler_enum =
+            SshTransportHandler::new(known_hosts, secrets, TransportConfig::default())
+                .with_test_agent_connector(connector_enum);
+
+        let host = HostProfile {
+            id: "test-agent-cancel".to_string(),
+            name: "test-agent-cancel".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        let cancel_enum = Arc::new(AtomicBool::new(false));
+        let handler_enum_ref = Arc::new(handler_enum);
+        let handler_enum_clone = handler_enum_ref.clone();
+
+        run_scoped_agent_scenario(agent_enum, server, move || async move {
+            let connect_task = tokio::spawn(async move {
+                handler_enum_clone
+                    .connect(&host, "sess-agent-mid-enum", &cancel_enum, 1700000015)
+                    .await
+            });
+
+            // Explicit REACHED-stage acknowledgment: worker has received identities request
+            reached_enum.notified().await;
+            // Invalidate generation during identity enumeration
+            handler_enum_ref
+                .disconnect_session("sess-agent-mid-enum")
+                .await
+                .unwrap();
+            // Release pause
+            pause_enum.notify_waiters();
+
+            let outcome_enum = connect_task.await.unwrap();
+            assert!(matches!(
+                outcome_enum,
+                ConnectionAttemptOutcome::Failed {
+                    error: TransportError::Cancelled
+                }
+            ));
+            assert!(
+                handler_enum_ref
+                    .get_session_handle("sess-agent-mid-enum")
+                    .await
+                    .is_none(),
+                "Expected no stale handle after mid-enumeration generation invalidation"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_timeout_cancel_and_stale_generation_protection_presign_cancel() {
+        let server = OwnedMockSshServer::start("any", None, None, None).await;
+        let port = server.port;
+        let fingerprint = compute_public_key_fingerprint(&server.public_key);
+
+        let known_hosts = KnownHostsStore::new(None);
+        known_hosts
+            .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let (priv_key, _) = generate_test_agent_key();
+
+        // 3. Pre-sign in-flight token cancellation:
+        // Must produce ZERO new signing requests!
+        let reached_presign = Arc::new(tokio::sync::Notify::new());
+        let pause_presign = Arc::new(tokio::sync::Notify::new());
+        let fake_agent_presign = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::DelayedIdentities {
+                keys: vec![priv_key],
+                pause_notify: pause_presign.clone(),
+                reached_notify: Some(reached_presign.clone()),
+            },
+        );
+        let (connector_presign, agent_presign) = fake_agent_presign.spawn_connector();
+        let handler_presign =
+            SshTransportHandler::new(known_hosts, secrets, TransportConfig::default())
+                .with_test_agent_connector(connector_presign);
+
+        let host = HostProfile {
+            id: "test-agent-cancel".to_string(),
+            name: "test-agent-cancel".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        let cancel_presign = Arc::new(AtomicBool::new(false));
+        let cancel_presign_clone = cancel_presign.clone();
+        let handler_presign_ref = Arc::new(handler_presign);
+        let handler_presign_clone = handler_presign_ref.clone();
+
+        let handle_for_scenario = agent_presign.clone();
+        run_scoped_agent_scenario(handle_for_scenario, server, move || async move {
+            let presign_connect_task = tokio::spawn(async move {
+                handler_presign_clone
+                    .connect(
+                        &host,
+                        "sess-agent-presign-cancel",
+                        &cancel_presign_clone,
+                        1700000020,
+                    )
+                    .await
+            });
+
+            // Explicit REACHED-stage acknowledgment: worker has received identities request
+            reached_presign.notified().await;
+            // In-flight token cancellation before sign is ever reached
+            cancel_presign.store(true, Ordering::SeqCst);
+            // Release identities pause
+            pause_presign.notify_waiters();
+
+            let outcome_presign = presign_connect_task.await.unwrap();
+            assert!(matches!(
+                outcome_presign,
+                ConnectionAttemptOutcome::Failed {
+                    error: TransportError::Cancelled
+                }
+            ));
+            // PROVE: In-flight token cancellation before sign produced ZERO new signing requests!
+            assert_eq!(
+                agent_presign.sign_requests_count(),
+                0,
+                "Expected ZERO signing requests when cancelled before sign release!"
+            );
+            assert!(
+                handler_presign_ref
+                    .get_session_handle("sess-agent-presign-cancel")
+                    .await
+                    .is_none(),
+                "Expected no stale handle on in-flight pre-sign cancellation"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_timeout_cancel_and_stale_generation_protection_sign_invalidation() {
+        let (priv_key, _) = generate_test_agent_key();
+        let valid_pk = priv_key.public_key().clone();
+        let valid_server = OwnedMockSshServer::start(
+            "any",
+            Some(Arc::new(move |pk: &PublicKey| pk == &valid_pk)),
+            None,
+            None,
+        )
+        .await;
+        let vport = valid_server.port;
+        let vfp = compute_public_key_fingerprint(&valid_server.public_key);
+
+        let known_hosts = KnownHostsStore::new(None);
+        known_hosts
+            .trust_host_key("127.0.0.1", vport, &vfp, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        // 4. Delayed-sign with generation invalidation (discard late result, never publish stale session)
+        let sign_reached = Arc::new(tokio::sync::Notify::new());
+        let sign_pause = Arc::new(tokio::sync::Notify::new());
+        let fake_delayed_sign = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::DelayedSign {
+                keys: vec![priv_key],
+                pause_notify: sign_pause.clone(),
+                reached_notify: Some(sign_reached.clone()),
+            },
+        );
+        let (connector_ds, agent_ds) = fake_delayed_sign.spawn_connector();
+
+        let handler_ds = SshTransportHandler::new(known_hosts, secrets, TransportConfig::default())
+            .with_test_agent_connector(connector_ds);
+
+        let host_ds = HostProfile {
+            id: "test-agent-cancel".to_string(),
+            name: "test-agent-cancel".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: vport,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        let cancel_ds = Arc::new(AtomicBool::new(false));
+        let handler_ds_ref = Arc::new(handler_ds);
+        let handler_ds_clone = handler_ds_ref.clone();
+
+        run_scoped_agent_scenario(agent_ds, valid_server, move || async move {
+            let ds_task = tokio::spawn(async move {
+                handler_ds_clone
+                    .connect(&host_ds, "sess-agent-delayed-sign", &cancel_ds, 1700000025)
+                    .await
+            });
+
+            // Explicit REACHED-stage acknowledgment: agent received MSG_SIGN_REQUEST and is paused
+            sign_reached.notified().await;
+            // Invalidate generation while sign is being processed
+            handler_ds_ref
+                .disconnect_session("sess-agent-delayed-sign")
+                .await
+                .unwrap();
+            // Release sign pause so agent replies with signature
+            sign_pause.notify_waiters();
+
+            let outcome_ds = ds_task.await.unwrap();
+            assert!(matches!(
+                outcome_ds,
+                ConnectionAttemptOutcome::Failed {
+                    error: TransportError::Cancelled
+                }
+            ));
+            // Verify late result was discarded and NO stale handle was published to active_handles
+            assert!(
+                handler_ds_ref
+                    .get_session_handle("sess-agent-delayed-sign")
+                    .await
+                    .is_none(),
+                "Expected no active handle after late delayed-sign reply"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_timeout_cancel_and_stale_generation_protection_budget_exhaustion() {
+        let (k1, _) = generate_test_agent_key();
+        let (k2, _) = generate_test_agent_key();
+        let (k3, _) = generate_test_agent_key();
+
+        // 5. Total budget exhaustion across multiple identities under single overall deadline
+        // Server validator delays 70ms cooperatively on each rejected key (no blocked OS thread timer)
+        let slow_server = OwnedMockSshServer::start_custom(
+            "any",
+            Some(Arc::new(|_: &PublicKey| false)),
+            None,
+            None,
+            None,
+            Some(Duration::from_millis(70)),
+        )
+        .await;
+        let sport = slow_server.port;
+        let sfp = compute_public_key_fingerprint(&slow_server.public_key);
+
+        let known_hosts = KnownHostsStore::new(None);
+        known_hosts
+            .trust_host_key("127.0.0.1", sport, &sfp, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let fake_slow = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::Normal {
+                keys: vec![k1, k2, k3],
+            },
+        );
+        let (connector_slow, agent_slow) = fake_slow.spawn_connector();
+        let mut slow_cfg = TransportConfig::default();
+        // Overall budget: 120ms. With 70ms per key, attempt 1 takes 70ms, attempt 2 hits deadline!
+        slow_cfg.timeout = Duration::from_millis(120);
+
+        let handler_slow = SshTransportHandler::new(known_hosts, secrets, slow_cfg)
+            .with_test_agent_connector(connector_slow);
+
+        let host_slow = HostProfile {
+            id: "test-agent-cancel".to_string(),
+            name: "test-agent-cancel".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: sport,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        run_scoped_agent_scenario(agent_slow, slow_server, move || async move {
+            let cancel_slow = Arc::new(AtomicBool::new(false));
+            let outcome_slow = handler_slow
+                .connect(
+                    &host_slow,
+                    "sess-agent-budget-exhausted",
+                    &cancel_slow,
+                    1700000030,
+                )
+                .await;
+
+            match outcome_slow {
+                ConnectionAttemptOutcome::Failed { error } => match error {
+                    TransportError::AuthenticationFailed { method, detail } => {
+                        assert_eq!(method, "agent");
+                        assert!(detail.contains("超时"), "detail was: {}", detail);
+                    }
+                    other => panic!("Expected timeout AuthenticationFailed, got {:?}", other),
+                },
+                other => panic!("Expected failure on budget exhaustion, got {:?}", other),
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_timeout_cancel_and_stale_generation_protection_hang_timeout() {
+        let server = OwnedMockSshServer::start("any", None, None, None).await;
+        let port = server.port;
+        let fingerprint = compute_public_key_fingerprint(&server.public_key);
+
+        let known_hosts = KnownHostsStore::new(None);
+        known_hosts
+            .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        // 6. Timeout on unresponsive hang
+        let fake_hang = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::Hang,
+        );
+        let (connector_hang, hang_handle) = fake_hang.spawn_connector();
+        let mut cfg = TransportConfig::default();
+        cfg.timeout = Duration::from_millis(150);
+
+        let handler_hang = SshTransportHandler::new(known_hosts, secrets, cfg)
+            .with_test_agent_connector(connector_hang);
+
+        let host = HostProfile {
+            id: "test-agent-cancel".to_string(),
+            name: "test-agent-cancel".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        run_scoped_agent_scenario(hang_handle, server, move || async move {
+            let cancel_fresh = Arc::new(AtomicBool::new(false));
+            let outcome_hang = handler_hang
+                .connect(&host, "sess-agent-hang", &cancel_fresh, 1700000035)
+                .await;
+            match outcome_hang {
+                ConnectionAttemptOutcome::Failed { error } => match error {
+                    TransportError::AuthenticationFailed { method, detail } => {
+                        assert_eq!(method, "agent");
+                        assert!(detail.contains("超时"), "detail was: {}", detail);
+                    }
+                    other => panic!("Expected timeout AuthenticationFailed, got {:?}", other),
+                },
+                other => panic!("Expected failure on hang, got {:?}", other),
+            }
+        })
+        .await;
+    }
+
+    const RSA_SHA512_PREF: &[russh::keys::ssh_key::Algorithm] = &[
+        russh::keys::ssh_key::Algorithm::Rsa {
+            hash: Some(russh::keys::ssh_key::HashAlg::Sha512),
+        },
+        russh::keys::ssh_key::Algorithm::Ed25519,
+    ];
+    const RSA_SHA256_PREF: &[russh::keys::ssh_key::Algorithm] = &[
+        russh::keys::ssh_key::Algorithm::Rsa {
+            hash: Some(russh::keys::ssh_key::HashAlg::Sha256),
+        },
+        russh::keys::ssh_key::Algorithm::Ed25519,
+    ];
+    const RSA_LEGACY_PREF: &[russh::keys::ssh_key::Algorithm] = &[
+        russh::keys::ssh_key::Algorithm::Rsa { hash: None },
+        russh::keys::ssh_key::Algorithm::Ed25519,
+    ];
+    const NO_RSA_PREF: &[russh::keys::ssh_key::Algorithm] =
+        &[russh::keys::ssh_key::Algorithm::Ed25519];
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_auth_rsa_negotiation_sha512_and_sha256() {
+        let (rsa_priv, rsa_pub) = generate_test_rsa_agent_key();
+        let expected_rsa = rsa_pub.clone();
+        let validator = Arc::new(move |pk: &PublicKey| pk.key_data() == expected_rsa.key_data());
+
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        // Part 1: Server negotiates SHA512 -> Outgoing RSA signing flag must be 4
+        let server_sha512 =
+            OwnedMockSshServer::start("any", Some(validator.clone()), Some(RSA_SHA512_PREF), None)
+                .await;
+        let port_sha512 = server_sha512.port;
+        let fp_sha512 = compute_public_key_fingerprint(&server_sha512.public_key);
+
+        let known_hosts_512 = KnownHostsStore::new(None);
+        known_hosts_512
+            .trust_host_key(
+                "127.0.0.1",
+                port_sha512,
+                &fp_sha512,
+                "ssh-ed25519",
+                1700000000,
+            )
+            .unwrap();
+
+        let fake_agent_512 = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::Normal {
+                keys: vec![rsa_priv.clone()],
+            },
+        );
+        let (connector_512, handle_512) = fake_agent_512.spawn_connector();
+        let handler_512 =
+            SshTransportHandler::new(known_hosts_512, secrets.clone(), TransportConfig::default())
+                .with_test_agent_connector(connector_512);
+
+        let host_512 = HostProfile {
+            id: "test-rsa-sha512".to_string(),
+            name: "test-rsa-sha512".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: port_sha512,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        let handle_512_for_scenario = handle_512.clone();
+        run_scoped_agent_scenario(handle_512_for_scenario, server_sha512, move || async move {
+            let cancel_512 = Arc::new(AtomicBool::new(false));
+            let outcome_512 = handler_512
+                .connect(&host_512, "sess-rsa-512", &cancel_512, 1700000010)
+                .await;
+            assert!(matches!(
+                outcome_512,
+                ConnectionAttemptOutcome::Connected { .. }
+            ));
+            let flags_512 = handle_512.outgoing_sign_flags().await;
+            assert_eq!(
+                flags_512,
+                vec![4],
+                "Expected outgoing RSA signing flags = 4 for SHA-512!"
+            );
+        })
+        .await;
+
+        // Part 2: Server negotiates SHA256 -> Outgoing RSA signing flag must be 2
+        let server_sha256 =
+            OwnedMockSshServer::start("any", Some(validator), Some(RSA_SHA256_PREF), None).await;
+        let port_sha256 = server_sha256.port;
+        let fp_sha256 = compute_public_key_fingerprint(&server_sha256.public_key);
+
+        let known_hosts_256 = KnownHostsStore::new(None);
+        known_hosts_256
+            .trust_host_key(
+                "127.0.0.1",
+                port_sha256,
+                &fp_sha256,
+                "ssh-ed25519",
+                1700000000,
+            )
+            .unwrap();
+
+        let fake_agent_256 = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::Normal {
+                keys: vec![rsa_priv],
+            },
+        );
+        let (connector_256, handle_256) = fake_agent_256.spawn_connector();
+        let handler_256 =
+            SshTransportHandler::new(known_hosts_256, secrets, TransportConfig::default())
+                .with_test_agent_connector(connector_256);
+
+        let host_256 = HostProfile {
+            id: "test-rsa-sha256".to_string(),
+            name: "test-rsa-sha256".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: port_sha256,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        let handle_256_for_scenario = handle_256.clone();
+        run_scoped_agent_scenario(handle_256_for_scenario, server_sha256, move || async move {
+            let cancel_256 = Arc::new(AtomicBool::new(false));
+            let outcome_256 = handler_256
+                .connect(&host_256, "sess-rsa-256", &cancel_256, 1700000020)
+                .await;
+            assert!(matches!(
+                outcome_256,
+                ConnectionAttemptOutcome::Connected { .. }
+            ));
+            let flags_256 = handle_256.outgoing_sign_flags().await;
+            assert_eq!(
+                flags_256,
+                vec![2],
+                "Expected outgoing RSA signing flags = 2 for SHA-256!"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_auth_rsa_extension_absent_probes_sha2_only() {
+        let (rsa_priv, rsa_pub) = generate_test_rsa_agent_key();
+        let expected_rsa = rsa_pub.clone();
+        let validator = Arc::new(move |pk: &PublicKey| pk.key_data() == expected_rsa.key_data());
+
+        // Server advertises no RSA algorithms in server-sig-algs (extension absent for RSA)
+        let server =
+            OwnedMockSshServer::start("any", Some(validator), Some(NO_RSA_PREF), None).await;
+        let port = server.port;
+        let fp = compute_public_key_fingerprint(&server.public_key);
+
+        let known_hosts = KnownHostsStore::new(None);
+        known_hosts
+            .trust_host_key("127.0.0.1", port, &fp, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let fake_agent = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::Normal {
+                keys: vec![rsa_priv],
+            },
+        );
+        let (connector, handle) = fake_agent.spawn_connector();
+        let handler = SshTransportHandler::new(known_hosts, secrets, TransportConfig::default())
+            .with_test_agent_connector(connector);
+
+        let host = HostProfile {
+            id: "test-rsa-probe".to_string(),
+            name: "test-rsa-probe".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        let handle_for_scenario = handle.clone();
+        run_scoped_agent_scenario(handle_for_scenario, server, move || async move {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let outcome = handler
+                .connect(&host, "sess-rsa-probe", &cancel, 1700000010)
+                .await;
+            assert!(matches!(
+                outcome,
+                ConnectionAttemptOutcome::Connected { .. }
+            ));
+            let flags = handle.outgoing_sign_flags().await;
+            // MUST PROVE: Probed SHA256 (flags 2), NEVER legacy flag 0!
+            assert_eq!(
+                flags,
+                vec![2],
+                "Expected outgoing RSA probe flags = 2 (SHA-256), never 0!"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_auth_rsa_legacy_only_refuses_flag_0_and_skips() {
+        let (rsa_priv, _) = generate_test_rsa_agent_key();
+        let (ed_priv, ed_pub) = generate_test_agent_key();
+
+        // Server only accepts Ed25519 pubkey and only advertises legacy ssh-rsa
+        let expected_ed = ed_pub.clone();
+        let validator = Arc::new(move |pk: &PublicKey| pk == &expected_ed);
+        let server =
+            OwnedMockSshServer::start("any", Some(validator), Some(RSA_LEGACY_PREF), None).await;
+        let port = server.port;
+        let fp = compute_public_key_fingerprint(&server.public_key);
+
+        let known_hosts = KnownHostsStore::new(None);
+        known_hosts
+            .trust_host_key("127.0.0.1", port, &fp, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        // Agent provides RSA key first, then Ed25519 key second
+        let fake_agent = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::Normal {
+                keys: vec![rsa_priv, ed_priv],
+            },
+        );
+        let (connector, handle) = fake_agent.spawn_connector();
+        let handler = SshTransportHandler::new(known_hosts, secrets, TransportConfig::default())
+            .with_test_agent_connector(connector);
+
+        let host = HostProfile {
+            id: "test-rsa-skip".to_string(),
+            name: "test-rsa-skip".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        let handle_for_scenario = handle.clone();
+        run_scoped_agent_scenario(handle_for_scenario, server, move || async move {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let outcome = handler
+                .connect(&host, "sess-rsa-skip", &cancel, 1700000010)
+                .await;
+            assert!(matches!(
+                outcome,
+                ConnectionAttemptOutcome::Connected { .. }
+            ));
+
+            let flags = handle.outgoing_sign_flags().await;
+            // The RSA key was skipped (never signed with flag 0); only the Ed25519 key was signed!
+            assert_eq!(flags, vec![0], "Only the Ed25519 key (hash_flags=0 for non-RSA) should be signed; legacy RSA must have produced zero sign requests!");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_auth_rsa_all_keys_unsupported_fails_honestly() {
+        let (rsa_priv, _) = generate_test_rsa_agent_key();
+
+        // Server only supports legacy ssh-rsa
+        let server = OwnedMockSshServer::start("any", None, Some(RSA_LEGACY_PREF), None).await;
+        let port = server.port;
+        let fp = compute_public_key_fingerprint(&server.public_key);
+
+        let known_hosts = KnownHostsStore::new(None);
+        known_hosts
+            .trust_host_key("127.0.0.1", port, &fp, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let fake_agent = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::Normal {
+                keys: vec![rsa_priv],
+            },
+        );
+        let (connector, handle) = fake_agent.spawn_connector();
+        let handler = SshTransportHandler::new(known_hosts, secrets, TransportConfig::default())
+            .with_test_agent_connector(connector);
+
+        let host = HostProfile {
+            id: "test-rsa-all-unsupported".to_string(),
+            name: "test-rsa-all-unsupported".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        let handle_for_scenario = handle.clone();
+        run_scoped_agent_scenario(handle_for_scenario, server, move || async move {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let outcome = handler
+                .connect(&host, "sess-rsa-unsupported", &cancel, 1700000010)
+                .await;
+            match outcome {
+                ConnectionAttemptOutcome::Failed { error } => match error {
+                    TransportError::AuthenticationFailed { method, detail } => {
+                        assert_eq!(method, "agent");
+                        assert!(
+                            detail.contains("SHA-1") || detail.contains("不支持"),
+                            "detail was: {}",
+                            detail
+                        );
+                    }
+                    other => panic!("Expected AuthenticationFailed, got {:?}", other),
+                },
+                other => panic!("Expected failure on legacy-only RSA, got {:?}", other),
+            }
+
+            // ZERO signing requests sent!
+            assert_eq!(handle.sign_requests_count(), 0);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_zero_contact_on_trust_required_or_mismatched_host() {
+        let server = OwnedMockSshServer::start("any", None, None, None).await;
+        let port = server.port;
+
+        let contact_count = Arc::new(AtomicUsize::new(0));
+        let contact_count_clone = contact_count.clone();
+
+        let (priv_key, _) = generate_test_agent_key();
+        let base_agent = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::Normal {
+                keys: vec![priv_key],
+            },
+        );
+        let (base_connector, agent_handle) = base_agent.spawn_connector();
+
+        let tracked_connector: crate::session::agent::TestAgentConnector = Arc::new(move || {
+            contact_count_clone.fetch_add(1, Ordering::SeqCst);
+            base_connector()
+        });
+
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        // Part A: First trust required (unpinned host key) -> ZERO Agent contact
+        let known_hosts_empty = KnownHostsStore::new(None);
+        let handler_untrusted = SshTransportHandler::new(
+            known_hosts_empty,
+            secrets.clone(),
+            TransportConfig::default(),
+        )
+        .with_test_agent_connector(tracked_connector.clone());
+
+        let host = HostProfile {
+            id: "test-agent-zero-contact".to_string(),
+            name: "test-agent-zero-contact".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        run_scoped_agent_scenario(agent_handle, server, move || async move {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let outcome_tofu = handler_untrusted
+                .connect(&host, "sess-agent-tofu", &cancel, 1700000010)
+                .await;
+            assert!(matches!(
+                outcome_tofu,
+                ConnectionAttemptOutcome::FirstTrustRequired { .. }
+            ));
+            assert_eq!(
+                contact_count.load(Ordering::SeqCst),
+                0,
+                "Agent must NEVER be contacted on FirstTrustRequired!"
+            );
+
+            // Part B: Host key changed (mismatched fingerprint) -> ZERO Agent contact
+            let known_hosts_mismatch = KnownHostsStore::new(None);
+            known_hosts_mismatch
+                .trust_host_key(
+                    "127.0.0.1",
+                    port,
+                    "SHA256:wrong_mismatched_key",
+                    "ssh-ed25519",
+                    1700000000,
+                )
+                .unwrap();
+
+            let handler_mismatch =
+                SshTransportHandler::new(known_hosts_mismatch, secrets, TransportConfig::default())
+                    .with_test_agent_connector(tracked_connector);
+
+            let outcome_mismatch = handler_mismatch
+                .connect(&host, "sess-agent-mismatch", &cancel, 1700000020)
+                .await;
+            match outcome_mismatch {
+                ConnectionAttemptOutcome::Failed { error } => {
+                    assert!(matches!(error, TransportError::HostKeyMismatch { .. }));
+                }
+                other => panic!("Expected HostKeyMismatch, got {:?}", other),
+            }
+            assert_eq!(
+                contact_count.load(Ordering::SeqCst),
+                0,
+                "Agent must NEVER be contacted on HostKeyMismatch!"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_delayed_identities_normal_resume_success() {
+        let (priv_key, pubkey) = generate_test_agent_key();
+        let expected_pk = pubkey.clone();
+        let validator = Arc::new(move |pk: &PublicKey| pk == &expected_pk);
+
+        let server = OwnedMockSshServer::start("any", Some(validator), None, None).await;
+        let port = server.port;
+        let fingerprint = compute_public_key_fingerprint(&server.public_key);
+
+        let known_hosts = KnownHostsStore::new(None);
+        known_hosts
+            .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let reached_notify = Arc::new(tokio::sync::Notify::new());
+        let release_notify = Arc::new(tokio::sync::Notify::new());
+        let fake_agent = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::DelayedIdentities {
+                keys: vec![priv_key],
+                pause_notify: release_notify.clone(),
+                reached_notify: Some(reached_notify.clone()),
+            },
+        );
+        let (connector, agent_handle) = fake_agent.spawn_connector();
+        let handler = SshTransportHandler::new(known_hosts, secrets, TransportConfig::default())
+            .with_test_agent_connector(connector);
+
+        let host = HostProfile {
+            id: "test-agent-resume".to_string(),
+            name: "test-agent-resume".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        run_scoped_agent_scenario(agent_handle, server, move || async move {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let handler_ref = Arc::new(handler);
+            let handler_task = handler_ref.clone();
+
+            let connect_task = tokio::spawn(async move {
+                handler_task
+                    .connect(&host, "sess-agent-resume", &cancel, 1700000010)
+                    .await
+            });
+
+            // 1. Explicit REACHED acknowledgment
+            reached_notify.notified().await;
+
+            // 2. Normal release without invalidation
+            release_notify.notify_waiters();
+
+            // 3. Positive assertion: connection succeeds with normal resume
+            let outcome = connect_task.await.unwrap();
+            assert!(
+                matches!(outcome, ConnectionAttemptOutcome::Connected { .. }),
+                "Expected successful connection on normal resume after delayed identities, got {:?}",
+                outcome
+            );
+            assert!(handler_ref
+                .get_session_handle("sess-agent-resume")
+                .await
+                .is_some());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_auth_rsa_negotiation_error_branch() {
+        let (rsa_priv, _) = generate_test_rsa_agent_key();
+
+        // Server accepts connection and host key is verified, but aborts session
+        // so RSA negotiation encounters a transport error
+        let server = OwnedMockSshServer::start("any", None, None, None).await;
+        let port = server.port;
+        let fp = compute_public_key_fingerprint(&server.public_key);
+
+        let known_hosts = KnownHostsStore::new(None);
+        known_hosts
+            .trust_host_key("127.0.0.1", port, &fp, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+
+        let reached_enum = Arc::new(tokio::sync::Notify::new());
+        let release_enum = Arc::new(tokio::sync::Notify::new());
+        let fake_agent = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::DelayedIdentities {
+                keys: vec![rsa_priv],
+                pause_notify: release_enum.clone(),
+                reached_notify: Some(reached_enum.clone()),
+            },
+        );
+        let (connector, handle) = fake_agent.spawn_connector();
+        let handler = SshTransportHandler::new(known_hosts, secrets, TransportConfig::default())
+            .with_test_agent_connector(connector);
+
+        let host = HostProfile {
+            id: "test-rsa-neg-err".to_string(),
+            name: "test-rsa-neg-err".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        let handle_for_scenario = handle.clone();
+        let server_clone = server.clone();
+        run_scoped_agent_scenario(handle_for_scenario, server, move || async move {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let connect_task = tokio::spawn(async move {
+                handler
+                    .connect(&host, "sess-rsa-neg-err", &cancel, 1700000010)
+                    .await
+            });
+
+            // 1. Await identities request: proves SSH connection & KEX completed
+            reached_enum.notified().await;
+
+            // 2. Disconnect server sessions so client_handle.best_supported_rsa_hash() fails
+            server_clone.disconnect_sessions().await;
+            server_clone.abort_sessions().await;
+
+            // 3. Release agent identities
+            release_enum.notify_waiters();
+
+            let outcome = connect_task.await.unwrap();
+            match outcome {
+                ConnectionAttemptOutcome::Failed { error } => match error {
+                    TransportError::AuthenticationFailed { method, detail } => {
+                        assert_eq!(method, "agent");
+                        assert!(
+                            detail.contains("RSA 签名算法协商失败"),
+                            "Expected detail containing 'RSA 签名算法协商失败', got: {}",
+                            detail
+                        );
+                    }
+                    other => panic!("Expected AuthenticationFailed, got {:?}", other),
+                },
+                other => panic!("Expected failure on RSA negotiation error, got {:?}", other),
+            }
+
+            // ZERO signing requests sent
+            assert_eq!(handle.sign_requests_count(), 0);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn test_agent_lifecycle_guaranteed_teardown_on_induced_failure() {
+        let (priv_key, _) = generate_test_agent_key();
+        let fake_agent = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::Normal {
+                keys: vec![priv_key.clone()],
+            },
+        );
+        let (connector, agent_handle) = fake_agent.spawn_connector();
+        let server = OwnedMockSshServer::start("any", None, None, None).await;
+        let server_port = server.port;
+
+        let host = HostProfile {
+            id: "test-lifecycle-teardown".to_string(),
+            name: "test-lifecycle-teardown".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: server_port,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        let known_hosts = KnownHostsStore::new(None);
+        let fp = compute_public_key_fingerprint(&server.public_key);
+        known_hosts
+            .trust_host_key("127.0.0.1", server_port, &fp, "ssh-ed25519", 1700000000)
+            .unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let handler = SshTransportHandler::new(known_hosts, secrets, TransportConfig::default())
+            .with_test_agent_connector(connector);
+
+        // Path 1 (Induced Failure): run scenario through scoped runner that simulates induced panic
+        let cancel = Arc::new(AtomicBool::new(false));
+        let agent_for_failure = agent_handle.clone();
+        let failure_join = tokio::spawn(run_scoped_agent_scenario(
+            agent_for_failure,
+            server,
+            move || async move {
+                let _ = handler
+                    .connect(&host, "sess-lifecycle-fail", &cancel, 1700000010)
+                    .await;
+                panic!("Induced scenario assertion failure for lifecycle verification");
+            },
+        ))
+        .await;
+
+        assert!(failure_join.is_err(), "Expected scenario task to fail");
+        assert!(
+            failure_join.unwrap_err().is_panic(),
+            "Expected panic unwinding"
+        );
+
+        // Guaranteed teardown check: agent workers and mock server tasks finished, listener socket released
+        assert!(
+            agent_handle.are_all_workers_finished(),
+            "All agent workers must be finished"
+        );
+        assert!(
+            agent_handle.completed_workers_count() > 0,
+            "Workers must have completed"
+        );
+        let socket_check = tokio::net::TcpStream::connect(("127.0.0.1", server_port)).await;
+        assert!(
+            socket_check.is_err(),
+            "Mock SSH server socket must be released on failure teardown"
+        );
+
+        // Path 2 (Success Path): verify the same scoped runner covers the normal success path
+        let fake_agent_ok = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::Normal {
+                keys: vec![priv_key],
+            },
+        );
+        let (connector_ok, agent_handle_ok) = fake_agent_ok.spawn_connector();
+        let server_ok = OwnedMockSshServer::start("any", None, None, None).await;
+        let server_port_ok = server_ok.port;
+
+        let host_ok = HostProfile {
+            id: "test-lifecycle-success".to_string(),
+            name: "test-lifecycle-success".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: server_port_ok,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        let known_hosts_ok = KnownHostsStore::new(None);
+        let fp_ok = compute_public_key_fingerprint(&server_ok.public_key);
+        known_hosts_ok
+            .trust_host_key(
+                "127.0.0.1",
+                server_port_ok,
+                &fp_ok,
+                "ssh-ed25519",
+                1700000000,
+            )
+            .unwrap();
+        let secrets_ok = Arc::new(InMemorySecretStore::new());
+        let handler_ok =
+            SshTransportHandler::new(known_hosts_ok, secrets_ok, TransportConfig::default())
+                .with_test_agent_connector(connector_ok);
+
+        let cancel_ok = Arc::new(AtomicBool::new(false));
+        let agent_for_success = agent_handle_ok.clone();
+        run_scoped_agent_scenario(agent_for_success, server_ok, move || async move {
+            let outcome = handler_ok
+                .connect(&host_ok, "sess-lifecycle-ok", &cancel_ok, 1700000020)
+                .await;
+            assert!(matches!(
+                outcome,
+                ConnectionAttemptOutcome::Connected { .. }
+            ));
+        })
+        .await;
+
+        assert!(agent_handle_ok.are_all_workers_finished());
+        assert!(agent_handle_ok.completed_workers_count() > 0);
+        let socket_check_ok = tokio::net::TcpStream::connect(("127.0.0.1", server_port_ok)).await;
+        assert!(
+            socket_check_ok.is_err(),
+            "Mock SSH server socket must be released on success path"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fake_agent_handle_repeat_and_concurrent_stop() {
+        let (priv_key, _) = generate_test_agent_key();
+        let fake_agent = crate::session::agent::tests::FakeSshAgent::new(
+            crate::session::agent::tests::FakeAgentBehavior::Normal {
+                keys: vec![priv_key],
+            },
+        );
+        let (connector, handle) = fake_agent.spawn_connector();
+
+        // 1. Initial state before any worker spawned: must not report vacuous completion
+        assert!(!handle.are_all_workers_finished());
+        assert_eq!(handle.total_workers_spawned(), 0);
+        assert_eq!(handle.completed_workers_count(), 0);
+
+        // 2. Spawn a worker via client connect
+        let client_fut = connector();
+        let _client = client_fut.await.expect("agent client connect");
+        assert_eq!(handle.total_workers_spawned(), 1);
+
+        // 3. First stop call
+        handle.stop().await;
+        assert!(handle.are_all_workers_finished());
+        assert_eq!(handle.completed_workers_count(), 1);
+
+        // 4. Sequential repeated stop calls: single-consumer join-once semantics
+        // Must be safe, idempotent, and never re-poll consumed JoinHandles
+        handle.stop().await;
+        handle.stop().await;
+        assert!(handle.are_all_workers_finished());
+        assert_eq!(handle.completed_workers_count(), 1);
+
+        // 5. Concurrent stop calls across tasks
+        let h1 = handle.clone();
+        let h2 = handle.clone();
+        let (r1, r2) = tokio::join!(
+            tokio::spawn(async move { h1.stop().await }),
+            tokio::spawn(async move { h2.stop().await }),
+        );
+        assert!(r1.is_ok());
+        assert!(r2.is_ok());
+        assert!(handle.are_all_workers_finished());
+        assert_eq!(handle.completed_workers_count(), 1);
+    }
+
+    #[tokio::test]
+    #[cfg(not(windows))]
+    async fn test_agent_auth_rejected_on_non_windows_platform() {
+        let known_hosts = KnownHostsStore::new(None);
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let handler = SshTransportHandler::new(known_hosts, secrets, TransportConfig::default());
+        let host = HostProfile {
+            id: "test-agent-non-windows".to_string(),
+            name: "test-agent-non-windows".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 22,
+            protocol: HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Agent,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let outcome = handler
+            .connect(&host, "sess-agent-non-win", &cancel, 1700000000)
+            .await;
+        match outcome {
+            ConnectionAttemptOutcome::Failed { error } => {
+                assert!(matches!(error, TransportError::UnsupportedAuthMethod(_)));
+            }
+            other => panic!(
+                "Expected UnsupportedAuthMethod on non-Windows, got {:?}",
+                other
+            ),
+        }
+    }
+
+    #[test]
+    fn test_atomic_sftp_gate_lifecycle_and_single_ownership() {
+        let gate = AtomicSftpGate::new();
+        assert_eq!(gate.state(), AtomicSftpGateState::Idle);
+
+        // Transition Idle -> Opening
+        assert!(gate.try_start_opening().is_ok());
+        assert_eq!(gate.state(), AtomicSftpGateState::Opening);
+
+        // Concurrent/second open fails with Busy
+        assert_eq!(gate.try_start_opening(), Err(AtomicGateError::Busy));
+
+        // Release opening to idle (e.g. pre-dispatch refusal)
+        assert!(gate.release_opening_to_idle().is_ok());
+        assert_eq!(gate.state(), AtomicSftpGateState::Idle);
+
+        // Re-acquire to Opening then mark Acquired
+        assert!(gate.try_start_opening().is_ok());
+        assert!(gate.mark_acquired().is_ok());
+        assert_eq!(gate.state(), AtomicSftpGateState::Acquired);
+
+        // Busy while acquired
+        assert_eq!(gate.try_start_opening(), Err(AtomicGateError::Busy));
+
+        // Release acquired back to Idle
+        assert!(gate.release_acquired().is_ok());
+        assert_eq!(gate.state(), AtomicSftpGateState::Idle);
+
+        // Test sticky indeterminate
+        assert!(gate.try_start_opening().is_ok());
+        gate.mark_indeterminate();
+        assert_eq!(gate.state(), AtomicSftpGateState::Indeterminate);
+
+        // Indeterminate rejects subsequent attempts and cannot be released to idle or acquired
+        assert_eq!(
+            gate.try_start_opening(),
+            Err(AtomicGateError::Indeterminate)
+        );
+        assert_eq!(
+            gate.release_opening_to_idle(),
+            Err(AtomicGateError::Indeterminate)
+        );
+        assert_eq!(gate.release_acquired(), Err(AtomicGateError::Indeterminate));
+        assert_eq!(gate.state(), AtomicSftpGateState::Indeterminate);
+    }
+
+    #[test]
+    fn test_cloned_handle_shares_gate_while_fresh_handle_gets_new_gate() {
+        let gate = Arc::new(AtomicSftpGate::new());
+        assert_eq!(gate.state(), AtomicSftpGateState::Idle);
+
+        // Cloned Arc shares state
+        let gate_clone = Arc::clone(&gate);
+        assert!(gate.try_start_opening().is_ok());
+        assert_eq!(gate_clone.state(), AtomicSftpGateState::Opening);
+        assert_eq!(gate_clone.try_start_opening(), Err(AtomicGateError::Busy));
+
+        gate.mark_indeterminate();
+        assert_eq!(gate_clone.state(), AtomicSftpGateState::Indeterminate);
+
+        // A new handle gets a completely fresh gate
+        let fresh_gate = AtomicSftpGate::new();
+        assert_eq!(fresh_gate.state(), AtomicSftpGateState::Idle);
+        assert!(fresh_gate.try_start_opening().is_ok());
+
+        // Old gate was never reset
+        assert_eq!(gate.state(), AtomicSftpGateState::Indeterminate);
     }
 }

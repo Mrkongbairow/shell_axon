@@ -69,4 +69,8 @@ pub struct AiChatRequest {
     pub request_id: Option<String>,
     #[serde(default, alias = "conversationId")]
     pub conversation_id: Option<String>,
+    #[serde(default, alias = "logSnapshotId")]
+    pub log_snapshot_id: Option<String>,
+    #[serde(default, alias = "logApprovalToken")]
+    pub log_approval_token: Option<String>,
 }

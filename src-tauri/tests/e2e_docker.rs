@@ -774,6 +774,7 @@ async fn start_pty(conn: &Conn, session_id: &str, cols: u16, rows: u16) -> PtyHa
         channel,
         rx,
         cancel.clone(),
+        Arc::new(AtomicBool::new(false)),
         sinks,
         |_, _, _| {},
     ));
@@ -797,9 +798,29 @@ async fn pty_prompt_and_echo_roundtrip() {
     let pty = start_pty(&conn, "sess-pty-echo", 80, 24).await;
 
     pty.wait_for_any_output(Duration::from_secs(10)).await;
-    let token = unique("echo-token");
-    pty.send(format!("echo {token}\n").as_bytes());
-    pty.wait_for(&token, Duration::from_secs(10)).await;
+    let initial = pty.text();
+    assert!(
+        !initial.is_empty(),
+        "the initial PTY stream must produce prompt/banner output"
+    );
+
+    // Require genuine remotely computed output absent from the sent command.
+    // The sent command sends arithmetic $((987654 + 111111)), so the literal computed
+    // token "PTY_COMPUTED_1098765" is not present in the sent input keystrokes.
+    let expected = format!("PTY_COMPUTED_{}", 987654 + 111111);
+    assert!(
+        !initial.contains(&expected),
+        "computed sentinel must not be present in initial stream"
+    );
+
+    pty.send(b"printf 'PTY_COMPUTED_%d\\n' $((987654 + 111111))\n");
+    pty.wait_for(&expected, Duration::from_secs(10)).await;
+
+    let final_output = pty.text();
+    assert!(
+        final_output.contains(&expected),
+        "eventual PTY stream must contain the remotely computed sentinel; saw:\n{final_output}"
+    );
 
     pty.join.abort();
 }
@@ -976,6 +997,7 @@ async fn pty_large_output_is_bounded() {
         channel,
         rx,
         cancel.clone(),
+        Arc::new(AtomicBool::new(false)),
         sinks,
         |_, _, _| {},
     ));
@@ -1313,16 +1335,29 @@ async fn sftp_upload_then_download_roundtrip() {
     let conn = connect_password("sess-sftp-xfer").await;
     let manager = SftpManager::new();
 
-    let size = 256 * 1024;
-    let (staging, hash) = make_staging_file(size);
+    let size: usize = 256 * 1024;
+    // Meaningful deterministic nontrivial contents for this selected roundtrip
+    let payload: Vec<u8> = (0..size)
+        .map(|i| (((i * 31 + 17) ^ (i >> 8)) & 0xff) as u8)
+        .collect();
+
+    let staging = std::env::temp_dir().join(format!("shellaxon-e2e-{}.bin", unique("stage")));
+    std::fs::write(&staging, &payload).expect("write nontrivial staging file");
+    let original_hash = hex::encode(Sha256::digest(&payload));
     let remote = format!("{SFTP_ROOT}/{}", unique("upload"));
 
-    let ticket = upload_ticket(&conn, staging.clone(), size, hash, remote.clone());
+    let ticket = upload_ticket(
+        &conn,
+        staging.clone(),
+        size as u64,
+        original_hash.clone(),
+        remote.clone(),
+    );
     let uploaded = manager
         .execute_upload(Some(conn.handle.as_ref()), false, &ticket)
         .await
         .expect("upload");
-    assert!(uploaded);
+    assert!(uploaded, "upload must return true on success");
 
     // Download it back and compare byte-for-byte.
     let dest = std::env::temp_dir().join(format!("shellaxon-e2e-{}.bin", unique("dl")));
@@ -1339,10 +1374,19 @@ async fn sftp_upload_then_download_roundtrip() {
         .expect("download");
 
     let downloaded = std::fs::read(&dest).expect("read downloaded file");
-    assert_eq!(downloaded.len() as u64, size);
-    assert!(
-        downloaded.iter().all(|b| *b == 0),
-        "the downloaded bytes must match the uploaded content"
+    assert_eq!(
+        downloaded.len(),
+        size,
+        "the downloaded file length must match original size exactly"
+    );
+    let downloaded_hash = hex::encode(Sha256::digest(&downloaded));
+    assert_eq!(
+        downloaded_hash, original_hash,
+        "freshly computed downloaded SHA256 must match original upload SHA256"
+    );
+    assert_eq!(
+        downloaded, payload,
+        "the downloaded bytes must match original nontrivial payload byte-for-byte"
     );
 
     // Clean up both sides.

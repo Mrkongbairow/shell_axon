@@ -190,6 +190,7 @@ describe('SftpPanel & Auxiliary Tools Workflow', () => {
         transfers: [],
         activeHostId: 'web-prod-01',
         activeSessionId: 'sess-demo-01',
+        activeSessionStatus: 'connected',
         onReviewCommand,
       },
     });
@@ -303,20 +304,40 @@ describe('SftpPanel & Auxiliary Tools Workflow', () => {
       },
     });
 
-    await flushUi();
+    try {
+      await flushUi();
 
-    const snipTab = target.querySelector('[data-testid="tool-tab-snippets"]') as HTMLButtonElement;
-    snipTab.click();
-    await flushUi();
+      const snipTab = target.querySelector('[data-testid="tool-tab-snippets"]') as HTMLButtonElement;
+      snipTab.click();
+      await flushUi();
 
-    // A high-risk-looking snippet with no typed capability must not open a review
-    // dialog that could never be approved, and must not send a raw command.
-    // Only snippets carrying a capability expose the review button.
-    const reviewButtons = target.querySelectorAll('.btn-snip-action.review');
-    expect(reviewButtons.length).toBe(1);
-    expect(onReviewCommand).not.toHaveBeenCalled();
+      // Catalog entries without a typed capability (manual prefill commands like snip-1)
+      // expose only manual execution/prefill and never render a review button.
+      // Only snippets carrying a controlled capability (snip-3 service_control and
+      // snip-7 service_inspect) expose the review button in catalog order.
+      const reviewButtons = target.querySelectorAll('.btn-snip-action.review');
+      expect(reviewButtons.length).toBe(2);
+      expect(Array.from(reviewButtons).map((btn) => btn.getAttribute('data-testid'))).toEqual([
+        'snippet-review-snip-3',
+        'snippet-review-snip-7',
+      ]);
 
-    unmount(component);
+      const cards = Array.from(target.querySelectorAll('.snippet-card'));
+      const nginxCard = cards.find(
+        (card) => card.querySelector('.snip-title')?.textContent?.trim() === '检查 Nginx 状态'
+      ) ?? null;
+      expect(nginxCard).not.toBeNull();
+      if (!nginxCard) throw new Error('Expected "检查 Nginx 状态" card to be present');
+
+      expect(nginxCard.querySelector('.btn-snip-action.review')).toBeNull();
+      const prefillBtn = nginxCard.querySelector('.btn-snip-action.execute');
+      expect(prefillBtn).not.toBeNull();
+      if (!prefillBtn) throw new Error('Expected manual prefill button on "检查 Nginx 状态" card');
+
+      expect(onReviewCommand).not.toHaveBeenCalled();
+    } finally {
+      await unmount(component);
+    }
   });
 
   it('displays docker containers, safe logs viewer modal, and crontab tasks', async () => {
@@ -329,6 +350,7 @@ describe('SftpPanel & Auxiliary Tools Workflow', () => {
         transfers: [],
         activeHostId: 'web-prod-01',
         activeSessionId: 'sess-demo-01',
+        activeSessionStatus: 'connected',
         onPrefillCommand,
         onReviewCommand,
       },
@@ -550,6 +572,7 @@ describe('SftpPanel & Auxiliary Tools Workflow', () => {
         transfers: [],
         activeHostId: 'web-prod-01',
         activeSessionId: 'sess-demo-01',
+        activeSessionStatus: 'connected',
         onReviewCommand,
       },
     });

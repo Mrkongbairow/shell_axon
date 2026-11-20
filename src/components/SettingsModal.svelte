@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, onDestroy, untrack } from 'svelte';
   import {
     getSecurityPolicySummary,
     listAiProviders,
@@ -23,20 +23,102 @@
   } from '../services/tauriClient';
   import type { SecurityPolicySummary, RedactionResult } from '../types/security';
   import type { AiProviderConfig, AppSettings, AuditEventItem, ProviderStatus } from '../types/workspace';
+  import type { AiConfigMutationEvent } from '../services/aiConfigSync';
+  import LocalDataStatusPanel from './LocalDataStatusPanel.svelte';
 
   interface Props {
     isOpen: boolean;
     onClose: () => void;
+    onAiConfigMutated?: (mutation: AiConfigMutationEvent) => void;
+    onSettingsSaved?: (settings: AppSettings) => void;
+    isIsolatedTrial?: boolean;
+    memoryOnlyCredentials?: boolean;
+    profileLoadError?: string | null;
+    isLoadingRuntimeProfile?: boolean;
   }
 
-  let { isOpen, onClose }: Props = $props();
+  let {
+    isOpen,
+    onClose,
+    onAiConfigMutated,
+    onSettingsSaved,
+    isIsolatedTrial = false,
+    memoryOnlyCredentials = false,
+    profileLoadError = null,
+    isLoadingRuntimeProfile = false,
+  }: Props = $props();
 
-  let activeTab = $state<'security' | 'providers' | 'preferences' | 'audit'>('security');
+  let isDestroyed = false;
+  onDestroy(() => {
+    isDestroyed = true;
+  });
+
+  let mutationRevision = 0;
+  let settingsReadRevision = 0;
+  let activeSaveTransactionId = 0;
+  let committedSettingsVersion = 0;
+  let isSavingPreferences = $state(false);
+
+  const PREFERENCE_FIELDS = ['terminalFontSize', 'terminalScrollbackLines', 'maxContextBytes'] as const;
+  type PreferenceField = (typeof PREFERENCE_FIELDS)[number];
+
+  const preferenceIntentRevs: Record<PreferenceField, number> = {
+    terminalFontSize: 0,
+    terminalScrollbackLines: 0,
+    maxContextBytes: 0,
+  };
+
+  function recordPreferenceFieldIntent(field: PreferenceField) {
+    preferenceIntentRevs[field] = (preferenceIntentRevs[field] ?? 0) + 1;
+  }
+
+  function trackPreferenceInput(node: HTMLInputElement, field: PreferenceField) {
+    const handler = () => recordPreferenceFieldIntent(field);
+    node.addEventListener('input', handler);
+    node.addEventListener('change', handler);
+    return {
+      destroy() {
+        node.removeEventListener('input', handler);
+        node.removeEventListener('change', handler);
+      },
+    };
+  }
+
+  function arbitratePreferenceRead(
+    fetched: AppSettings,
+    baseline: AppSettings | null,
+    startIntentRevs: Record<PreferenceField, number> | null
+  ) {
+    if (!appSettings) {
+      appSettings = fetched;
+      return;
+    }
+
+    const merged: AppSettings = { ...fetched };
+
+    for (const field of PREFERENCE_FIELDS) {
+      const hasIntent = startIntentRevs
+        ? (preferenceIntentRevs[field] ?? 0) > (startIntentRevs[field] ?? 0)
+        : false;
+      const hasValueChanged = baseline ? appSettings[field] !== baseline[field] : false;
+      const isDirty = hasIntent || hasValueChanged;
+
+      if (isDirty) {
+        merged[field] = appSettings[field];
+      } else {
+        merged[field] = fetched[field];
+      }
+    }
+
+    appSettings = merged;
+  }
+  let activeTab = $state<'security' | 'providers' | 'preferences' | 'audit'>('providers');
   let policySummary = $state<SecurityPolicySummary | null>(null);
   let isPolicyLoading = $state(true);
   let policyLoadError = $state<string | null>(null);
   let providers = $state<AiProviderConfig[]>([]);
   let appSettings = $state<AppSettings | null>(null);
+  let preferencesSaveError = $state<string | null>(null);
   let auditEvents = $state<AuditEventItem[]>([]);
   let auditVerifyResult = $state<AuditVerification | null>(null);
 
@@ -154,13 +236,19 @@
 
   $effect(() => {
     if (isOpen) {
-      loadAllData();
+      untrack(() => {
+        void loadAllData();
+      });
     }
   });
 
   async function loadAllData() {
     isPolicyLoading = true;
     policyLoadError = null;
+    const fetchRevision = ++settingsReadRevision;
+    const versionAtReadStart = committedSettingsVersion;
+    const baselineAtReadStart = appSettings ? { ...appSettings } : null;
+    const intentRevsAtReadStart = { ...preferenceIntentRevs };
     try {
       policySummary = await getSecurityPolicySummary();
     } catch (err) {
@@ -172,8 +260,15 @@
 
     try {
       providers = await listAiProviders();
-      appSettings = await getAppSettings();
+      const fetchedSettings = await getAppSettings();
       auditEvents = await getAuditEvents();
+      if (isDestroyed || !isOpen || fetchRevision !== settingsReadRevision) return;
+
+      // Stale read check: older read completion cannot overwrite newer accepted settings or in-flight save drafts
+      if (!isSavingPreferences && committedSettingsVersion <= versionAtReadStart) {
+        arbitratePreferenceRead(fetchedSettings, baselineAtReadStart, intentRevsAtReadStart);
+      }
+
       const selected = providers.find((provider) => provider.isDefault) ?? providers[0];
       if (selected && !isEditingProvider) openEditProvider(selected);
     } catch {
@@ -232,6 +327,50 @@
   const activeProviderConfig = $derived(
     providers.find((p) => p.id === providerFormId) ?? null
   );
+
+  function getKeyFieldHint(): string {
+    if (providerFormId === 'ollama') {
+      return '本地模型无需密钥';
+    }
+    if (isIsolatedTrial || memoryOnlyCredentials) {
+      if (activeProviderConfig?.hasApiKey === true) {
+        return '试验模式：仅内存保存，留空保留现有密钥';
+      }
+      return '试验模式：仅内存保存，退出即失效';
+    }
+    if (isLoadingRuntimeProfile) {
+      return '正在检测存储状态...';
+    }
+    if (profileLoadError) {
+      return '密钥存储状态未经验证';
+    }
+    if (activeProviderConfig?.hasApiKey === true) {
+      return '留空保留现有密钥';
+    }
+    if (activeProviderConfig?.hasApiKey === false) {
+      return '未配置密钥';
+    }
+    return '密钥状态未知';
+  }
+
+  function getKeyFieldPlaceholder(): string {
+    if (providerFormId === 'ollama') {
+      return '本地无需密钥';
+    }
+    if (isIsolatedTrial || memoryOnlyCredentials) {
+      if (activeProviderConfig?.hasApiKey === true) {
+        return '••••••••••••••••';
+      }
+      return '输入 API Key (退出即销毁)';
+    }
+    if (isLoadingRuntimeProfile || profileLoadError) {
+      return '输入 API Key';
+    }
+    if (activeProviderConfig?.hasApiKey === true) {
+      return '••••••••••••••••';
+    }
+    return '输入 API Key';
+  }
 
   /**
    * Human-readable label for each provider status.
@@ -330,10 +469,13 @@
       return;
     }
 
+    const savedProviderId = id;
+    const isCredentialUpdated = authDef.requiresKey ? Boolean(providerFormKey.trim()) : false;
+
     try {
       await saveAiProvider(
         {
-          id,
+          id: savedProviderId,
           name,
           protocol: authDef.protocol,
           baseUrl: url,
@@ -349,18 +491,100 @@
         },
         authDef.requiresKey ? (providerFormKey.trim() || undefined) : undefined
       );
-
-      providers = await listAiProviders();
-      isEditingProvider = true;
     } catch (err) {
       providerFormError = err instanceof Error ? err.message : String(err);
+      return;
+    }
+
+    // Safe notification: emitted strictly after successful persistence; never contains credentials
+    onAiConfigMutated?.({
+      type: 'provider_saved',
+      revision: ++mutationRevision,
+      providerId: savedProviderId,
+      credentialUpdated: isCredentialUpdated,
+    });
+
+    const baselineBeforeRefresh = appSettings ? { ...appSettings } : null;
+    const intentRevsBeforeRefresh = { ...preferenceIntentRevs };
+    try {
+      providers = await listAiProviders();
+      const refreshedSettings = await getAppSettings();
+      if (!isDestroyed) {
+        if (isSavingPreferences) {
+          appSettings = {
+            ...refreshedSettings,
+            terminalFontSize: appSettings?.terminalFontSize ?? refreshedSettings.terminalFontSize,
+            terminalScrollbackLines: appSettings?.terminalScrollbackLines ?? refreshedSettings.terminalScrollbackLines,
+            maxContextBytes: appSettings?.maxContextBytes ?? refreshedSettings.maxContextBytes,
+          };
+        } else {
+          arbitratePreferenceRead(refreshedSettings, baselineBeforeRefresh, intentRevsBeforeRefresh);
+        }
+      }
+      const updated = providers.find((p) => p.id === savedProviderId);
+      if (updated) {
+        providerFormDefault = updated.isDefault;
+      }
+      isEditingProvider = true;
+    } catch (err) {
+      const readMsg = err instanceof Error ? err.message : String(err);
+      providerFormError = `配置已成功保存，但刷新设置列表失败：${readMsg}`;
     }
   }
 
   async function handleDeleteProvider(id: string) {
     if (confirm('确定要删除该 AI 提供商配置吗？')) {
-      await deleteAiProvider(id);
-      providers = await listAiProviders();
+      providerFormError = null;
+      const targetId = id;
+      let deleted = false;
+      try {
+        deleted = await deleteAiProvider(targetId);
+      } catch (err) {
+        providerFormError = err instanceof Error ? err.message : String(err);
+        return;
+      }
+
+      if (!deleted) {
+        providerFormError = '未找到该 AI 提供商配置或未执行删除，请刷新列表重试';
+        return;
+      }
+
+      onAiConfigMutated?.({
+        type: 'provider_deleted',
+        revision: ++mutationRevision,
+        providerId: targetId,
+      });
+
+      const baselineBeforeRefresh = appSettings ? { ...appSettings } : null;
+      const intentRevsBeforeRefresh = { ...preferenceIntentRevs };
+      try {
+        providers = await listAiProviders();
+        const refreshedSettings = await getAppSettings();
+        if (!isDestroyed) {
+          if (isSavingPreferences) {
+            appSettings = {
+              ...refreshedSettings,
+              terminalFontSize: appSettings?.terminalFontSize ?? refreshedSettings.terminalFontSize,
+              terminalScrollbackLines: appSettings?.terminalScrollbackLines ?? refreshedSettings.terminalScrollbackLines,
+              maxContextBytes: appSettings?.maxContextBytes ?? refreshedSettings.maxContextBytes,
+            };
+          } else {
+            arbitratePreferenceRead(refreshedSettings, baselineBeforeRefresh, intentRevsBeforeRefresh);
+          }
+        }
+        if (providerFormId === targetId) {
+          const next = providers.find((p) => p.isDefault) ?? providers[0];
+          if (next) {
+            openEditProvider(next);
+          } else {
+            isEditingProvider = false;
+            providerFormId = null;
+          }
+        }
+      } catch (err) {
+        const readMsg = err instanceof Error ? err.message : String(err);
+        providerFormError = `提供商已成功删除，但刷新列表失败：${readMsg}`;
+      }
     }
   }
 
@@ -492,15 +716,31 @@
       return;
     }
     importBusy = true;
+    let outcome: ImportOutcome;
     try {
-      importOutcome = await importConfiguration(importText, importMode);
-      // The import changed hosts, groups and providers, so refresh what is on screen.
-      providers = await listAiProviders();
-      await reloadKnownHosts();
+      outcome = await importConfiguration(importText, importMode);
+      importOutcome = outcome;
     } catch (err) {
       importError = err instanceof Error ? err.message : String(err);
+      return;
     } finally {
       importBusy = false;
+    }
+
+    // Safe notification: emitted strictly after successful import; never contains raw imported data
+    onAiConfigMutated?.({
+      type: 'config_imported',
+      revision: ++mutationRevision,
+    });
+
+    try {
+      // The import changed hosts, groups and providers, so refresh what is on screen.
+      providers = await listAiProviders();
+      appSettings = await getAppSettings();
+      await reloadKnownHosts();
+    } catch (err) {
+      const readMsg = err instanceof Error ? err.message : String(err);
+      importError = `配置已成功导入，但刷新界面列表失败：${readMsg}`;
     }
   }
 
@@ -557,9 +797,60 @@
   }
 
   async function handleSaveAppSettings() {
-    if (appSettings) {
-      await saveAppSettings(appSettings);
-      alert('偏好设置已保存');
+    if (!appSettings || isSavingPreferences || isDestroyed) return;
+    isSavingPreferences = true;
+    preferencesSaveError = null;
+    const saveTx = ++activeSaveTransactionId;
+    const dispatchedSnapshot: AppSettings = { ...appSettings };
+
+    try {
+      const saved = await saveAppSettings(dispatchedSnapshot);
+      if (isDestroyed) return;
+
+      committedSettingsVersion++;
+
+      if (appSettings) {
+        // Acknowledge persisted values while preserving any newer unsaved modal draft edits
+        const merged: AppSettings = { ...saved };
+        if (appSettings.terminalFontSize !== dispatchedSnapshot.terminalFontSize) {
+          merged.terminalFontSize = appSettings.terminalFontSize;
+        }
+        if (appSettings.terminalScrollbackLines !== dispatchedSnapshot.terminalScrollbackLines) {
+          merged.terminalScrollbackLines = appSettings.terminalScrollbackLines;
+        }
+        if (appSettings.maxContextBytes !== dispatchedSnapshot.maxContextBytes) {
+          merged.maxContextBytes = appSettings.maxContextBytes;
+        }
+        if (appSettings.autoRedactContext !== dispatchedSnapshot.autoRedactContext) {
+          merged.autoRedactContext = appSettings.autoRedactContext;
+        }
+        if (appSettings.executionMode !== dispatchedSnapshot.executionMode) {
+          merged.executionMode = appSettings.executionMode;
+        }
+        if (appSettings.defaultAiProviderId !== dispatchedSnapshot.defaultAiProviderId) {
+          merged.defaultAiProviderId = appSettings.defaultAiProviderId;
+        }
+        appSettings = merged;
+      } else {
+        appSettings = saved;
+      }
+
+      onAiConfigMutated?.({
+        type: 'settings_saved',
+        revision: ++mutationRevision,
+      });
+      onSettingsSaved?.(saved);
+
+      if (isOpen) {
+        alert('偏好设置已保存');
+      }
+    } catch (err) {
+      if (isDestroyed) return;
+      preferencesSaveError = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (activeSaveTransactionId === saveTx) {
+        isSavingPreferences = false;
+      }
     }
   }
 
@@ -594,7 +885,18 @@
             <circle cx="12" cy="12" r="3" />
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
           </svg>
-          <h2 id="settings-title">AI SSH · 设置</h2>
+          <h2 id="settings-title">工作区设置</h2>
+          <span class="settings-subtitle">
+            {#if activeTab === 'providers'}
+              / AI 服务与模型配置
+            {:else if activeTab === 'security'}
+              / 安全策略与凭据
+            {:else if activeTab === 'preferences'}
+              / 通用与偏好设置
+            {:else if activeTab === 'audit'}
+              / 操作审计与存储
+            {/if}
+          </span>
         </div>
         <button class="close-btn" onclick={onClose} aria-label="关闭设置">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
@@ -604,18 +906,10 @@
         </button>
       </header>
 
-      <div class="modal-tabs" role="tablist">
-        <span class="nav-section-title">安全边界</span>
-        <button
-          class="tab-btn"
-          class:active={activeTab === 'security'}
-          onclick={() => (activeTab = 'security')}
-          role="tab"
-          aria-selected={activeTab === 'security'}
-          data-testid="tab-security-policy"
-        >安全策略</button>
+      <div class="modal-tabs" role="tablist" aria-label="设置分类">
         <span class="nav-section-title">智能功能</span>
         <button
+          type="button"
           class="tab-btn"
           class:active={activeTab === 'providers'}
           onclick={() => (activeTab = 'providers')}
@@ -623,7 +917,21 @@
           aria-selected={activeTab === 'providers'}
           data-testid="tab-providers"
         >✦ AI 服务 ({providers.length})</button>
+
+        <span class="nav-section-title">安全边界</span>
         <button
+          type="button"
+          class="tab-btn"
+          class:active={activeTab === 'security'}
+          onclick={() => (activeTab = 'security')}
+          role="tab"
+          aria-selected={activeTab === 'security'}
+          data-testid="tab-security-policy"
+        >安全策略</button>
+
+        <span class="nav-section-title">偏好与沙盒</span>
+        <button
+          type="button"
           class="tab-btn"
           class:active={activeTab === 'preferences'}
           onclick={() => (activeTab = 'preferences')}
@@ -631,8 +939,10 @@
           aria-selected={activeTab === 'preferences'}
           data-testid="tab-preferences"
         >上下文与偏好</button>
+
         <span class="nav-section-title">安全与管理</span>
         <button
+          type="button"
           class="tab-btn"
           class:active={activeTab === 'audit'}
           onclick={() => (activeTab = 'audit')}
@@ -834,17 +1144,19 @@
             <aside class="provider-rail" aria-label="AI 服务商列表">
               <div class="provider-rail-head">
                 <div>
-                  <h3>服务商</h3>
+                  <h3>AI 服务商</h3>
                   <span>{providers.length} 个内置适配器</span>
                 </div>
               </div>
               <div class="provider-list">
                 {#each providers as provider (provider.id)}
                   <button
+                    type="button"
                     class="provider-card"
                     class:active={providerFormId === provider.id}
                     onclick={() => openEditProvider(provider)}
                     data-testid={`provider-card-${provider.id}`}
+                    aria-pressed={providerFormId === provider.id}
                   >
                     <span class="provider-avatar">{provider.name.slice(0, 1).toUpperCase()}</span>
                     <span class="provider-card-copy">
@@ -861,16 +1173,26 @@
                   </button>
                 {/each}
               </div>
-              <p class="provider-boundary">为防止密钥外传，远程提供商仅允许官方权威域名；Ollama 仅允许本机回环地址。</p>
+              <p class="provider-boundary">
+                端点规范：仅支持各服务商官方远程 HTTPS 端点与 Ollama 本地回环地址 (127.0.0.1 / localhost)。
+              </p>
             </aside>
 
             <section class="provider-config-pane">
               <div class="provider-page-head">
                 <div>
-                  <h2>AI 服务</h2>
-                  <p>连接你选择的模型，让 AI 参与当前远程工作流。</p>
+                  <h2>{providerFormId === 'ollama' ? 'Ollama 本地模型服务' : `${providerFormName || 'AI'} 官方服务商`}</h2>
+                  <p>{providerFormId === 'ollama' ? '连接本地 Ollama 回环服务 (127.0.0.1 / localhost)，提供本地模型命令建议与排障分析。无需网络连接与 API 密钥。' : '连接官方标准 API，提供命令建议与排障分析提议。所有输出仅具有建议权。'}</p>
                 </div>
-                <span class="security-chip">密钥留在原生保密仓</span>
+                {#if isIsolatedTrial || memoryOnlyCredentials}
+                  <span class="security-chip trial" data-testid="provider-security-chip">密钥仅存留于内存（退出即销毁）</span>
+                {:else if isLoadingRuntimeProfile}
+                  <span class="security-chip pending" data-testid="provider-security-chip">正在检测存储状态...</span>
+                {:else if profileLoadError}
+                  <span class="security-chip error" data-testid="provider-security-chip">密钥存储状态未经验证</span>
+                {:else}
+                  <span class="security-chip" data-testid="provider-security-chip">密钥留在原生保密仓</span>
+                {/if}
               </div>
 
               <form onsubmit={handleSaveProvider} class="modal-form provider-config-form">
@@ -894,7 +1216,7 @@
 
                 <h4 class="form-section-title">连接配置</h4>
 
-                {#if providerFormError}<div class="form-error">{providerFormError}</div>{/if}
+                {#if providerFormError}<div class="form-error" role="alert">{providerFormError}</div>{/if}
 
                 <div class="form-row">
                   <label for="p-type">服务商类型</label>
@@ -912,40 +1234,37 @@
                 <div class="form-row"><label for="p-proto">接口协议</label><input id="p-proto" type="text" value={providerFormProtocol} disabled class="input-disabled" /></div>
                 <div class="form-row"><label for="p-url">API Base URL</label><input id="p-url" type="text" bind:value={providerFormUrl} required /></div>
                 <div class="form-row">
-                  <label for="p-key">API Key <small>{providerFormId === 'ollama' ? '本地模型无需密钥' : '留空保留现有密钥'}</small></label>
-                  <input id="p-key" type="password" bind:value={providerFormKey} placeholder={providerFormId === 'ollama' ? '本地无需密钥' : '••••••••••••••••'} disabled={providerFormId === 'ollama'} />
+                  <label for="p-key">API Key <small>{getKeyFieldHint()}</small></label>
+                  <input
+                    id="p-key"
+                    type="password"
+                    bind:value={providerFormKey}
+                    placeholder={getKeyFieldPlaceholder()}
+                    disabled={providerFormId === 'ollama'}
+                    autocomplete="new-password"
+                  />
                 </div>
 
-                <h4 class="form-section-title">模型参数</h4>
-
-                <div class="model-params-grid">
-                  <div class="form-row"><label for="p-model">默认模型</label><input id="p-model" type="text" bind:value={providerFormModel} required /></div>
-                  <div class="form-row"><label for="p-timeout">请求超时（秒）</label><input id="p-timeout" type="number" min="5" max="300" bind:value={providerFormTimeout} /></div>
-                  <div class="form-row">
-                    <label for="p-temperature">温度 (0 ~ 2)</label>
-                    <input id="p-temperature" type="number" step="0.1" min="0" max="2" bind:value={providerFormTemperature} data-testid="input-temperature" />
-                  </div>
-                  <div class="form-row">
-                    <label for="p-max-tokens">最大输出 Token (1 ~ 128000)</label>
-                    <input id="p-max-tokens" type="number" min="1" max="128000" bind:value={providerFormMaxTokens} data-testid="input-max-tokens" />
-                  </div>
-                  <div class="form-row">
-                    <label for="p-retries">传输失败重试次数 (0 ~ 5)</label>
-                    <input id="p-retries" type="number" min="0" max="5" bind:value={providerFormMaxRetries} data-testid="input-max-retries" />
-                  </div>
-                  <div class="form-row">
-                    <label for="p-stream">流式响应</label>
-                    <label class="inline-check">
-                      <input id="p-stream" type="checkbox" bind:checked={providerFormStream} data-testid="checkbox-stream" />
-                      <span>逐字返回；关闭后长回答会一次性到达</span>
-                    </label>
-                  </div>
+                <div class="test-and-fetch-actions">
+                  <button
+                    type="button"
+                    class="action-link test-action"
+                    onclick={() => providerFormId && handleTestProvider(providerFormId)}
+                    disabled={!providerFormId || testingProviderId === providerFormId}
+                    data-testid="btn-test-provider"
+                  >{testingProviderId === providerFormId ? '测试中…' : '测试连接'}</button>
+                  <button
+                    type="button"
+                    class="action-link"
+                    onclick={() => providerFormId && handleFetchModels(providerFormId)}
+                    disabled={!providerFormId || fetchingModelsForId === providerFormId}
+                    data-testid="btn-fetch-models"
+                  >{fetchingModelsForId === providerFormId ? '拉取中…' : '拉取模型列表'}</button>
+                  <span class="action-hint">（测试与拉取基于已保存配置，修改后请先保存修改）</span>
                 </div>
-
-                <label class="default-check"><input type="checkbox" bind:checked={providerFormDefault} /> 设为当前工作区默认服务商</label>
 
                 {#if testResultMessage && testResultMessage.id === providerFormId}
-                  <div class="test-banner" class:error={!testResultMessage.success}>{testResultMessage.text}</div>
+                  <div class="test-banner" class:error={!testResultMessage.success} role="status">{testResultMessage.text}</div>
                 {/if}
 
                 {#if modelFetchError}
@@ -967,46 +1286,71 @@
                   </div>
                 {/if}
 
+                <div class="form-row">
+                  <label for="p-model">默认模型</label>
+                  <input id="p-model" type="text" bind:value={providerFormModel} required />
+                </div>
+
+                <label class="default-check">
+                  <input type="checkbox" bind:checked={providerFormDefault} data-testid="checkbox-is-default" /> 设为当前工作区默认服务商
+                </label>
+
+                <details class="advanced-model-settings" data-testid="advanced-model-settings">
+                  <summary class="advanced-settings-summary" data-testid="advanced-settings-summary">
+                    高级模型参数 (超时、温度、Token、重试、流式)
+                  </summary>
+                  <div class="model-params-grid">
+                    <div class="form-row">
+                      <label for="p-timeout">请求超时（秒）</label>
+                      <input id="p-timeout" type="number" min="5" max="300" bind:value={providerFormTimeout} />
+                    </div>
+                    <div class="form-row">
+                      <label for="p-temperature">温度 (0 ~ 2)</label>
+                      <input id="p-temperature" type="number" step="0.1" min="0" max="2" bind:value={providerFormTemperature} data-testid="input-temperature" />
+                    </div>
+                    <div class="form-row">
+                      <label for="p-max-tokens">最大输出 Token (1 ~ 128000)</label>
+                      <input id="p-max-tokens" type="number" min="1" max="128000" bind:value={providerFormMaxTokens} data-testid="input-max-tokens" />
+                    </div>
+                    <div class="form-row">
+                      <label for="p-retries">传输失败重试次数 (0 ~ 5)</label>
+                      <input id="p-retries" type="number" min="0" max="5" bind:value={providerFormMaxRetries} data-testid="input-max-retries" />
+                    </div>
+                    <div class="form-row">
+                      <label for="p-stream">流式响应</label>
+                      <label class="inline-check">
+                        <input id="p-stream" type="checkbox" bind:checked={providerFormStream} data-testid="checkbox-stream" />
+                        <span>逐字返回；关闭后长回答会一次性到达</span>
+                      </label>
+                    </div>
+                  </div>
+                </details>
+
+                <div class="security-notice-card" data-testid="security-notice-card">
+                  <span class="security-notice-text">
+                    AI 输出仅具有提议权，命令执行需人工核准。
+                    {#if isIsolatedTrial || memoryOnlyCredentials}
+                      试验模式下凭据仅存留于内存，退出即销毁。
+                    {:else if isLoadingRuntimeProfile}
+                      凭据存储状态正在检测中...
+                    {:else if profileLoadError}
+                      凭据存储状态未经验证。
+                    {:else}
+                      API 密钥由系统安全保密仓保护。
+                    {/if}
+                  </span>
+                </div>
+
                 <div class="provider-form-actions">
                   {#if providerFormId}
                     <button type="button" class="action-link danger" onclick={() => handleDeleteProvider(providerFormId!)}>删除配置</button>
                   {/if}
-                  <span></span>
-                  <button
-                    type="button"
-                    class="action-link"
-                    onclick={() => providerFormId && handleFetchModels(providerFormId)}
-                    disabled={!providerFormId || fetchingModelsForId === providerFormId}
-                    data-testid="btn-fetch-models"
-                  >{fetchingModelsForId === providerFormId ? '拉取中…' : '拉取模型列表'}</button>
-                  <button type="button" class="action-link test-action" onclick={() => providerFormId && handleTestProvider(providerFormId)} disabled={!providerFormId || testingProviderId === providerFormId}>{testingProviderId === providerFormId ? '测试中…' : '测试连接'}</button>
-                  <button type="submit" class="btn-save">保存配置</button>
+                  <span class="flex-spacer"></span>
+                  <button type="button" class="action-link btn-cancel" onclick={onClose} data-testid="btn-close-settings">关闭</button>
+                  <button type="submit" class="btn-save" data-testid="btn-save-provider">保存配置</button>
                 </div>
               </form>
             </section>
-
-            <aside class="provider-policy-pane">
-              <section class="policy-card">
-                <h3>模型路由</h3>
-                <span class="field-label">默认服务</span>
-                <div class="readonly-control">{providers.find((provider) => provider.isDefault)?.name ?? '未配置'}</div>
-                <p>故障备用与隐私任务路由将在确认真实可用的服务商后开放。</p>
-              </section>
-              <section class="policy-card">
-                <h3>AI 执行权限</h3>
-                <div class="permission-mode">{policySummary?.mode === 'ConfirmPerOperation' ? '确认后执行' : '仅建议'}</div>
-                <div class="permission-row"><span>读取终端与日志</span><b class:enabled={policySummary?.allowedCapabilities.includes('service:inspect')}>{policySummary?.allowedCapabilities.includes('service:inspect') ? '允许' : '关闭'}</b></div>
-                <div class="permission-row"><span>读取远程文件</span><b class:enabled={policySummary?.allowedCapabilities.includes('file:read')}>{policySummary?.allowedCapabilities.includes('file:read') ? '允许' : '关闭'}</b></div>
-                <div class="permission-row"><span>执行命令前确认</span><b class="enabled">强制</b></div>
-                <div class="permission-row"><span>自动执行</span><b>禁止</b></div>
-              </section>
-              <section class="policy-card">
-                <h3>上下文与隐私</h3>
-                <div class="permission-row"><span>发送前自动脱敏</span><b class:enabled={appSettings?.autoRedactContext}>{appSettings?.autoRedactContext ? '开启' : '关闭'}</b></div>
-                <div class="permission-row"><span>上下文上限</span><b>{appSettings ? `${Math.round(appSettings.maxContextBytes / 1024)} KB` : '—'}</b></div>
-                <p>密码、令牌、私钥与认证头在 Rust 边界内处理，不进入模型请求。</p>
-              </section>
-            </aside>
           </div>
         {:else if activeTab === 'preferences'}
           <div class="section-block">
@@ -1021,6 +1365,9 @@
                     min="10"
                     max="32"
                     bind:value={appSettings.terminalFontSize}
+                    use:trackPreferenceInput={'terminalFontSize'}
+                    oninput={() => recordPreferenceFieldIntent('terminalFontSize')}
+                    onchange={() => recordPreferenceFieldIntent('terminalFontSize')}
                   />
                 </div>
 
@@ -1032,6 +1379,9 @@
                     min="100"
                     max="50000"
                     bind:value={appSettings.terminalScrollbackLines}
+                    use:trackPreferenceInput={'terminalScrollbackLines'}
+                    oninput={() => recordPreferenceFieldIntent('terminalScrollbackLines')}
+                    onchange={() => recordPreferenceFieldIntent('terminalScrollbackLines')}
                   />
                 </div>
 
@@ -1043,12 +1393,26 @@
                     min="1024"
                     max="131072"
                     bind:value={appSettings.maxContextBytes}
+                    use:trackPreferenceInput={'maxContextBytes'}
+                    oninput={() => recordPreferenceFieldIntent('maxContextBytes')}
+                    onchange={() => recordPreferenceFieldIntent('maxContextBytes')}
                   />
                 </div>
               </div>
 
+              {#if preferencesSaveError}
+                <div class="form-error" role="alert" data-testid="preferences-save-error">{preferencesSaveError}</div>
+              {/if}
+
               <div class="actions-bar">
-                <button class="btn-save-pref" onclick={handleSaveAppSettings}>保存偏好设置</button>
+                <button
+                  class="btn-save-pref"
+                  onclick={handleSaveAppSettings}
+                  disabled={isSavingPreferences}
+                  data-testid="btn-save-preferences"
+                >
+                  {isSavingPreferences ? '保存中...' : '保存偏好设置'}
+                </button>
               </div>
             {/if}
 
@@ -1312,6 +1676,13 @@
                 </tbody>
               </table>
             </div>
+
+            <LocalDataStatusPanel
+              {isIsolatedTrial}
+              {memoryOnlyCredentials}
+              {profileLoadError}
+              {isLoadingRuntimeProfile}
+            />
           </div>
         {/if}
       </div>
@@ -1900,12 +2271,12 @@
 
   /* Settings workspace aligned with the approved settings prototype. */
   .modal-container {
-    width: min(1500px, 96vw);
-    height: min(900px, 92vh);
-    max-width: 96vw;
-    max-height: 92vh;
+    width: min(960px, 95vw);
+    height: min(640px, 90vh);
+    max-width: 95vw;
+    max-height: 90vh;
     display: grid;
-    grid-template-columns: 190px minmax(0, 1fr);
+    grid-template-columns: 180px minmax(0, 1fr);
     grid-template-rows: 48px minmax(0, 1fr);
     border-radius: var(--radius-lg);
   }
@@ -1914,23 +2285,39 @@
     grid-column: 1 / -1;
     grid-row: 1;
     height: 48px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-panel);
+  }
+
+  .settings-subtitle {
+    font-size: 11px;
+    color: var(--text-muted);
+    font-weight: 400;
   }
 
   .modal-tabs {
     grid-column: 1;
     grid-row: 2;
     min-height: 0;
-    padding: 14px 10px;
+    min-width: 0;
+    width: 100%;
+    box-sizing: border-box;
+    padding: 12px 8px;
     flex-direction: column;
     align-items: stretch;
     gap: 3px;
     border-right: 1px solid var(--border-subtle);
     border-bottom: 0;
+    background: var(--bg-sidebar);
     overflow-y: auto;
   }
 
   .nav-section-title {
-    padding: 14px 9px 5px;
+    padding: 12px 8px 4px;
     color: var(--text-muted);
     font-size: 10px;
     font-weight: 700;
@@ -1948,12 +2335,20 @@
     border-radius: var(--radius-md);
     text-align: left;
     font-size: 12px;
+    color: var(--text-secondary);
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .tab-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-surface-hover);
   }
 
   .tab-btn.active {
     color: #06120f;
     background: var(--accent-teal);
-    border-bottom-color: transparent;
+    font-weight: 600;
   }
 
   .modal-body {
@@ -1962,7 +2357,7 @@
     min-width: 0;
     min-height: 0;
     padding: 18px;
-    overflow: auto;
+    overflow-y: auto;
   }
 
   .modal-body:has(.provider-workspace) {
@@ -1974,124 +2369,41 @@
     display: none;
   }
 
+  /* Focused three-column architecture: category rail (180px) + provider rail (200px) + config form */
   .provider-workspace {
     height: 100%;
     display: grid;
-    grid-template-columns: 210px minmax(420px, 1fr) 285px;
+    grid-template-columns: 200px minmax(0, 1fr);
     min-width: 0;
     background: var(--bg-app);
   }
 
-  .provider-rail,
-  .provider-policy-pane {
-    min-width: 0;
-    padding: 16px 12px;
-    background: var(--bg-sidebar);
-    overflow-y: auto;
-  }
-
   .provider-rail {
+    min-width: 0;
+    padding: 14px 10px;
+    background: var(--bg-sidebar);
     border-right: 1px solid var(--border-subtle);
-  }
-
-  .provider-policy-pane {
-    border-left: 1px solid var(--border-subtle);
-  }
-
-  .provider-rail-head,
-  .provider-page-head,
-  .provider-title-row,
-  .model-picker {
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    margin: 8px 0;
   }
 
-  .model-chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    max-height: 140px;
-    overflow-y: auto;
-  }
-
-  .model-chip {
-    font-size: 11px;
-    font-family: var(--font-mono);
-    padding: 2px 8px;
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-sm);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    cursor: pointer;
-  }
-
-  .model-chip:hover {
-    color: var(--text-primary);
-    border-color: var(--accent-teal);
-  }
-
-  .provider-form-actions {
-    display: flex;
-    align-items: center;
-  }
-
-  .provider-rail-head,
-  .provider-page-head,
-  .model-picker {
+  .provider-rail-head {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    margin: 8px 0;
+    gap: 4px;
+    margin-bottom: 10px;
+    padding: 0 4px;
   }
 
-  .model-chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    max-height: 140px;
-    overflow-y: auto;
-  }
-
-  .model-chip {
-    font-size: 11px;
-    font-family: var(--font-mono);
-    padding: 2px 8px;
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-sm);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    cursor: pointer;
-  }
-
-  .model-chip:hover {
-    color: var(--text-primary);
-    border-color: var(--accent-teal);
-  }
-
-  .provider-form-actions {
-    justify-content: space-between;
-  }
-
-  .provider-rail-head h3,
-  .provider-page-head h2,
-  .provider-title-row h3,
-  .policy-card h3 {
+  .provider-rail-head h3 {
     margin: 0;
     color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 600;
   }
 
-  .provider-rail-head h3,
-  .provider-title-row h3,
-  .policy-card h3 {
-    font-size: 13px;
-  }
-
-  .provider-rail-head span,
-  .provider-title-row span,
-  .provider-page-head p,
-  .policy-card p {
+  .provider-rail-head span {
     color: var(--text-muted);
     font-size: 10px;
   }
@@ -2099,48 +2411,54 @@
   .provider-list {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 4px;
+    flex: 1;
   }
 
   .provider-card {
     width: 100%;
     display: grid;
-    grid-template-columns: 34px 1fr 8px;
+    grid-template-columns: 28px 1fr 8px;
     align-items: center;
     gap: 8px;
-    padding: 8px;
+    padding: 7px 8px;
     border: 1px solid transparent;
     border-radius: var(--radius-md);
     text-align: left;
     color: var(--text-secondary);
+    background: transparent;
+    cursor: pointer;
   }
 
   .provider-card:hover {
     background: var(--bg-surface-hover);
+    color: var(--text-primary);
   }
 
   .provider-card.active {
     color: var(--text-primary);
-    background: rgba(139, 92, 246, 0.12);
-    border-color: rgba(139, 92, 246, 0.6);
+    background: rgba(16, 185, 129, 0.12);
+    border-color: rgba(16, 185, 129, 0.4);
   }
 
   .provider-avatar {
-    width: 32px;
-    height: 32px;
+    width: 28px;
+    height: 28px;
     border-radius: 50%;
     display: grid;
     place-items: center;
     color: #fff;
     background: linear-gradient(145deg, #475569, #1e293b);
     font-weight: 700;
+    font-size: 11px;
   }
 
   .provider-avatar.large {
-    width: 40px;
-    height: 40px;
-    border-radius: 11px;
-    background: linear-gradient(145deg, #8b5cf6, #6d28d9);
+    width: 36px;
+    height: 36px;
+    border-radius: 9px;
+    background: linear-gradient(145deg, #10b981, #047857);
+    font-size: 13px;
   }
 
   .provider-card-copy {
@@ -2173,10 +2491,9 @@
     background: #64748b;
   }
 
-  /* "Configured, untested" is a dimmer marker than a verified connection. */
   .provider-dot.ready {
     background: #2dd4bf;
-    opacity: 0.55;
+    opacity: 0.7;
   }
 
   .provider-dot.connected {
@@ -2193,31 +2510,48 @@
   }
 
   .provider-boundary {
-    margin: 14px 2px 0;
-    padding-top: 12px;
+    margin: 12px 2px 0;
+    padding-top: 10px;
     border-top: 1px solid var(--border-subtle);
     color: var(--text-muted);
-    font-size: 9px;
-    line-height: 1.5;
+    font-size: 9.5px;
+    line-height: 1.4;
   }
 
   .provider-config-pane {
     min-width: 0;
-    padding: 16px 24px;
+    padding: 16px 22px;
     overflow-y: auto;
+    background: var(--bg-surface);
   }
 
   .provider-page-head {
-    padding-bottom: 14px;
+    padding-bottom: 12px;
     border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .provider-page-head > div {
+    min-width: 0;
+    flex: 1 1 200px;
   }
 
   .provider-page-head h2 {
-    font-size: 19px;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text-primary);
+    margin: 0;
   }
 
   .provider-page-head p {
-    margin: 4px 0 0;
+    margin: 3px 0 0;
+    color: var(--text-secondary);
+    font-size: 11px;
   }
 
   .security-chip {
@@ -2226,18 +2560,35 @@
     border-radius: 999px;
     color: var(--accent-teal);
     background: rgba(45, 212, 191, 0.07);
-    font-size: 9px;
+    font-size: 9.5px;
+    white-space: nowrap;
   }
 
-  /* Detail-header status pill. Neutral by default (untested / unconfigured) so an
-     untested provider never borrows the "connected" green. */
+  .security-chip.trial {
+    border-color: rgba(234, 179, 8, 0.4);
+    color: #eab308;
+    background: rgba(234, 179, 8, 0.1);
+  }
+
+  .security-chip.error {
+    border-color: rgba(239, 68, 68, 0.4);
+    color: #ef4444;
+    background: rgba(239, 68, 68, 0.1);
+  }
+
+  .security-chip.pending {
+    border-color: rgba(148, 163, 184, 0.4);
+    color: #94a3b8;
+    background: rgba(148, 163, 184, 0.1);
+  }
+
   .status-pill {
-    padding: 3px 8px;
+    padding: 2px 7px;
     border: 1px solid var(--border-strong);
     border-radius: 999px;
     color: var(--text-secondary);
     background: var(--bg-surface);
-    font-size: 9px;
+    font-size: 9.5px;
   }
 
   .status-pill.connected {
@@ -2259,31 +2610,45 @@
   }
 
   .provider-config-form {
-    padding: 16px 0 0;
-    gap: 11px;
+    padding: 14px 0 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
   }
 
   .provider-title-row {
-    gap: 11px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .provider-title-row h3 {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .provider-title-row span {
+    color: var(--text-muted);
+    font-size: 10px;
   }
 
   .provider-title-row .status-pill {
     margin-left: auto;
   }
 
-  /* Plain section label — deliberately not styled as a clickable tab. */
   .form-section-title {
-    margin: 4px 0 0;
+    margin: 2px 0 0;
     color: var(--text-secondary);
     font-size: 11px;
     font-weight: 600;
   }
 
   .provider-config-form .form-row input,
-  .provider-config-form .form-row select,
-  .readonly-control {
+  .provider-config-form .form-row select {
     width: 100%;
-    min-height: 33px;
+    min-height: 32px;
     padding: 6px 9px;
     color: var(--text-primary);
     background: var(--bg-input);
@@ -2292,40 +2657,43 @@
     font-size: 11px;
   }
 
-  .provider-config-form .form-row label,
-  .policy-card .field-label {
+  .provider-config-form .form-row label {
     color: var(--text-secondary);
-    font-size: 10px;
+    font-size: 10.5px;
+    font-weight: 500;
   }
 
   .provider-config-form .form-row label small {
     margin-left: 4px;
     color: var(--text-muted);
+    font-weight: 400;
   }
 
-  .model-params-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 150px;
-    gap: 12px;
+  .test-and-fetch-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin: 2px 0;
   }
 
-  .default-check {
-    color: var(--text-secondary);
-    font-size: 10px;
+  .action-hint {
+    font-size: 10.5px;
+    color: var(--text-muted);
   }
 
   .model-picker {
     display: flex;
     flex-direction: column;
     gap: 6px;
-    margin: 8px 0;
+    margin: 6px 0;
   }
 
   .model-chips {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
-    max-height: 140px;
+    max-height: 120px;
     overflow-y: auto;
   }
 
@@ -2345,12 +2713,95 @@
     border-color: var(--accent-teal);
   }
 
-  .provider-form-actions {
+  .default-check {
+    color: var(--text-secondary);
+    font-size: 11px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    margin: 2px 0;
+  }
+
+  .advanced-model-settings {
+    margin: 6px 0;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    padding: 6px 10px;
+  }
+
+  .advanced-settings-summary {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    cursor: pointer;
+    user-select: none;
+    padding: 2px 0;
+  }
+
+  .advanced-settings-summary:hover {
+    color: var(--text-primary);
+  }
+
+  .advanced-model-settings[open] .model-params-grid {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid rgba(255, 255, 255, 0.05);
+  }
+
+  .model-params-grid {
     display: grid;
-    grid-template-columns: auto 1fr auto auto;
+    grid-template-columns: minmax(0, 1fr) 150px;
     gap: 10px;
-    padding-top: 12px;
+  }
+
+  .security-notice-card {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    margin: 6px 0;
+  }
+
+  .security-notice-text {
+    font-size: 11px;
+    line-height: 1.4;
+    margin: 0;
+    color: var(--text-secondary);
+  }
+
+  .provider-form-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding-top: 10px;
     border-top: 1px solid var(--border-subtle);
+    margin-top: 4px;
+  }
+
+  .flex-spacer {
+    flex: 1;
+  }
+
+  .btn-cancel {
+    padding: 6px 12px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+
+  .btn-cancel:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
   }
 
   .test-action {
@@ -2360,66 +2811,81 @@
   }
 
   .provider-form-actions .btn-save {
-    padding: 7px 13px;
-  }
-
-  .policy-card {
-    margin-bottom: 10px;
-    padding: 12px;
-    background: var(--bg-panel);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-lg);
-  }
-
-  .policy-card h3 {
-    margin-bottom: 10px;
-  }
-
-  .policy-card p {
-    margin: 8px 0 0;
-    line-height: 1.5;
-  }
-
-  .readonly-control,
-  .permission-mode {
-    margin-top: 5px;
-  }
-
-  .permission-mode {
-    padding: 7px;
-    color: var(--accent-teal);
-    border: 1px solid rgba(45, 212, 191, 0.35);
+    padding: 6px 14px;
+    background: var(--accent-teal);
+    color: #020617;
+    font-weight: 600;
     border-radius: var(--radius-md);
-    text-align: center;
-    font-size: 10px;
+    border: none;
+    cursor: pointer;
   }
 
-  .permission-row {
-    display: flex;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 8px 0;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.04);
-    color: var(--text-secondary);
-    font-size: 10px;
+  .provider-form-actions .btn-save:hover {
+    opacity: 0.92;
   }
 
-  .permission-row b {
-    color: var(--text-muted);
-    font-weight: 500;
-  }
-
-  .permission-row b.enabled {
-    color: var(--accent-teal);
-  }
-
-  @media (max-width: 1120px) {
-    .provider-workspace {
-      grid-template-columns: 180px minmax(380px, 1fr);
+  @media (max-width: 1024px) {
+    .modal-container {
+      width: 96vw;
+      max-height: 94vh;
+      grid-template-columns: 150px minmax(0, 1fr);
     }
 
-    .provider-policy-pane {
+    .modal-tabs {
+      width: 100%;
+      min-width: 0;
+    }
+
+    .provider-workspace {
+      grid-template-columns: 170px minmax(0, 1fr);
+    }
+
+    .provider-config-pane {
+      padding: 12px 14px;
+    }
+  }
+
+  @media (max-width: 768px) {
+    .modal-container {
+      display: flex;
+      flex-direction: column;
+      width: 98vw;
+      height: 96vh;
+      max-height: 96vh;
+    }
+
+    .modal-tabs {
+      width: 100%;
+      min-width: 0;
+      flex-direction: row;
+      overflow-x: auto;
+      border-right: none;
+      border-bottom: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+
+    .modal-tabs .tab-btn {
+      width: auto;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .nav-section-title {
       display: none;
+    }
+
+    .provider-workspace {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
+    }
+
+    .provider-rail {
+      max-height: 160px;
+      flex-shrink: 0;
+      border-right: none;
+      border-bottom: 1px solid var(--border-subtle);
     }
   }
 </style>

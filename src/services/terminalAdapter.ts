@@ -1,6 +1,12 @@
 //! Terminal Adapter abstraction providing xterm.js integration and headless test fallback.
 import type { Terminal } from '@xterm/xterm';
 import type { FitAddon } from '@xterm/addon-fit';
+import {
+  validateTerminalFontSize,
+  validateTerminalScrollback,
+  DEFAULT_TERMINAL_FONT_SIZE,
+  DEFAULT_TERMINAL_SCROLLBACK,
+} from './terminalPreferences';
 
 export interface TerminalAdapterOptions {
   fontSize?: number;
@@ -11,6 +17,7 @@ export interface TerminalAdapterOptions {
     foreground?: string;
     cursor?: string;
   };
+  maxPendingBytes?: number;
 }
 
 export interface ITerminalAdapter {
@@ -26,8 +33,12 @@ export interface ITerminalAdapter {
   getBufferText(): string;
   isDisposed(): boolean;
   getContainer(): HTMLElement | null;
+  updateOptions(options: Partial<TerminalAdapterOptions>): void;
+  getOptions?(): TerminalAdapterOptions;
   simulateInput?(data: string): void;
   simulateResize?(cols: number, rows: number): void;
+  getPendingByteLength?(): number;
+  hasInitFailed?(): boolean;
 }
 
 let forceMockTerminalGlobal = false;
@@ -57,14 +68,63 @@ function utf8ByteLength(text: string): number {
     } else if (code < 0x800) {
       bytes += 2;
     } else if (code >= 0xd800 && code <= 0xdbff) {
-      // High surrogate: assume a following low surrogate (4-byte sequence).
-      bytes += 4;
-      i += 1;
+      if (i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i += 1;
+          continue;
+        }
+      }
+      bytes += 3;
     } else {
       bytes += 3;
     }
   }
   return bytes;
+}
+
+/** Keep the tail of an oversized string, cutting cleanly on character boundaries. */
+function truncateStringToTail(chunk: string, maxBytes: number): string {
+  const chunkBytes = utf8ByteLength(chunk);
+  if (chunkBytes <= maxBytes) return chunk;
+
+  const dropBytes = chunkBytes - maxBytes;
+  let dropChars = 0;
+  let dropped = 0;
+  while (dropChars < chunk.length && dropped < dropBytes) {
+    const code = chunk.charCodeAt(dropChars);
+    if (code >= 0xd800 && code <= 0xdbff && dropChars + 1 < chunk.length) {
+      const next = chunk.charCodeAt(dropChars + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        dropped += 4;
+        dropChars += 2;
+        continue;
+      }
+    }
+    if (code < 0x80) {
+      dropped += 1;
+      dropChars += 1;
+    } else if (code < 0x800) {
+      dropped += 2;
+      dropChars += 1;
+    } else {
+      dropped += 3;
+      dropChars += 1;
+    }
+  }
+  return chunk.slice(dropChars);
+}
+
+/** Keep the tail of an oversized Uint8Array, cutting cleanly on UTF-8 sequence boundaries. */
+function truncateUint8ArrayToTail(data: Uint8Array, maxBytes: number): Uint8Array {
+  if (data.byteLength <= maxBytes) return data;
+  let dropBytes = data.byteLength - maxBytes;
+  // If drop cut falls on a continuation byte (10xxxxxx), advance to next lead byte.
+  while (dropBytes < data.byteLength && (data[dropBytes]! & 0xc0) === 0x80) {
+    dropBytes++;
+  }
+  return data.subarray(dropBytes);
 }
 
 /**
@@ -93,27 +153,7 @@ class BoundedTailBuffer {
     let chunkBytes = utf8ByteLength(chunk);
 
     if (chunkBytes > this.maxBytes) {
-      // Keep the tail of the oversized chunk, cut on a character boundary.
-      const dropBytes = chunkBytes - this.maxBytes;
-      let dropChars = 0;
-      let dropped = 0;
-      while (dropChars < chunk.length && dropped < dropBytes) {
-        const code = chunk.charCodeAt(dropChars);
-        if (code >= 0xd800 && code <= 0xdbff && dropChars + 1 < chunk.length) {
-          dropped += 4;
-          dropChars += 2;
-        } else if (code < 0x80) {
-          dropped += 1;
-          dropChars += 1;
-        } else if (code < 0x800) {
-          dropped += 2;
-          dropChars += 1;
-        } else {
-          dropped += 3;
-          dropChars += 1;
-        }
-      }
-      chunk = chunk.slice(dropChars);
+      chunk = truncateStringToTail(chunk, this.maxBytes);
       chunkBytes = utf8ByteLength(chunk);
       this.chunks = [];
       this.head = 0;
@@ -149,6 +189,100 @@ class BoundedTailBuffer {
   }
 }
 
+/**
+ * Maximum bytes retained by an adapter's pre-init pending writes buffer.
+ *
+ * Before dynamic xterm initialization completes, or if initialization fails,
+ * remote terminal output can append arbitrary strings or Uint8Arrays. To
+ * prevent unbounded heap growth from a hostile or flooded remote stream,
+ * pending writes are bounded to an explicit byte cap. Oldest chunks are evicted
+ * while preserving the newest useful tail.
+ */
+export const MAX_PENDING_WRITE_BYTES = 64 * 1024;
+
+interface PendingWriteItem {
+  data: string | Uint8Array;
+  bytes: number;
+}
+
+export class BoundedPendingWrites {
+  private chunks: Array<PendingWriteItem | null> = [];
+  private head = 0;
+  private totalBytes = 0;
+
+  constructor(private readonly maxBytes: number = MAX_PENDING_WRITE_BYTES) {}
+
+  append(raw: string | Uint8Array): void {
+    if (!raw) return;
+    if (typeof raw !== 'string' && raw.byteLength === 0) return;
+    if (typeof raw === 'string' && raw.length === 0) return;
+
+    let data = raw;
+    let bytes = typeof data === 'string' ? utf8ByteLength(data) : data.byteLength;
+    if (bytes === 0) return;
+
+    // Single chunk exceeds cap: truncate from front to keep newest useful tail.
+    if (bytes > this.maxBytes) {
+      data =
+        typeof data === 'string'
+          ? truncateStringToTail(data, this.maxBytes)
+          : truncateUint8ArrayToTail(data, this.maxBytes);
+      bytes = typeof data === 'string' ? utf8ByteLength(data) : data.byteLength;
+      this.clear();
+      if (bytes === 0) return;
+    }
+
+    this.chunks.push({ data, bytes });
+    this.totalBytes += bytes;
+
+    // Evict oldest chunks while total bytes exceed cap and we have > 1 chunk.
+    while (this.totalBytes > this.maxBytes && this.chunks.length - this.head > 1) {
+      const oldest = this.chunks[this.head];
+      if (oldest) {
+        this.totalBytes -= oldest.bytes;
+        this.chunks[this.head] = null;
+      }
+      this.head += 1;
+    }
+
+    // Compact periodically once dead prefix dominates.
+    if (this.head > 64 && this.head * 2 > this.chunks.length) {
+      this.chunks = this.chunks.slice(this.head);
+      this.head = 0;
+    }
+  }
+
+  flushTo(target: { write: (data: string | Uint8Array) => void }): void {
+    const live = this.head === 0 ? this.chunks : this.chunks.slice(this.head);
+    this.chunks = [];
+    this.head = 0;
+    this.totalBytes = 0;
+    for (const item of live) {
+      if (item) {
+        target.write(item.data);
+      }
+    }
+  }
+
+  clear(): void {
+    this.chunks = [];
+    this.head = 0;
+    this.totalBytes = 0;
+  }
+
+  getByteLength(): number {
+    return this.totalBytes;
+  }
+
+  getCount(): number {
+    let count = 0;
+    for (let i = this.head; i < this.chunks.length; i++) {
+      if (this.chunks[i]) count++;
+    }
+    return count;
+  }
+}
+
 export class MockTerminalAdapter implements ITerminalAdapter {
   private buffer = new BoundedTailBuffer(MAX_ADAPTER_BUFFER_BYTES);
   private container: HTMLElement | null = null;
@@ -158,10 +292,15 @@ export class MockTerminalAdapter implements ITerminalAdapter {
   private dataListeners: Array<(data: string) => void> = [];
   private resizeListeners: Array<(size: { cols: number; rows: number }) => void> = [];
   private textDecoder = new TextDecoder('utf-8', { fatal: false });
+  private options: TerminalAdapterOptions;
 
   constructor(options?: TerminalAdapterOptions) {
-    if (options?.scrollback) {
-      // Configurable scrollback
+    this.options = { ...options };
+    if (options?.fontSize !== undefined) {
+      this.options.fontSize = validateTerminalFontSize(options.fontSize, DEFAULT_TERMINAL_FONT_SIZE);
+    }
+    if (options?.scrollback !== undefined) {
+      this.options.scrollback = validateTerminalScrollback(options.scrollback, DEFAULT_TERMINAL_SCROLLBACK);
     }
   }
 
@@ -173,6 +312,9 @@ export class MockTerminalAdapter implements ITerminalAdapter {
     mockEl.setAttribute('role', 'textbox');
     mockEl.setAttribute('aria-label', 'xterm-terminal-screen');
     mockEl.setAttribute('tabindex', '0');
+    if (this.options.fontSize) {
+      mockEl.style.fontSize = `${this.options.fontSize}px`;
+    }
     this.container.appendChild(mockEl);
   }
 
@@ -284,6 +426,46 @@ export class MockTerminalAdapter implements ITerminalAdapter {
       listener({ cols, rows });
     }
   }
+
+  getPendingByteLength(): number {
+    return 0;
+  }
+
+  hasInitFailed(): boolean {
+    return false;
+  }
+
+  updateOptions(newOptions: Partial<TerminalAdapterOptions>): void {
+    if (this.disposed) return;
+    if (newOptions.fontSize !== undefined) {
+      this.options.fontSize = validateTerminalFontSize(
+        newOptions.fontSize,
+        this.options.fontSize ?? DEFAULT_TERMINAL_FONT_SIZE
+      );
+      if (this.container) {
+        const screenEl = this.container.querySelector<HTMLElement>('.xterm-mock-screen');
+        if (screenEl && this.options.fontSize) {
+          screenEl.style.fontSize = `${this.options.fontSize}px`;
+        }
+      }
+    }
+    if (newOptions.scrollback !== undefined) {
+      this.options.scrollback = validateTerminalScrollback(
+        newOptions.scrollback,
+        this.options.scrollback ?? DEFAULT_TERMINAL_SCROLLBACK
+      );
+    }
+    if (newOptions.fontFamily !== undefined) {
+      this.options.fontFamily = newOptions.fontFamily;
+    }
+    if (newOptions.theme !== undefined) {
+      this.options.theme = { ...this.options.theme, ...newOptions.theme };
+    }
+  }
+
+  getOptions(): TerminalAdapterOptions {
+    return { ...this.options };
+  }
 }
 
 export class XtermAdapter implements ITerminalAdapter {
@@ -303,51 +485,123 @@ export class XtermAdapter implements ITerminalAdapter {
   private dataListeners: Array<(data: string) => void> = [];
   private resizeListeners: Array<(size: { cols: number; rows: number }) => void> = [];
   private options: TerminalAdapterOptions;
+  private pendingBuffer: BoundedPendingWrites;
+  private pendingFocus = false;
+  private pendingFlushed = false;
+  private initFailed = false;
+  private initPromise: Promise<void> | null = null;
 
   constructor(options?: TerminalAdapterOptions) {
-    this.options = options ?? {};
+    this.options = { ...options };
+    if (options?.fontSize !== undefined) {
+      this.options.fontSize = validateTerminalFontSize(options.fontSize, DEFAULT_TERMINAL_FONT_SIZE);
+    }
+    if (options?.scrollback !== undefined) {
+      this.options.scrollback = validateTerminalScrollback(options.scrollback, DEFAULT_TERMINAL_SCROLLBACK);
+    }
+    this.pendingBuffer = new BoundedPendingWrites(
+      this.options.maxPendingBytes ?? MAX_PENDING_WRITE_BYTES
+    );
   }
 
   async init(): Promise<void> {
-    const { Terminal } = await import('@xterm/xterm');
-    const { FitAddon } = await import('@xterm/addon-fit');
+    if (this.disposed) return;
+    if (this.term || this.initFailed) return;
+    if (this.initPromise) return this.initPromise;
 
-    this.term = new Terminal({
-      cursorBlink: true,
-      fontSize: this.options.fontSize ?? 13,
-      fontFamily: this.options.fontFamily ?? "'JetBrains Mono', 'Fira Code', monospace",
-      scrollback: this.options.scrollback ?? 5000,
-      theme: {
-        background: this.options.theme?.background ?? '#0c0e14',
-        foreground: this.options.theme?.foreground ?? '#e6edf3',
-        cursor: this.options.theme?.cursor ?? '#58a6ff',
-      },
-    });
+    this.initPromise = (async () => {
+      try {
+        const { Terminal } = await import('@xterm/xterm');
+        const { FitAddon } = await import('@xterm/addon-fit');
 
-    this.fitAddon = new FitAddon();
-    this.term.loadAddon(this.fitAddon);
+        if (this.disposed) {
+          this.pendingBuffer.clear();
+          return;
+        }
 
-    this.term.onData((data: string) => {
-      for (const listener of this.dataListeners) {
-        listener(data);
+        const term = new Terminal({
+          cursorBlink: true,
+          fontSize: validateTerminalFontSize(this.options.fontSize, DEFAULT_TERMINAL_FONT_SIZE),
+          fontFamily: this.options.fontFamily ?? "'JetBrains Mono', 'Fira Code', monospace",
+          scrollback: validateTerminalScrollback(this.options.scrollback, DEFAULT_TERMINAL_SCROLLBACK),
+          theme: {
+            background: this.options.theme?.background ?? '#0c0e14',
+            foreground: this.options.theme?.foreground ?? '#e6edf3',
+            cursor: this.options.theme?.cursor ?? '#58a6ff',
+          },
+        });
+
+        if (this.options.fontSize !== undefined) {
+          term.options.fontSize = this.options.fontSize;
+        }
+        if (this.options.scrollback !== undefined) {
+          term.options.scrollback = this.options.scrollback;
+        }
+
+        this.fitAddon = new FitAddon();
+        term.loadAddon(this.fitAddon);
+
+        term.onData((data: string) => {
+          for (const listener of this.dataListeners) {
+            listener(data);
+          }
+        });
+
+        term.onResize((size: { cols: number; rows: number }) => {
+          for (const listener of this.resizeListeners) {
+            listener(size);
+          }
+        });
+
+        if (this.container) {
+          try {
+            term.open(this.container);
+            try {
+              this.fitAddon?.fit();
+            } catch {
+              // Container might not have layout yet
+            }
+          } catch {
+            // Container might not have complete DOM layout in headless environments
+          }
+        }
+
+        if (this.pendingFocus) {
+          term.focus();
+          this.pendingFocus = false;
+        }
+
+        // Flush pre-init pending writes exactly once before exposing this.term
+        if (!this.pendingFlushed) {
+          this.pendingFlushed = true;
+          this.pendingBuffer.flushTo(term);
+        }
+
+        this.term = term;
+      } catch (err) {
+        this.initFailed = true;
+        this.pendingBuffer.clear();
+        console.error('Failed to initialize XtermAdapter:', err);
+      } finally {
+        this.initPromise = null;
       }
-    });
+    })();
 
-    this.term.onResize((size: { cols: number; rows: number }) => {
-      for (const listener of this.resizeListeners) {
-        listener(size);
-      }
-    });
+    return this.initPromise;
   }
 
   open(container: HTMLElement): void {
     this.container = container;
     if (this.term) {
-      this.term.open(container);
       try {
-        this.fitAddon?.fit();
+        this.term.open(container);
+        try {
+          this.fitAddon?.fit();
+        } catch {
+          // Container might not have layout yet
+        }
       } catch {
-        // Container might not have layout yet
+        // Container might not have complete DOM layout in headless environments
       }
     }
   }
@@ -358,11 +612,14 @@ export class XtermAdapter implements ITerminalAdapter {
     this.bufferCopy.append(str);
     if (this.term) {
       this.term.write(data);
+    } else if (!this.initFailed) {
+      this.pendingBuffer.append(data);
     }
   }
 
   clear(): void {
     this.bufferCopy.clear();
+    this.pendingBuffer.clear();
     this.term?.clear();
   }
 
@@ -370,6 +627,8 @@ export class XtermAdapter implements ITerminalAdapter {
     this.disposed = true;
     this.dataListeners = [];
     this.resizeListeners = [];
+    this.pendingBuffer.clear();
+    this.pendingFocus = false;
     // Release retained output instead of holding it until the adapter is GC'd.
     this.bufferCopy.clear();
     try {
@@ -388,7 +647,7 @@ export class XtermAdapter implements ITerminalAdapter {
   }
 
   fit(): void {
-    if (!this.disposed && this.fitAddon) {
+    if (!this.disposed && this.fitAddon && this.container) {
       try {
         this.fitAddon.fit();
       } catch {
@@ -423,11 +682,35 @@ export class XtermAdapter implements ITerminalAdapter {
   }
 
   focus(): void {
-    this.term?.focus();
+    if (this.term) {
+      this.term.focus();
+    } else {
+      this.pendingFocus = true;
+    }
+  }
+
+  simulateInput(data: string): void {
+    for (const listener of this.dataListeners) {
+      listener(data);
+    }
+  }
+
+  simulateResize(cols: number, rows: number): void {
+    for (const listener of this.resizeListeners) {
+      listener({ cols, rows });
+    }
   }
 
   getBufferText(): string {
     return this.bufferCopy.toString();
+  }
+
+  getPendingByteLength(): number {
+    return this.pendingBuffer.getByteLength();
+  }
+
+  hasInitFailed(): boolean {
+    return this.initFailed;
   }
 
   isDisposed(): boolean {
@@ -436,6 +719,53 @@ export class XtermAdapter implements ITerminalAdapter {
 
   getContainer(): HTMLElement | null {
     return this.container;
+  }
+
+  updateOptions(newOptions: Partial<TerminalAdapterOptions>): void {
+    if (this.disposed) return;
+    if (newOptions.fontSize !== undefined) {
+      const validatedFont = validateTerminalFontSize(
+        newOptions.fontSize,
+        this.options.fontSize ?? DEFAULT_TERMINAL_FONT_SIZE
+      );
+      this.options.fontSize = validatedFont;
+      if (this.term) {
+        this.term.options.fontSize = validatedFont;
+      }
+    }
+    if (newOptions.scrollback !== undefined) {
+      const validatedScrollback = validateTerminalScrollback(
+        newOptions.scrollback,
+        this.options.scrollback ?? DEFAULT_TERMINAL_SCROLLBACK
+      );
+      this.options.scrollback = validatedScrollback;
+      if (this.term) {
+        this.term.options.scrollback = validatedScrollback;
+      }
+    }
+    if (newOptions.fontFamily !== undefined) {
+      this.options.fontFamily = newOptions.fontFamily;
+      if (this.term) {
+        this.term.options.fontFamily = newOptions.fontFamily;
+      }
+    }
+    if (newOptions.theme !== undefined) {
+      this.options.theme = { ...this.options.theme, ...newOptions.theme };
+      if (this.term) {
+        this.term.options.theme = { ...this.term.options.theme, ...newOptions.theme };
+      }
+    }
+  }
+
+  getOptions(): TerminalAdapterOptions {
+    if (this.term) {
+      return {
+        ...this.options,
+        fontSize: this.term.options.fontSize ?? this.options.fontSize,
+        scrollback: this.term.options.scrollback ?? this.options.scrollback,
+      };
+    }
+    return { ...this.options };
   }
 }
 

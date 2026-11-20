@@ -17,6 +17,20 @@ async function flushUi() {
   }
 }
 
+async function beginPendingChat(target: HTMLElement, prompt = '检查服务器状态') {
+  let resolveReply!: (message: AiChatMessage) => void;
+  const reply = new Promise<AiChatMessage>((resolve) => { resolveReply = resolve; });
+  const spy = vi.spyOn(tauriClient, 'sendAiChatMessage').mockReturnValue(reply);
+  const input = target.querySelector('[data-testid="input-ai-chat"]') as HTMLInputElement;
+  input.value = prompt;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await flushUi();
+  const request = spy.mock.calls[0]?.[0];
+  if (!request?.requestId || !request.conversationId) throw new Error('Chat request not started');
+  return { spy, requestId: request.requestId, conversationId: request.conversationId, resolveReply };
+}
+
 const mockHost: HostItem = {
   id: 'web-prod-01',
   name: 'web-prod-01',
@@ -51,6 +65,7 @@ describe('AiAssistantPanel Chat Interactions & Security Guardrails', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     clearMockAiEventListeners();
     document.body.innerHTML = '';
   });
@@ -442,9 +457,15 @@ describe('AiAssistantPanel Chat Interactions & Security Guardrails', () => {
 
     await flushUi();
 
+    emitMockAiToken({ requestId: 'unsolicited', sequence: 0, delta: 'UNSOLICITED', timestamp: Date.now() });
+    await flushUi();
+    expect(target.textContent).not.toContain('UNSOLICITED');
+    const pending = await beginPendingChat(target);
+
     // Stream seq 0
     emitMockAiToken({
-      requestId: 'req-test-stream',
+      requestId: pending.requestId,
+      conversationId: pending.conversationId,
       sequence: 0,
       delta: '正在分析',
       timestamp: Date.now(),
@@ -454,7 +475,8 @@ describe('AiAssistantPanel Chat Interactions & Security Guardrails', () => {
 
     // Stream seq 1
     emitMockAiToken({
-      requestId: 'req-test-stream',
+      requestId: pending.requestId,
+      conversationId: pending.conversationId,
       sequence: 1,
       delta: '系统服务...',
       timestamp: Date.now(),
@@ -464,7 +486,8 @@ describe('AiAssistantPanel Chat Interactions & Security Guardrails', () => {
 
     // Duplicate seq 1 rejected
     emitMockAiToken({
-      requestId: 'req-test-stream',
+      requestId: pending.requestId,
+      conversationId: pending.conversationId,
       sequence: 1,
       delta: 'DUPLICATE_SHOULD_IGNORE',
       timestamp: Date.now(),
@@ -474,13 +497,20 @@ describe('AiAssistantPanel Chat Interactions & Security Guardrails', () => {
 
     // Out-of-order seq 0 rejected
     emitMockAiToken({
-      requestId: 'req-test-stream',
+      requestId: pending.requestId,
+      conversationId: pending.conversationId,
       sequence: 0,
       delta: 'STALE_SHOULD_IGNORE',
       timestamp: Date.now(),
     });
     await flushUi();
     expect(target.textContent).not.toContain('STALE_SHOULD_IGNORE');
+
+    emitMockAiState({ requestId: pending.requestId, conversationId: pending.conversationId,
+      state: 'completed', providerId: 'deepseek', modelId: 'deepseek-chat', timestamp: Date.now() });
+    pending.resolveReply({ id: 'stream-final', role: 'assistant', content: '正在分析系统服务...', createdAtUtc: 1 });
+    await flushUi();
+    expect(target.textContent).toContain('正在分析系统服务...');
 
     unmount(component);
   });
@@ -495,10 +525,12 @@ describe('AiAssistantPanel Chat Interactions & Security Guardrails', () => {
     });
 
     await flushUi();
+    const pending = await beginPendingChat(target);
 
     // Start streaming to make isSending true and show stop button
     emitMockAiToken({
-      requestId: 'req-cancel-01',
+      requestId: pending.requestId,
+      conversationId: pending.conversationId,
       sequence: 0,
       delta: '正在生成排障建议...',
       timestamp: Date.now(),
@@ -510,8 +542,8 @@ describe('AiAssistantPanel Chat Interactions & Security Guardrails', () => {
 
     // Emit cancelled state
     emitMockAiState({
-      requestId: 'req-cancel-01',
-      conversationId: 'conv-1',
+      requestId: pending.requestId,
+      conversationId: pending.conversationId,
       state: 'cancelled',
       providerId: 'deepseek',
       modelId: 'deepseek-chat',
@@ -522,6 +554,9 @@ describe('AiAssistantPanel Chat Interactions & Security Guardrails', () => {
 
     expect(target.textContent).toContain('[已中断生成]');
     expect(target.querySelector('[data-testid="btn-ai-stop"]')).toBeNull();
+    pending.resolveReply({ id: 'cancel-late', role: 'assistant', content: 'LATE_CANCELLED_REPLY', createdAtUtc: 1 });
+    await flushUi();
+    expect(target.textContent).not.toContain('LATE_CANCELLED_REPLY');
 
     unmount(component);
   });
@@ -536,9 +571,11 @@ describe('AiAssistantPanel Chat Interactions & Security Guardrails', () => {
     });
 
     await flushUi();
+    const pending = await beginPendingChat(target);
 
     emitMockAiToken({
-      requestId: 'req-err-01',
+      requestId: pending.requestId,
+      conversationId: pending.conversationId,
       sequence: 0,
       delta: '初始化请求...',
       timestamp: Date.now(),
@@ -546,8 +583,8 @@ describe('AiAssistantPanel Chat Interactions & Security Guardrails', () => {
     await flushUi();
 
     emitMockAiState({
-      requestId: 'req-err-01',
-      conversationId: 'conv-1',
+      requestId: pending.requestId,
+      conversationId: pending.conversationId,
       state: 'error',
       providerId: 'deepseek',
       modelId: 'deepseek-chat',
@@ -565,6 +602,14 @@ describe('AiAssistantPanel Chat Interactions & Security Guardrails', () => {
 
     const retryBtn = target.querySelector('[data-testid="btn-ai-retry"]') as HTMLButtonElement;
     expect(retryBtn).not.toBeNull();
+    pending.spy.mockResolvedValueOnce({ id: 'retry-answer', role: 'assistant', content: '重试成功', createdAtUtc: 2 });
+    retryBtn.click();
+    await flushUi();
+    expect(pending.spy).toHaveBeenCalledTimes(2);
+    expect(target.textContent).toContain('重试成功');
+    pending.resolveReply({ id: 'error-late', role: 'assistant', content: 'LATE_FAILED_REPLY', createdAtUtc: 1 });
+    await flushUi();
+    expect(target.textContent).not.toContain('LATE_FAILED_REPLY');
 
     unmount(component);
   });

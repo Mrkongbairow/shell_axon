@@ -1,0 +1,9 @@
+# Build artifact cleanup
+
+- Keep source, `.git`, dependencies (`node_modules`), the runnable application, installers, runtime resources, source backups, and review/test evidence. A directory under `target` is not automatically disposable: `_t11_bak`, for example, contains source backups.
+- For new Rust validation runs, use a dedicated `.agy-worker-state/<job>.cargo-target` and owned temporary fixture directory. Do not accumulate additional default debug/release targets or duplicate caches.
+- Reuse a run's cache across its consecutive checks. As soon as the last required check finishes, clean unnecessary generated build/test outputs, including on failure once owned processes have stopped. Do not delete an active build's files or stop unrelated processes. On interruption, report retained outputs and clean them only after checking process identity/use.
+- Before deletion, verify exact absolute allowlisted paths remain inside this project. Check every ancestor and each descendant for links/reparse points before descending. Use one PowerShell session and literal-path, bottom-up operations; never recursively delete a workspace root, the entire `target`/`release`, source directories, or unresolved/glob targets.
+- Historical build-cache cleanup needs an explicit inventory and fixed target list. Preserve existing runnable binaries, installers, resources and all source backups. Do not clean global caches, another project's data or arbitrary drive contents.
+- Inspect disk headroom before large builds. If safe space is unavailable, preserve code and report validation as blocked; do not silently expand cleanup scope or report unexecuted checks as passing.
+- Include cleanup and preservation requirements in every AGY build/test prompt and final verification runner. Retain raw test evidence before cleaning. Report deleted paths and size, and distinguish regenerable cache removal from any user-data deletion.

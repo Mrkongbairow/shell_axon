@@ -1,0 +1,146 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 800" width="1280" height="800">
+  <defs>
+    <style>
+      .txt-base { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; }
+      .txt-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+    </style>
+  </defs>
+
+  <!-- 总体暗色画板背景 -->
+  <rect x="0" y="0" width="1280" height="800" fill="#05070a" />
+
+  <!-- 模拟背景应用窗口边缘微弱轮廓 (提供真实桌面景深) -->
+  <rect x="40" y="30" width="1200" height="740" rx="10" fill="#0b0e14" stroke="#1c2636" stroke-width="1" />
+  <rect x="40" y="30" width="1200" height="40" fill="#0f141d" />
+  <line x1="40" y1="70" x2="1240" y2="70" stroke="#1c2636" stroke-width="1" />
+  <text x="56" y="55" class="txt-base" fill="#64748b" font-size="12">Shellaxon 桌面工作区背景</text>
+
+  <!-- 半透明黑色遮罩 (模拟模态对话框浮层) -->
+  <rect x="0" y="0" width="1280" height="800" fill="#04060a" fill-opacity="0.75" />
+
+  <!-- ===================================================================== -->
+  <!-- 设置模态主卡片 (960px × 640px 居中对齐，三栏清晰架构) -->
+  <!-- ===================================================================== -->
+  <rect x="160" y="80" width="960" height="640" rx="10" fill="#18202d" stroke="#33445d" stroke-width="1" />
+
+  <!-- 模态框标题条 (48px) -->
+  <rect x="160" y="80" width="960" height="48" fill="#131924" rx="10 10 0 0" />
+  <line x1="160" y1="128" x2="1120" y2="128" stroke="#1c2636" stroke-width="1" />
+
+  <text x="184" y="110" class="txt-base" fill="#f8fafc" font-size="14" font-weight="600">工作区设置</text>
+  <text x="264" y="110" class="txt-base" fill="#64748b" font-size="12">/ AI 服务与模型配置</text>
+  <text x="1092" y="110" class="txt-base" fill="#94a3b8" font-size="14" text-anchor="middle">✕</text>
+
+  <!-- ===================================================================== -->
+  <!-- 第 1 栏：设置分类导航 (180px) -->
+  <!-- ===================================================================== -->
+  <rect x="160" y="128" width="180" height="592" fill="#0f141d" />
+  <line x1="340" y1="128" x2="340" y2="720" stroke="#1c2636" stroke-width="1" />
+
+  <text x="180" y="162" class="txt-base" fill="#94a3b8" font-size="12">通用偏好</text>
+  <text x="180" y="202" class="txt-base" fill="#94a3b8" font-size="12">外观与快捷键</text>
+  <text x="180" y="242" class="txt-base" fill="#94a3b8" font-size="12">SSH 与凭据</text>
+
+  <!-- 当前激活项: AI 服务与模型 -->
+  <rect x="168" y="262" width="164" height="34" rx="4" fill="#10b981" fill-opacity="0.14" />
+  <rect x="168" y="266" width="3" height="26" fill="#10b981" />
+  <text x="180" y="284" class="txt-base" fill="#10b981" font-size="12" font-weight="600">AI 服务与模型</text>
+
+  <text x="180" y="326" class="txt-base" fill="#94a3b8" font-size="12">操作审计日志</text>
+  <text x="180" y="366" class="txt-base" fill="#94a3b8" font-size="12">本地存储状态</text>
+
+  <!-- ===================================================================== -->
+  <!-- 第 2 栏：服务商列表 (220px) -->
+  <!-- ===================================================================== -->
+  <rect x="340" y="128" width="220" height="592" fill="#131924" />
+  <line x1="560" y1="128" x2="560" y2="720" stroke="#1c2636" stroke-width="1" />
+
+  <text x="356" y="156" class="txt-base" fill="#64748b" font-size="11" font-weight="600">AI 服务商</text>
+
+  <!-- 服务商 1: DeepSeek (激活选中) -->
+  <rect x="348" y="168" width="204" height="40" rx="4" fill="#1e2736" stroke="#253347" stroke-width="1" />
+  <circle cx="364" cy="188" r="3.5" fill="#10b981" />
+  <text x="376" y="192" class="txt-base" fill="#f8fafc" font-size="12" font-weight="600">DeepSeek 官方</text>
+  <text x="514" y="192" class="txt-base" fill="#10b981" font-size="10.5">已配置</text>
+
+  <!-- 服务商 2: OpenAI -->
+  <circle cx="364" cy="228" r="3.5" fill="#64748b" />
+  <text x="376" y="232" class="txt-base" fill="#94a3b8" font-size="12">OpenAI 官方</text>
+  <text x="514" y="232" class="txt-base" fill="#64748b" font-size="10.5">待配置</text>
+
+  <!-- 服务商 3: Anthropic -->
+  <circle cx="364" cy="268" r="3.5" fill="#64748b" />
+  <text x="376" y="272" class="txt-base" fill="#94a3b8" font-size="12">Anthropic</text>
+  <text x="514" y="272" class="txt-base" fill="#64748b" font-size="10.5">待配置</text>
+
+  <!-- 服务商 4: Google Gemini -->
+  <circle cx="364" cy="308" r="3.5" fill="#64748b" />
+  <text x="376" y="312" class="txt-base" fill="#94a3b8" font-size="12">Google Gemini</text>
+  <text x="514" y="312" class="txt-base" fill="#64748b" font-size="10.5">待配置</text>
+
+  <!-- 服务商 5: Ollama 本地 -->
+  <circle cx="364" cy="348" r="3.5" fill="#10b981" />
+  <text x="376" y="352" class="txt-base" fill="#94a3b8" font-size="12">Ollama (本地)</text>
+  <text x="514" y="352" class="txt-base" fill="#10b981" font-size="10.5">已连接</text>
+
+  <!-- 底部客观说明 (明确将多路由与自定义网关归为后续规划) -->
+  <line x1="348" y1="630" x2="552" y2="630" stroke="#1c2636" stroke-width="1" stroke-dasharray="2 2" />
+  <text x="356" y="652" class="txt-base" fill="#64748b" font-size="10">
+    <tspan x="356" dy="0">注：当前聚焦官方标准服务商</tspan>
+    <tspan x="356" dy="16">协议配置；多路由策略与</tspan>
+    <tspan x="356" dy="16">自定义网关属于后续规划。</tspan>
+  </text>
+
+  <!-- ===================================================================== -->
+  <!-- 第 3 栏：单一核心配置主体表单 (560px，移除常驻路由看板) -->
+  <!-- ===================================================================== -->
+  <rect x="560" y="128" width="560" height="592" fill="#18202d" />
+
+  <!-- 服务商标题与描述 -->
+  <text x="588" y="166" class="txt-base" fill="#f8fafc" font-size="15" font-weight="600">DeepSeek 官方服务商</text>
+  <text x="588" y="186" class="txt-base" fill="#94a3b8" font-size="11.5">连接 DeepSeek 官方标准 API，提供命令建议与排障分析提议。</text>
+
+  <!-- 表单项 1: API Base URL -->
+  <text x="588" y="222" class="txt-base" fill="#94a3b8" font-size="11" font-weight="500">API Base URL *</text>
+  <rect x="588" y="232" width="504" height="32" rx="4" fill="#10151f" stroke="#253347" stroke-width="1" />
+  <text x="602" y="253" class="txt-mono" fill="#f8fafc" font-size="12">https://api.deepseek.com/v1</text>
+
+  <!-- 表单项 2: API Key -->
+  <text x="588" y="286" class="txt-base" fill="#94a3b8" font-size="11" font-weight="500">API Key (托管于系统安全钥匙串 OS Keyring)</text>
+  <rect x="588" y="296" width="504" height="32" rx="4" fill="#10151f" stroke="#253347" stroke-width="1" />
+  <text x="602" y="317" class="txt-mono" fill="#94a3b8" font-size="12">sk-••••••••••••••••••••••••••••••••</text>
+
+  <!-- 表单项 3: 测试连接按钮与反馈 -->
+  <rect x="588" y="342" width="86" height="28" rx="4" fill="#1e2736" stroke="#253347" stroke-width="1" />
+  <text x="631" y="360" class="txt-base" fill="#94a3b8" font-size="11.5" text-anchor="middle">测试连接</text>
+  <text x="686" y="360" class="txt-base" fill="#10b981" font-size="11" font-weight="500">✔ 模拟连通性正常 · 响应 118ms</text>
+
+  <!-- 分割线 -->
+  <line x1="588" y1="388" x2="1092" y2="388" stroke="#1c2636" stroke-width="1" />
+
+  <!-- 表单项 4: 默认模型与参数 (双列网格) -->
+  <text x="588" y="414" class="txt-base" fill="#94a3b8" font-size="11" font-weight="500">默认模型 (Model Name)</text>
+  <rect x="588" y="424" width="242" height="32" rx="4" fill="#10151f" stroke="#253347" stroke-width="1" />
+  <text x="602" y="445" class="txt-mono" fill="#f8fafc" font-size="12">deepseek-chat</text>
+
+  <text x="850" y="414" class="txt-base" fill="#94a3b8" font-size="11" font-weight="500">Temperature 温度 (高级参数)</text>
+  <rect x="850" y="424" width="242" height="32" rx="4" fill="#10151f" stroke="#253347" stroke-width="1" />
+  <text x="864" y="445" class="txt-mono" fill="#f8fafc" font-size="12">0.2</text>
+
+  <!-- 安全声明卡片 (ConfirmPerOperation 严格模式提示) -->
+  <rect x="588" y="480" width="504" height="68" rx="6" fill="#10b981" fill-opacity="0.08" stroke="#10b981" stroke-opacity="0.25" stroke-width="1" />
+  <path d="M604 496 l6-3 l6 3 v6 c0 4-3 7-6 8 c-3-1-6-4-6-8 z" fill="none" stroke="#10b981" stroke-width="1.8" />
+  <text x="626" y="501" class="txt-base" fill="#a7f3d0" font-size="11" font-weight="600">安全规范说明 (ConfirmPerOperation 人工锁定)</text>
+  <text x="626" y="520" class="txt-base" fill="#a7f3d0" font-size="10.5">
+    <tspan x="626" dy="0">所有 AI 诊断均仅生成建议提议；任何实际远程执行必须经由宿主</tspan>
+    <tspan x="626" dy="16">机操作系统原生确认对话框单次核准，本原型保存不写入物理存储。</tspan>
+  </text>
+
+  <!-- 底部操作按钮栏 -->
+  <line x1="560" y1="650" x2="1120" y2="650" stroke="#1c2636" stroke-width="1" />
+  <rect x="912" y="668" width="80" height="32" rx="4" fill="#1e2736" stroke="#253347" stroke-width="1" />
+  <text x="952" y="688" class="txt-base" fill="#94a3b8" font-size="12" text-anchor="middle">取消</text>
+
+  <rect x="1004" y="668" width="88" height="32" rx="4" fill="#10b981" />
+  <text x="1048" y="688" class="txt-base" fill="#020617" font-size="12" font-weight="600" text-anchor="middle">保存配置</text>
+</svg>
