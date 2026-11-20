@@ -8411,6 +8411,193 @@ mod tests {
         origin_task.abort();
     }
 
+    /// A dynamic (SOCKS5) forward must negotiate a real client, open a real
+    /// `direct-tcpip` channel, and carry bytes end to end.
+    ///
+    /// The CONNECT request is sent together with application payload to prove
+    /// the adapter leaves pipelined bytes in the stream for the relay.
+    #[tokio::test]
+    async fn test_dynamic_socks5_forward_carries_real_traffic() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. A target service reachable only through the SSH server.
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind origin service");
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = origin.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket.write_all(b"dynamic-tunnelled").await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        // 2. SSH server, trusted host key, and a connected session.
+        let (port, server_pubkey, _, _, _executed, _, _shutdown) =
+            crate::session::transport::tests::start_test_ssh_server_custom("Pass123!", None).await;
+
+        let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let host_id = "real-node-socks5-01".to_string();
+        secrets
+            .set_secret(&host_password_key(&host_id), "Pass123!")
+            .unwrap();
+
+        let state = AppState::new(secrets, None);
+        let now = 1700000000;
+        state
+            .sessions
+            .insert_trusted_host_key_for_test("127.0.0.1", port, &fingerprint, "ssh-ed25519", now)
+            .unwrap();
+
+        let host = HostProfile {
+            id: host_id.clone(),
+            name: "SOCKS5 Test Host".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
+
+        let sess = state.sessions.connect_host(&host, now).await;
+        assert_eq!(sess.status, SessionStatus::Connected);
+
+        // 3. Start dynamic forwarding on a loopback port.
+        let local_port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let p = probe.local_addr().unwrap().port();
+            drop(probe);
+            p
+        };
+
+        let rule = crate::session::port_forward::PortForwardRule {
+            id: String::new(),
+            forward_type: crate::session::port_forward::PortForwardType::Dynamic,
+            local_port,
+            remote_target: String::new(),
+            description: "SOCKS5 end-to-end test".to_string(),
+            status: crate::session::port_forward::ForwardStatus::Paused,
+            error_message: None,
+            session_id: sess.session_id.clone(),
+            session_generation: 0,
+            is_tunnel: false,
+            active_connections: 0,
+            total_connections: 0,
+            bytes_sent: 0,
+            bytes_received: 0,
+        };
+
+        let started = state
+            .sessions
+            .start_port_forward(rule)
+            .await
+            .expect("start dynamic forward");
+        assert!(started.is_tunnel, "a live session must produce a tunnel");
+        assert_eq!(
+            started.forward_type,
+            crate::session::port_forward::PortForwardType::Dynamic
+        );
+        assert_eq!(started.session_generation, sess.generation);
+
+        // 4. Drive a full SOCKS5 negotiation and payload through the listener.
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+            .await
+            .expect("connect to SOCKS5 listener");
+
+        client
+            .write_all(&[0x05, 0x01, 0x00])
+            .await
+            .expect("write greeting");
+        let mut method = [0u8; 2];
+        client
+            .read_exact(&mut method)
+            .await
+            .expect("read method selection");
+        assert_eq!(method, [0x05, 0x00], "no-auth must be selected");
+
+        let mut request = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+        request.extend_from_slice(&origin_port.to_be_bytes());
+        // Pipelined application payload must survive negotiation untouched.
+        request.extend_from_slice(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        client
+            .write_all(&request)
+            .await
+            .expect("write CONNECT with payload");
+
+        let mut reply = [0u8; 10];
+        client
+            .read_exact(&mut reply)
+            .await
+            .expect("read CONNECT reply");
+        assert_eq!(&reply[..4], &[0x05, 0x00, 0x00, 0x01]);
+        assert_eq!(
+            u16::from_be_bytes([reply[8], reply[9]]),
+            0,
+            "bound port is reported as unspecified"
+        );
+
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.read_to_end(&mut response),
+        )
+        .await
+        .expect("dynamic tunnel read timed out")
+        .expect("read through dynamic tunnel");
+
+        assert!(
+            String::from_utf8_lossy(&response).contains("dynamic-tunnelled"),
+            "unexpected dynamic tunnel response: {:?}",
+            String::from_utf8_lossy(&response)
+        );
+
+        let listed = state.sessions.list_port_forwards();
+        let row = listed.iter().find(|r| r.id == started.id).unwrap();
+        assert!(row.total_connections >= 1);
+        assert!(row.bytes_sent > 0, "request bytes must be counted");
+        assert!(row.bytes_received > 0, "response bytes must be counted");
+
+        // 5. Disconnecting the session must release the listener.
+        state
+            .sessions
+            .disconnect_session(&sess.session_id, now)
+            .await
+            .expect("disconnect");
+
+        let mut released = false;
+        for _ in 0..60 {
+            if std::net::TcpListener::bind(("127.0.0.1", local_port)).is_ok() {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            released,
+            "the SOCKS5 listener must be released when the session ends"
+        );
+
+        origin_task.abort();
+    }
+
     #[tokio::test]
     async fn test_real_ssh_service_inspect_and_control_execution() {
         // The remote side only answers the two commands native code is expected to

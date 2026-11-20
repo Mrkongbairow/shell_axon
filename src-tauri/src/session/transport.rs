@@ -376,6 +376,36 @@ impl SshSessionHandle {
             .map_err(|e| TransportError::ProtocolError(format!("打开端口转发通道失败: {}", e)))
     }
 
+    /// Opens a direct-tcpip channel as a `'static` future.
+    ///
+    /// The dynamic-forward runtime needs to keep waiting for a channel that was
+    /// requested just before its handshake deadline or cancellation. Dropping the
+    /// borrowed [`Self::open_direct_tcpip`] future cannot guarantee that a late
+    /// server confirmation is cleaned up, so this variant owns the client handle
+    /// and can be moved into a cleanup task that closes a late channel.
+    pub(crate) fn open_direct_tcpip_owned(
+        &self,
+        target_host: String,
+        target_port: u32,
+        originator_host: String,
+        originator_port: u32,
+    ) -> impl std::future::Future<Output = Result<russh::Channel<russh::client::Msg>, TransportError>>
+           + 'static {
+        let client = self.client_handle.clone();
+        async move {
+            let client = client.lock().await;
+            client
+                .channel_open_direct_tcpip(
+                    target_host,
+                    target_port,
+                    originator_host,
+                    originator_port,
+                )
+                .await
+                .map_err(|e| TransportError::ProtocolError(format!("打开端口转发通道失败: {}", e)))
+        }
+    }
+
     /// Explicitly disconnects and closes the SSH transport once.
     pub async fn disconnect(&self) -> Result<(), TransportError> {
         self.cancel_token.store(true, Ordering::SeqCst);

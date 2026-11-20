@@ -1,11 +1,13 @@
-//! Port forwarding: real local (L) tunnels over an SSH `direct-tcpip` channel.
+//! Port forwarding: local (L) and dynamic SOCKS5 (D) tunnels over SSH `direct-tcpip`.
 //!
 //! Scope
 //! -----
-//! Only **local** forwarding is implemented, and only on loopback. Remote (R) and
-//! dynamic/SOCKS (D) forwarding stay closed until they get their own threat design:
-//! both let a remote peer reach into the local network, which is a different risk
-//! class from a listener the user explicitly opened on their own machine.
+//! Local and dynamic forwarding are implemented, and every listener binds loopback
+//! only. Dynamic forwarding speaks the restricted RFC 1928 CONNECT/no-auth subset in
+//! [`super::socks5`]/[`super::socks5_io`]: the SOCKS5 client chooses the target, and the
+//! listener only exists while a verified SSH session is connected. Remote (R)
+//! forwarding stays closed: it lets a remote peer reach into the local network without
+//! a local process asking for it, which is a different risk class.
 //!
 //! Honesty about what a rule actually is
 //! -------------------------------------
@@ -26,12 +28,15 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::TcpListener as StdTcpListener;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::session::transport::SshSessionHandle;
+use crate::session::socks5::{encode_connect_response, ProtocolError, ReplyCode};
+use crate::session::socks5_io::{negotiate_socks5_stream, NegotiationError};
+use crate::session::transport::{SshSessionHandle, TransportError};
 
 /// Maximum number of port-forward rules.
 ///
@@ -43,6 +48,9 @@ pub const MAX_PORT_FORWARDS: usize = 64;
 pub const MAX_ACTIVE_CONNECTIONS: usize = 32;
 /// A connection with no traffic in either direction for this long is closed.
 pub const IDLE_TIMEOUT_SECS: u64 = 300;
+/// Absolute budget covering a SOCKS5 greeting, CONNECT request, and the SSH
+/// `direct-tcpip` channel open that follows it.
+pub const SOCKS5_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 /// Buffer size for each direction of a tunnel copy.
 pub const COPY_BUFFER_BYTES: usize = 16 * 1024;
 /// How often the idle watchdog checks a connection.
@@ -163,6 +171,15 @@ impl std::fmt::Debug for ActiveTunnel {
     }
 }
 
+/// Destination selected by a validated forwarding rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ForwardTarget {
+    /// Local forwarding: every connection goes to this fixed target.
+    Local { host: String, port: u16 },
+    /// Dynamic forwarding: the SOCKS5 client supplies the target per connection.
+    Dynamic,
+}
+
 #[derive(Debug, Default)]
 pub struct PortForwardManager {
     tunnels: Mutex<HashMap<String, ActiveTunnel>>,
@@ -195,9 +212,12 @@ impl PortForwardManager {
     }
 
     /// Validates a rule without binding anything.
-    pub(crate) fn validate_rule(rule: &PortForwardRule) -> Result<(String, u16), String> {
-        if rule.forward_type != PortForwardType::Local {
-            return Err("当前版本仅支持本地 (Local) 转发；远程与动态转发尚未实现".to_string());
+    ///
+    /// Returns the fixed target for a local rule, or [`ForwardTarget::Dynamic`]
+    /// when every accepted connection supplies its own SOCKS5 target.
+    pub(crate) fn validate_rule(rule: &PortForwardRule) -> Result<ForwardTarget, String> {
+        if rule.forward_type == PortForwardType::Remote {
+            return Err("远程 (Remote) 转发尚未实现，当前版本保持关闭".to_string());
         }
         if rule.local_port < 1024 {
             return Err("本地监听端口必须在 1024..65535 范围内".to_string());
@@ -205,6 +225,23 @@ impl PortForwardManager {
         if rule.description.trim().is_empty() || rule.description.chars().count() > 128 {
             return Err("端口规则说明必须为 1..128 个字符".to_string());
         }
+        if !rule.id.is_empty()
+            && (rule.id.len() > 128
+                || rule
+                    .id
+                    .chars()
+                    .any(|ch| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))))
+        {
+            return Err("端口规则 ID 格式无效".to_string());
+        }
+
+        if rule.forward_type == PortForwardType::Dynamic {
+            if !rule.remote_target.is_empty() {
+                return Err("动态 (SOCKS5) 转发不能指定固定远端目标".to_string());
+            }
+            return Ok(ForwardTarget::Dynamic);
+        }
+
         if rule.remote_target.trim() != rule.remote_target
             || rule.remote_target.is_empty()
             || rule.remote_target.chars().count() > 260
@@ -227,16 +264,10 @@ impl PortForwardManager {
         {
             return Err("远端目标主机格式无效".to_string());
         }
-        if !rule.id.is_empty()
-            && (rule.id.len() > 128
-                || rule
-                    .id
-                    .chars()
-                    .any(|ch| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))))
-        {
-            return Err("端口规则 ID 格式无效".to_string());
-        }
-        Ok((remote_host.to_string(), remote_port))
+        Ok(ForwardTarget::Local {
+            host: remote_host.to_string(),
+            port: remote_port,
+        })
     }
 
     /// Binds a loopback listener and, when a live session is supplied, forwards
@@ -258,7 +289,18 @@ impl PortForwardManager {
         mut rule: PortForwardRule,
         handle: Option<Arc<SshSessionHandle>>,
     ) -> Result<PortForwardRule, String> {
-        let (remote_host, remote_port) = Self::validate_rule(&rule)?;
+        let target = Self::validate_rule(&rule)?;
+        let is_dynamic = matches!(&target, ForwardTarget::Dynamic);
+
+        // Dynamic forwarding has no fixed target: without a live SSH session it
+        // would be a listener that accepts SOCKS5 handshakes and can never carry
+        // them, so it is host-only rather than a reservation.
+        if is_dynamic && handle.is_none() {
+            return Err("动态 (SOCKS5) 转发必须绑定活动 SSH 会话，不支持离线预留".to_string());
+        }
+        if is_dynamic && rule.session_id.is_empty() {
+            return Err("动态 (SOCKS5) 转发必须绑定有效 SSH 会话".to_string());
+        }
 
         let mut tunnels = self
             .tunnels
@@ -298,14 +340,30 @@ impl PortForwardManager {
         let stats = Arc::new(TunnelStats::default());
 
         if let Some(handle) = handle {
-            spawn_accept_loop(
-                listener,
-                handle,
-                remote_host,
-                remote_port as u32,
-                cancel.clone(),
-                stats.clone(),
-            );
+            match target {
+                ForwardTarget::Local {
+                    host: remote_host,
+                    port: remote_port,
+                } => {
+                    spawn_accept_loop(
+                        listener,
+                        handle,
+                        remote_host,
+                        u32::from(remote_port),
+                        cancel.clone(),
+                        stats.clone(),
+                    );
+                }
+                ForwardTarget::Dynamic => {
+                    spawn_dynamic_accept_loop(
+                        listener,
+                        handle,
+                        rule.session_generation,
+                        cancel.clone(),
+                        stats.clone(),
+                    );
+                }
+            }
             tunnels.insert(
                 id,
                 ActiveTunnel {
@@ -484,6 +542,207 @@ fn spawn_accept_loop(
     });
 }
 
+/// Runs the SOCKS5 accept loop for one dynamic tunnel until cancelled.
+///
+/// The listener is bound to a verified session generation: if the session
+/// disconnects or reconnects, the loop stops rather than inheriting authority.
+fn spawn_dynamic_accept_loop(
+    listener: tokio::net::TcpListener,
+    handle: Arc<SshSessionHandle>,
+    expected_generation: u64,
+    cancel: Arc<AtomicBool>,
+    stats: Arc<TunnelStats>,
+) {
+    tokio::spawn(async move {
+        loop {
+            if cancel.load(Ordering::SeqCst)
+                || handle.is_disconnected()
+                || handle.generation != expected_generation
+            {
+                break;
+            }
+
+            let accepted = tokio::select! {
+                biased;
+                _ = wait_for_cancel(&cancel) => break,
+                result = listener.accept() => result,
+            };
+
+            let (stream, peer) = match accepted {
+                Ok(pair) => pair,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+
+            if cancel.load(Ordering::SeqCst)
+                || handle.is_disconnected()
+                || handle.generation != expected_generation
+            {
+                break;
+            }
+
+            let active = stats.active_connections.load(Ordering::SeqCst);
+            if active >= MAX_ACTIVE_CONNECTIONS {
+                drop(stream);
+                continue;
+            }
+
+            stats.total_connections.fetch_add(1, Ordering::SeqCst);
+            stats.active_connections.fetch_add(1, Ordering::SeqCst);
+
+            let child_handle = handle.clone();
+            let child_cancel = cancel.clone();
+            let child_stats = stats.clone();
+
+            tokio::spawn(async move {
+                handle_socks5_connection(
+                    stream,
+                    child_handle,
+                    expected_generation,
+                    peer,
+                    child_cancel,
+                    child_stats.clone(),
+                )
+                .await;
+                child_stats
+                    .active_connections
+                    .fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+}
+
+/// Negotiates one SOCKS5 client, then relays it over SSH `direct-tcpip`.
+///
+/// A success reply is sent only after the SSH channel is genuinely open. Every
+/// failure before that point produces an RFC 1928 failure reply where one is
+/// appropriate, never a fabricated success.
+async fn handle_socks5_connection(
+    mut local: tokio::net::TcpStream,
+    handle: Arc<SshSessionHandle>,
+    expected_generation: u64,
+    peer: SocketAddr,
+    cancel: Arc<AtomicBool>,
+    stats: Arc<TunnelStats>,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(SOCKS5_HANDSHAKE_TIMEOUT_SECS);
+
+    let request =
+        match negotiate_socks5_stream(&mut local, deadline, wait_for_cancel(&cancel)).await {
+            Ok(request) => request,
+            Err(NegotiationError::Protocol(error)) => {
+                // Greeting failures (bad version / no methods) are terminal without
+                // a CONNECT reply; request-stage failures get their RFC mapping.
+                if is_request_stage_protocol_error(&error) {
+                    let _ = write_socks5_reply(&mut local, error.to_reply_code()).await;
+                }
+                return;
+            }
+            // Timeout, cancellation, IO errors, and no-acceptable-methods need no
+            // further reply: the negotiation adapter already wrote `05 FF` when
+            // that case applies, and the stream is unusable in the others.
+            Err(_) => return,
+        };
+
+    if cancel.load(Ordering::SeqCst)
+        || handle.is_disconnected()
+        || handle.generation != expected_generation
+    {
+        return;
+    }
+
+    let target_host = request.host_str();
+    let target_port = u32::from(request.port());
+    let originator_host = peer.ip().to_string();
+    let originator_port = u32::from(peer.port());
+
+    // Keep the open future owned so a late SSH confirmation can be closed
+    // explicitly if the client goes away or the absolute budget expires.
+    let mut open = Box::pin(handle.open_direct_tcpip_owned(
+        target_host,
+        target_port,
+        originator_host,
+        originator_port,
+    ));
+
+    let opened = tokio::select! {
+        biased;
+        _ = wait_for_cancel(&cancel) => None,
+        _ = tokio::time::sleep_until(deadline) => None,
+        result = open.as_mut() => Some(result),
+    };
+
+    let channel = match opened {
+        Some(Ok(channel)) => channel,
+        Some(Err(_)) => {
+            let _ = write_socks5_reply(&mut local, ReplyCode::GeneralFailure).await;
+            return;
+        }
+        None => {
+            if !cancel.load(Ordering::SeqCst) {
+                let _ = write_socks5_reply(&mut local, ReplyCode::GeneralFailure).await;
+            }
+            spawn_late_channel_cleanup(open);
+            return;
+        }
+    };
+
+    if cancel.load(Ordering::SeqCst)
+        || handle.is_disconnected()
+        || handle.generation != expected_generation
+    {
+        let _ = channel.close().await;
+        return;
+    }
+
+    if write_socks5_reply(&mut local, ReplyCode::Success)
+        .await
+        .is_err()
+    {
+        let _ = channel.close().await;
+        return;
+    }
+
+    relay_streams(local, channel.into_stream(), cancel, stats).await;
+}
+
+/// Closes an SSH channel that arrives after its SOCKS5 client is gone.
+fn spawn_late_channel_cleanup<F>(open: Pin<Box<F>>)
+where
+    F: std::future::Future<Output = Result<russh::Channel<russh::client::Msg>, TransportError>>
+        + Send
+        + 'static,
+{
+    tokio::spawn(async move {
+        if let Ok(channel) = open.await {
+            let _ = channel.close().await;
+        }
+    });
+}
+
+/// True for errors raised while parsing the CONNECT request (not the greeting).
+fn is_request_stage_protocol_error(error: &ProtocolError) -> bool {
+    !matches!(
+        error,
+        ProtocolError::InvalidVersion(_) | ProtocolError::EmptyMethods
+    )
+}
+
+/// Writes one CONNECT reply. BND.ADDR/PORT are unspecified because the SSH
+/// `direct-tcpip` API does not expose the server-side bound socket.
+async fn write_socks5_reply(
+    stream: &mut tokio::net::TcpStream,
+    code: ReplyCode,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let reply = encode_connect_response(code, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+    stream.write_all(&reply).await?;
+    stream.flush().await
+}
+
 async fn wait_for_cancel(cancel: &Arc<AtomicBool>) {
     while !cancel.load(Ordering::SeqCst) {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -514,9 +773,19 @@ async fn forward_connection(
         .await
         .map_err(|e| format!("打开端口转发通道失败: {}", e))?;
 
-    let remote = channel.into_stream();
-    let local = local;
+    relay_streams(local, channel.into_stream(), cancel, stats).await;
+    Ok(())
+}
 
+/// Relays one established local stream to an established SSH channel.
+async fn relay_streams<R>(
+    local: tokio::net::TcpStream,
+    remote: R,
+    cancel: Arc<AtomicBool>,
+    stats: Arc<TunnelStats>,
+) where
+    R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let last_activity = Arc::new(Mutex::new(Instant::now()));
 
     // Split both streams so each direction owns one read half and one write half.
@@ -548,8 +817,6 @@ async fn forward_connection(
         _ = &mut to_local => {}
         _ = idle_watchdog(last_activity) => {}
     }
-
-    Ok(())
 }
 
 /// Closes the connection when neither direction has moved bytes for a while.
@@ -769,15 +1036,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_remote_and_dynamic_forwarding_stay_closed() {
+    async fn test_remote_forwarding_stays_closed() {
         let mgr = PortForwardManager::new();
+        let mut rule = rule_on_port("sess-a", 1, free_port());
+        rule.forward_type = PortForwardType::Remote;
+        let err = mgr.start_forward(rule, None).await;
+        assert!(err.is_err(), "Remote must not be startable");
+    }
 
-        for forward_type in [PortForwardType::Remote, PortForwardType::Dynamic] {
-            let mut rule = rule_on_port("sess-a", 1, free_port());
-            rule.forward_type = forward_type.clone();
-            let err = mgr.start_forward(rule, None).await;
-            assert!(err.is_err(), "{forward_type:?} must not be startable");
-        }
+    /// Dynamic forwarding is host-only: without a live session it would accept
+    /// SOCKS5 clients and never be able to carry them anywhere.
+    #[tokio::test]
+    async fn test_dynamic_requires_a_live_session() {
+        let mgr = PortForwardManager::new();
+        let mut rule = rule_on_port("sess-a", 1, free_port());
+        rule.forward_type = PortForwardType::Dynamic;
+        rule.remote_target = String::new();
+
+        let err = mgr
+            .start_forward(rule, None)
+            .await
+            .expect_err("dynamic reservation must fail closed");
+        assert!(err.contains("活动 SSH 会话"), "unexpected error: {err}");
+
+        let empty_session = {
+            let mut rule = rule_on_port("", 1, free_port());
+            rule.forward_type = PortForwardType::Dynamic;
+            rule.remote_target = String::new();
+            rule
+        };
+        assert!(
+            mgr.start_forward(empty_session, None).await.is_err(),
+            "an empty session id must also fail closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_rejects_a_fixed_remote_target() {
+        let mgr = PortForwardManager::new();
+        let mut rule = rule_on_port("sess-a", 1, free_port());
+        rule.forward_type = PortForwardType::Dynamic;
+        rule.remote_target = "127.0.0.1:3000".to_string();
+
+        let err = mgr
+            .start_forward(rule, None)
+            .await
+            .expect_err("dynamic rule with fixed target must fail");
+        assert!(
+            err.contains("不能指定固定远端目标"),
+            "unexpected error: {err}"
+        );
     }
 
     #[tokio::test]

@@ -214,7 +214,12 @@ export type SavedPortForwardOwner =
 export interface SavedPortForwardDefinition {
   id: string;
   owner: SavedPortForwardOwner;
-  forwardType: 'local';
+  /**
+   * `local` forwards to `remoteTarget`; `dynamic` runs a loopback SOCKS5 proxy
+   * whose clients choose the target per connection, so its `remoteTarget` is
+   * empty and it is only valid on a host owner.
+   */
+  forwardType: 'local' | 'dynamic';
   localPort: number;
   remoteTarget: string;
   description: string;
@@ -225,7 +230,7 @@ export interface SavedPortForwardDefinition {
  */
 export interface SavedPortForwardRuntime {
   id: string;
-  forwardType: 'local';
+  forwardType: 'local' | 'dynamic';
   localPort: number;
   remoteTarget: string;
   description: string;

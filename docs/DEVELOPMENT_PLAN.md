@@ -63,7 +63,8 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
 
 - **Auxiliary Tools (`src/components/SftpPanel.svelte`)**:
   - Native SFTP explorer with bounded navigation, preview, guarded mutations, upload/download tickets, and transfer progress.
-  - Local (L) port forwarding: a loopback listener relays each accepted connection over an SSH `direct-tcpip` channel. Remote (R) and dynamic/SOCKS (D) forwarding are intentionally not implemented.
+  - Local (L) port forwarding: a loopback listener relays each accepted connection over an SSH `direct-tcpip` channel.
+  - Dynamic (D) SOCKS5 forwarding: a loopback-only RFC 1928 CONNECT/no-auth proxy. Each client chooses its target; the rule is host-bound, requires a live session, and has no offline reservation mode. Remote (R) forwarding remains intentionally unimplemented.
   - Frontend port forwarding owner-session preservation: snake_case/camelCase row mapping preserves owning session ID, distinguishing deliberate empty reservations from missing/unknown owner data; prevents silent owner upgrades or active-session fallbacks; enforces matching connected session context before SSH resume; explicitly non-atomic two-phase delete-plus-start restart lifecycle with origin re-validation between delete and start steps; truthful error reporting with recreation guidance; monotonic view revision and A → B → A context/tab invalidation; authoritative native-settlement current-view reconciliation without reviving stale writes or clearing newer action errors; snapshot ordering protection; unconfirmed snapshot and sync failure reactive feedback with explicit non-destructive user retry and handler/DOM action gating (PF08); authoritative coalescing of same-origin interleaved restarts and out-of-order stale/new mutations (PF09); test teardown without blanket promise rejection suppression (PF10); operation lifetime single-flight locks; and truthful browser simulation traffic flag (`isTunnel: false`).
   - Process inspector with live search, monotonic view revision invalidation on tab departure, truthful pending proposal preparation wording, independent origin/target proposal locks, and security review termination triggers.
   - Docker container monitoring with monotonic view revisions, container restart proposal locks, safe log inspection with replacement container identity, and restart review triggers.
@@ -117,7 +118,7 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
 - External AI provider connectivity requires outbound internet access and valid user API keys.
 - Hardware-backed FIDO2/TouchID presence confirmations for critical production mutation grants.
 - A disposable real-server end-to-end campaign and the final security scan are required before production-server approval.
-- Remote (R) and dynamic/SOCKS (D) SSH port forwarding, and RDP/Serial/TIL transports, remain future work.
+- Remote (R) SSH port forwarding and RDP/Serial/TIL transports remain future work. Dynamic (D) SOCKS5 forwarding is implemented under a loopback-only, host-bound scope.
 
 ## Functional regression pass — 2026-10-09
 
@@ -686,6 +687,13 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
   - Finding C2 (App Pending Profile Read Presentation & Guaranteed Cleanup - T2): Refactored test 3 in `src/__tests__/sshAgentAuthenticationUi.test.ts` to register both initial and retry deferred reads with `tracker.createDeferred<RuntimeProfileStatus>()`. Opens the actual `App.svelte` host creation modal while the initial profile read is pending, asserting pending credential pill presentation (`检测中...`), disabled Agent radio with unavailable pill text, and exactly one IPC read. Then rejects the initial profile, verifying error banner presentation, retry deduplication, and enablement upon retry fulfillment. Settle both deferred promises in `finally` with UI flush before guaranteed teardown.
   - Verification & Non-Destructive Invariant: Verification executed via dedicated runner `.agy-orchestration/ssh-agent-auth-ui-capability-test-closeout-20261103-03.verify.ps1` enforcing `npm run check` (0 errors, 0 warnings) and full parallel `npm test` (818 passed across 44 files). Preserved existing JSDOM canvas diagnostic disclosure and reused hash-identical native proofs without Cargo invocation or disk deletions.
 
+### Dynamic SOCKS5 Forwarding Runtime & UI (dynamic-socks5-runtime-20261120-01) — 2026-11-20
+
+- **Runtime wiring**: `PortForwardManager` now accepts `Dynamic` rules and runs a loopback-only SOCKS5 listener that negotiates each client through the staged `socks5.rs`/`socks5_io.rs` core, opens a real SSH `direct-tcpip` channel, sends success only after the channel exists, and relays bytes with the existing counters and idle watchdog.
+- **Authority & lifecycle**: dynamic rules are host-only (no offline reservation), bind the authoritative session generation, stop on disconnect/reconnect/cancel, cap concurrent connections at 32, and share one 10-second absolute handshake/channel budget. `open_direct_tcpip_owned` plus a cleanup task closes SSH channels confirmed after a cancelled/timed-out client.
+- **Persistence & UI**: saved definitions and runtime DTOs accept `local`/`dynamic`; dynamic requires an empty `remote_target` and a host owner. `SavedPortForwardPanel` adds a type selector, hides the fixed target for dynamic, disables reservation, and renders `Dynamic (D)` rows. No new IPC command was introduced.
+- **Verification**: `cargo fmt --check` exit 0; `cargo clippy --all-targets --locked -- -D warnings` exit 0; `cargo test --locked` **799 lib passed, 8 ignored; e2e_docker 29 passed**, including a new in-process SSH end-to-end SOCKS5 test; frontend **58 files / 1010 tests passed** and `svelte-check` 0 errors/0 warnings.
+- **Boundaries**: BIND, UDP ASSOCIATE, username/password and GSSAPI remain unsupported; Remote (R) forwarding stays closed; no packaged installer, real-server campaign, or Docker SFTP E2E was run in this pass. See `docs/SOCKS5_DYNAMIC_FORWARD_PROGRESS.md` §13.
 
 ## Quality gates
 

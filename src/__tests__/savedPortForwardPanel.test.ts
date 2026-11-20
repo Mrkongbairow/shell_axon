@@ -1761,4 +1761,151 @@ describe('Saved Port Forward Panel & SftpPanel Integration Regressions', () => {
     // Error is shown in status box
     expect(target.querySelector('.saved-status-box.error')?.textContent).toContain('从磁盘重载时发生 I/O 错误');
   });
+
+  it('24. dynamic SOCKS5 rule renders its type/target and starts with host session context', async () => {
+    let started = false;
+    const runtime = {
+      id: 'pf-dyn-1',
+      forward_type: 'dynamic',
+      local_port: 1080,
+      remote_target: '',
+      description: 'SOCKS5 proxy',
+      status: 'active',
+      error_message: null,
+      session_id: 'sess-100',
+      session_generation: 1,
+      is_tunnel: true,
+      active_connections: 0,
+      total_connections: 0,
+      bytes_sent: 0,
+      bytes_received: 0,
+    };
+
+    invokeMock.mockImplementation(async (cmd: string, args?: any) => {
+      if (cmd === 'list_saved_port_forwards') {
+        return {
+          rules: [
+            {
+              definition: {
+                id: 'pf-dyn-1',
+                owner: { kind: 'host', host_id: 'host-alpha' },
+                forward_type: 'dynamic',
+                local_port: 1080,
+                remote_target: '',
+                description: 'SOCKS5 proxy',
+              },
+              runtime: started ? runtime : null,
+              owner_available: true,
+              host_name: 'Alpha Server',
+            },
+          ],
+          is_ready: true,
+          load_error: null,
+          last_updated_at_utc: 1700000000,
+        };
+      }
+      if (cmd === 'start_saved_port_forward') {
+        expect(args.req).toEqual({
+          rule_id: 'pf-dyn-1',
+          session_id: 'sess-100',
+          session_generation: 1,
+        });
+        started = true;
+        return runtime;
+      }
+      throw new Error(`Unhandled mock command: ${cmd}`);
+    });
+
+    mountHarness();
+    await flushUi(6);
+
+    expect(
+      target.querySelector('[data-testid="saved-pf-type-pf-dyn-1"]')?.textContent
+    ).toContain('Dynamic (D)');
+    expect(target.textContent).toContain('SOCKS5 客户端动态指定');
+
+    const startBtn = target.querySelector('.saved-action-start') as HTMLButtonElement;
+    expect(startBtn).not.toBeNull();
+    startBtn.click();
+    await flushUi(8);
+
+    expect(
+      target.querySelector('[data-testid="saved-pf-state-pf-dyn-1"]')?.textContent
+    ).toContain('隧道转发中');
+  });
+
+  it('25. dynamic form hides the fixed target, disables reservation, and saves an empty target', async () => {
+    let savedList: any[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: any) => {
+      if (cmd === 'list_saved_port_forwards') {
+        return {
+          rules: savedList,
+          is_ready: true,
+          load_error: null,
+          last_updated_at_utc: 1700000000,
+        };
+      }
+      if (cmd === 'save_port_forward_definition') {
+        const def = args.definition;
+        const newRule = {
+          definition: {
+            id: 'pf-saved-dyn',
+            owner: def.owner,
+            forward_type: def.forward_type,
+            local_port: def.local_port,
+            remote_target: def.remote_target,
+            description: def.description,
+          },
+          runtime: null,
+          owner_available: true,
+          host_name: 'Alpha Server',
+        };
+        savedList = [newRule];
+        return newRule.definition;
+      }
+      throw new Error(`Unhandled mock command: ${cmd}`);
+    });
+
+    mountHarness();
+    await flushUi(6);
+
+    (target.querySelector('.btn-add-saved') as HTMLButtonElement).click();
+    await flushUi(4);
+
+    const form = target.querySelector('.saved-add-form') as HTMLFormElement;
+    expect(form).not.toBeNull();
+
+    const typeSelect = form.querySelector('[data-testid="saved-form-type"]') as HTMLSelectElement;
+    typeSelect.value = 'dynamic';
+    typeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi(3);
+
+    expect(form.querySelector('[data-testid="saved-form-target"]')).toBeNull();
+    expect(form.querySelector('[data-testid="saved-form-target-dynamic"]')?.textContent).toContain(
+      '由 SOCKS5 客户端指定'
+    );
+
+    const reservationRadio = form.querySelector(
+      'input[name="savedOwnerKind"][value="reservation"]'
+    ) as HTMLInputElement;
+    expect(reservationRadio.disabled).toBe(true);
+
+    const descInput = form.querySelector('[data-testid="saved-form-desc"]') as HTMLInputElement;
+    descInput.value = 'Dynamic SOCKS5 proxy';
+    descInput.dispatchEvent(new Event('input'));
+
+    (form.querySelector('.btn-submit-saved') as HTMLButtonElement).click();
+    await flushUi(6);
+
+    expect(invokeMock).toHaveBeenCalledWith('save_port_forward_definition', {
+      definition: {
+        id: '',
+        owner: { kind: 'host', host_id: 'host-alpha' },
+        forward_type: 'dynamic',
+        local_port: 8081,
+        remote_target: '',
+        description: 'Dynamic SOCKS5 proxy',
+      },
+    });
+  });
 });

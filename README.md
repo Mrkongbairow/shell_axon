@@ -32,7 +32,7 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
     │     ├── Real SFTP + transfer tickets (`session/sftp.rs`)
     │     ├── Revision-bound atomic SFTP save (`session/sftp_atomic*`)
     │     ├── Loopback port forwarding (`session/port_forward.rs`)
-    │     └── SOCKS5 protocol core staged (`session/socks5*.rs`)
+    │     └── Dynamic SOCKS5 forwarding (`session/socks5*.rs`)
     ├── Settings & OS secret store (`settings/`)
     ├── Diagnostic engine, providers, log snapshots (`assistant/`)
     └── Rust Security Broker (`security/`)
@@ -60,7 +60,7 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
 | Processes / Docker / Cron tools | Implemented | Read-only inspection plus review-gated kill/restart |
 | Snippets + search | Implemented | Local catalog, search, terminal prefill only |
 | Local (L) port forwarding | Implemented | Loopback listener over SSH `direct-tcpip`; saved definitions and edit |
-| Dynamic (D) SOCKS5 forwarding | Protocol core only | `socks5.rs`/`socks5_io.rs` implemented and tested; runtime/UI still closed |
+| Dynamic (D) SOCKS5 forwarding | Implemented | Loopback-only RFC 1928 CONNECT/no-auth proxy; host-bound, no offline reservation |
 | Remote (R) port forwarding | Not implemented | Deliberately fail-closed pending a separate threat design |
 | RDP / Serial / TIL transports | Not implemented | Visible as future protocol choices; fail closed |
 
@@ -112,7 +112,7 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
 - Local (L) forwarding binds `127.0.0.1` only and relays accepted connections over SSH `direct-tcpip`.
 - Saved definitions persist without auto-starting listeners; start/stop/delete/edit are separate user actions.
 - A saved rule can be edited only when it is stopped and its owner context is available; restart is an explicit stop-then-start flow.
-- Dynamic (D) SOCKS5 forwarding is **not enabled**. The RFC 1928 protocol core and stream negotiation adapter exist and are tested, but no listener, UI option, or runtime wiring is exposed.
+- Dynamic (D) forwarding runs a loopback-only SOCKS5 proxy (RFC 1928 CONNECT, no-auth subset). Each accepted client chooses its target, and the connection is carried over an SSH `direct-tcpip` channel from the server side. A dynamic rule is host-bound, requires a live session, and cannot be saved as an offline port reservation; the handshake and channel open share a 10-second absolute budget, and a success reply is sent only after the SSH channel is genuinely open.
 - Remote (R) forwarding remains closed.
 
 ### Isolated trial profile
@@ -130,7 +130,7 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
 
 The application is suitable for the built-in Demo workflow and for supervised trials against a disposable SSH test host. Real SSH terminal, host-key trust, SSH Agent, jump routing, read-only SFTP, guarded SFTP mutations/transfers, atomic text save on compatible OpenSSH servers, AI configuration/chat, process/Docker/Cron inspection, remote log follow, and local (L) port forwarding are wired to the native backend.
 
-It is **not** approved for an irreplaceable production server. Acceptance against an operator-owned, non-disposable server, the final security scan, and signing/installer acceptance remain outstanding. Dynamic (D) and remote (R) forwarding and RDP/Serial/TIL transports are not available.
+It is **not** approved for an irreplaceable production server. Acceptance against an operator-owned, non-disposable server, the final security scan, and signing/installer acceptance remain outstanding. Remote (R) forwarding and RDP/Serial/TIL transports are not available; dynamic SOCKS5 forwarding is available but loopback-only and requires a live, host-key-verified SSH session.
 
 ---
 
@@ -138,8 +138,8 @@ It is **not** approved for an irreplaceable production server. Acceptance agains
 
 Fresh verification on 2026-11-20:
 
-- Frontend: **58 test files / 1008 tests passed**; `svelte-check` **0 errors, 0 warnings**.
-- Rust: **795 library tests passed, 8 ignored**; `tests/e2e_docker.rs` **29 passed**. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are clean.
+- Frontend: **58 test files / 1010 tests passed**; `svelte-check` **0 errors, 0 warnings**.
+- Rust: **799 library tests passed, 8 ignored**; `tests/e2e_docker.rs` **29 passed**. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are clean. The dynamic SOCKS5 path is covered by an in-process SSH fixture end-to-end test (handshake, pipelined payload, byte counters, teardown).
 - The JSDOM canvas diagnostic printed by Vitest is nonfatal and does not affect test outcomes.
 - Frontend JSDOM/component tests do not represent a packaged desktop acceptance or a live SSH connection.
 - The live Docker-backed end-to-end suite (`tests/e2e/run.sh`, including real SFTP atomic-save containers) is a separate, explicitly invoked suite and was **not** run in this verification pass.

@@ -49,6 +49,7 @@
   let editingOwner = $state<SavedPortForwardOwner | null>(null);
   let editingHostName = $state<string | null>(null);
 
+  let draftForwardType = $state<'local' | 'dynamic'>('local');
   let draftLocalPort = $state(8081);
   let draftRemoteTarget = $state('127.0.0.1:3000');
   let draftDesc = $state('API 后端服务代理');
@@ -104,6 +105,7 @@
         editingOwner = null;
         editingHostName = null;
         draftVersion++;
+        draftForwardType = 'local';
         draftLocalPort = 8081;
         draftRemoteTarget = '127.0.0.1:3000';
         draftDesc = 'API 后端服务代理';
@@ -127,6 +129,7 @@
     if (editingRuleId !== null) {
       cancelEdit();
       showCreateForm = true;
+      draftForwardType = 'local';
       draftLocalPort = 8081;
       draftRemoteTarget = '127.0.0.1:3000';
       draftDesc = 'API 后端服务代理';
@@ -186,6 +189,7 @@
     editingHostName = row.hostName ?? null;
 
     draftLocalPort = row.definition.localPort;
+    draftForwardType = row.definition.forwardType;
     draftRemoteTarget = row.definition.remoteTarget;
     draftDesc = row.definition.description;
 
@@ -200,6 +204,7 @@
     editingRuleId = null;
     editingOwner = null;
     editingHostName = null;
+    draftForwardType = 'local';
     draftLocalPort = 8081;
     draftRemoteTarget = '127.0.0.1:3000';
     draftDesc = 'API 后端服务代理';
@@ -210,8 +215,23 @@
   }
 
   function selectOwnerKind(kind: 'host' | 'reservation') {
+    if (draftForwardType === 'dynamic' && kind === 'reservation') {
+      return;
+    }
     draftOwnerKind = kind;
     draftOwnerHostId = kind === 'host' ? activeHostId : undefined;
+    draftVersion++;
+  }
+
+  function selectForwardType(kind: 'local' | 'dynamic') {
+    if (kind === 'dynamic' && editingOwner?.kind === 'reservation') {
+      return;
+    }
+    draftForwardType = kind;
+    if (kind === 'dynamic' && draftOwnerKind !== 'host' && activeHostId) {
+      draftOwnerKind = 'host';
+      draftOwnerHostId = activeHostId;
+    }
     draftVersion++;
   }
 
@@ -369,6 +389,11 @@
       }
     }
 
+    if (draftForwardType === 'dynamic' && owner.kind !== 'host') {
+      actionError = '动态 (SOCKS5) 转发必须绑定 SSH 主机';
+      return;
+    }
+
     isSaving = true;
     actionError = null;
     const thisMutationRev = ++mutationRevision;
@@ -383,9 +408,9 @@
     const def: SavedPortForwardDefinition = {
       id: isEditing ? targetRuleId : '',
       owner,
-      forwardType: 'local',
+      forwardType: draftForwardType,
       localPort: draftLocalPort,
-      remoteTarget: draftRemoteTarget.trim(),
+      remoteTarget: draftForwardType === 'dynamic' ? '' : draftRemoteTarget.trim(),
       description: draftDesc.trim(),
     };
 
@@ -431,6 +456,7 @@
                 editingRuleId = null;
                 editingOwner = null;
                 editingHostName = null;
+                draftForwardType = 'local';
                 draftLocalPort = 8081;
                 draftRemoteTarget = '127.0.0.1:3000';
                 draftDesc = 'API 后端服务代理';
@@ -440,6 +466,7 @@
             } else {
               if (showCreateForm) {
                 showCreateForm = false;
+                draftForwardType = 'local';
                 draftLocalPort = 8081;
                 draftRemoteTarget = '127.0.0.1:3000';
                 draftDesc = 'API 后端服务代理';
@@ -636,6 +663,9 @@
     if (!snapshotConfirmed) return '配置状态未确认';
     if (!snapshot || !snapshot.isReady) return '配置存储处于未就绪或错误状态';
     if (row.definition.owner.kind === 'reservation') {
+      if (row.definition.forwardType === 'dynamic') {
+        return '动态 (SOCKS5) 转发必须绑定 SSH 主机';
+      }
       return undefined;
     }
     if (!row.ownerAvailable) {
@@ -743,6 +773,29 @@
       {/if}
       <div class="saved-form-row">
         <label>
+          转发类型:
+          <select
+            value={draftForwardType}
+            onchange={(e) => selectForwardType((e.target as HTMLSelectElement).value as 'local' | 'dynamic')}
+            data-testid="saved-form-type"
+          >
+            <option value="local">Local (L) — 固定远端目标</option>
+            <option
+              value="dynamic"
+              disabled={!activeHostId || editingOwner?.kind === 'reservation'}
+            >
+              Dynamic (D) — 本地 SOCKS5 代理
+            </option>
+          </select>
+        </label>
+        {#if draftForwardType === 'dynamic'}
+          <span class="font-xs" style="color: var(--text-muted, #9ca3af);">
+            仅绑定当前 SSH 主机；目标由 SOCKS5 客户端逐连接指定。
+          </span>
+        {/if}
+      </div>
+      <div class="saved-form-row">
+        <label>
           本地端口:
           <input
             type="number"
@@ -754,17 +807,24 @@
             data-testid="saved-form-port"
           />
         </label>
-        <label>
-          远端目标:
-          <input
-            type="text"
-            bind:value={draftRemoteTarget}
-            placeholder="127.0.0.1:3000"
-            required
-            oninput={() => { draftVersion++; }}
-            data-testid="saved-form-target"
-          />
-        </label>
+        {#if draftForwardType === 'local'}
+          <label>
+            远端目标:
+            <input
+              type="text"
+              bind:value={draftRemoteTarget}
+              placeholder="127.0.0.1:3000"
+              required
+              oninput={() => { draftVersion++; }}
+              data-testid="saved-form-target"
+            />
+          </label>
+        {:else}
+          <div class="saved-form-static-field">
+            远端目标:
+            <span class="mono font-xs" data-testid="saved-form-target-dynamic">由 SOCKS5 客户端指定</span>
+          </div>
+        {/if}
         <label>
           描述:
           <input
@@ -828,10 +888,14 @@
               type="radio"
               name="savedOwnerKind"
               value="reservation"
+              disabled={draftForwardType === 'dynamic'}
               checked={draftOwnerKind === 'reservation'}
               onchange={() => selectOwnerKind('reservation')}
             />
             仅保留本地端口
+            {#if draftForwardType === 'dynamic'}
+              <span class="font-xs" style="color: #888;">(动态转发不支持)</span>
+            {/if}
           </label>
           <div style="flex: 1;"></div>
           <button
@@ -875,9 +939,17 @@
         {:else}
           {#each snapshot?.rules ?? [] as row (row.definition.id)}
             <tr>
-              <td><span class="saved-badge-type">Local (L)</span></td>
+              <td>
+                <span class="saved-badge-type" data-testid={`saved-pf-type-${row.definition.id}`}>
+                  {row.definition.forwardType === 'dynamic' ? 'Dynamic (D)' : 'Local (L)'}
+                </span>
+              </td>
               <td class="mono font-bold">{row.definition.localPort}</td>
-              <td class="mono target-cell">{row.definition.remoteTarget}</td>
+              <td class="mono target-cell">
+                {row.definition.forwardType === 'dynamic'
+                  ? 'SOCKS5 客户端动态指定'
+                  : row.definition.remoteTarget}
+              </td>
               <td>
                 <div class="rule-desc">{row.definition.description || '未命名'}</div>
                 <div class="pf-owner-meta font-xs mono">

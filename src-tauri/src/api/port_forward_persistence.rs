@@ -9,7 +9,7 @@
 
 use crate::api::AppState;
 use crate::hosts::model::HostProtocol;
-use crate::session::port_forward::{ForwardStatus, PortForwardRule};
+use crate::session::port_forward::{ForwardStatus, PortForwardRule, PortForwardType};
 use crate::session::port_forward_store::{PersistedPortForward, PortForwardOwner};
 use serde::{Deserialize, Serialize};
 
@@ -291,6 +291,10 @@ pub async fn start_saved_port_forward_impl(
                 return Err(
                     "端口保留规则不能指定会话上下文 (session_id 或 session_generation)".to_string(),
                 );
+            }
+
+            if definition.forward_type == PortForwardType::Dynamic {
+                return Err("动态 (SOCKS5) 转发必须绑定 SSH 主机，不能作为本地预留启动".to_string());
             }
 
             let rule = PortForwardRule {
