@@ -355,5 +355,5 @@
 ### 13.5 仍未覆盖
 
 - BIND、UDP ASSOCIATE、用户名/密码与 GSSAPI 认证仍不支持；`socks5.rs` 的 `#![allow(dead_code)]` 保留给仅测试使用的检查辅助函数。
-- Remote (R) 转发继续关闭；RDP/Serial/TIL 未实现。
+- RDP/Serial/TIL 未实现；Remote (R) 转发已在独立威胁设计下受限实现（见 `docs/security/remote-forward-threat-design.md`）。
 - 真实 OpenSSH 服务器上的大规模并发、服务端 `AllowTcpForwarding` 关闭时的错误呈现，以及 GUI 打包验收仍需独立执行。

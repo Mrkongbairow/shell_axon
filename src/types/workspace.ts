@@ -217,9 +217,11 @@ export interface SavedPortForwardDefinition {
   /**
    * `local` forwards to `remoteTarget`; `dynamic` runs a loopback SOCKS5 proxy
    * whose clients choose the target per connection, so its `remoteTarget` is
-   * empty and it is only valid on a host owner.
+   * empty; `remote` asks the SSH server to listen on its loopback and forwards
+   * back to the local target in `remoteTarget`. Dynamic and remote rules are
+   * only valid on a host owner.
    */
-  forwardType: 'local' | 'dynamic';
+  forwardType: 'local' | 'dynamic' | 'remote';
   localPort: number;
   remoteTarget: string;
   description: string;
@@ -230,7 +232,7 @@ export interface SavedPortForwardDefinition {
  */
 export interface SavedPortForwardRuntime {
   id: string;
-  forwardType: 'local' | 'dynamic';
+  forwardType: 'local' | 'dynamic' | 'remote';
   localPort: number;
   remoteTarget: string;
   description: string;

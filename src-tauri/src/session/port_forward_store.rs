@@ -165,12 +165,17 @@ impl PersistedPortForward {
             PortForwardOwner::Reservation => {}
         }
 
-        // Dynamic forwarding needs a live SSH channel for every SOCKS5
-        // connection, so an offline port reservation cannot represent it.
+        // Dynamic and remote forwarding need a live SSH channel, so an offline
+        // port reservation cannot represent either of them.
         if self.forward_type == PortForwardType::Dynamic
             && self.owner == PortForwardOwner::Reservation
         {
             return Err("动态 (SOCKS5) 转发必须绑定 SSH 主机，不能作为本地预留".to_string());
+        }
+        if self.forward_type == PortForwardType::Remote
+            && self.owner == PortForwardOwner::Reservation
+        {
+            return Err("远程 (Remote) 转发必须绑定 SSH 主机，不能作为本地预留".to_string());
         }
 
         let temp_rule = self.to_validation_template();
@@ -746,6 +751,39 @@ mod tests {
         );
     }
 
+    /// Remote definitions are host-only, with a loopback-only local target.
+    #[test]
+    fn test_remote_forward_definition_rules() {
+        let dir = test_fixture_dir("remote-validation");
+        let mut store = PortForwardStore::new(Some(StorageManager::new(&dir)));
+
+        let mut remote = make_valid_rule("pf-rem-1", "host-1");
+        remote.forward_type = PortForwardType::Remote;
+        remote.remote_target = "127.0.0.1:3000".to_string();
+        remote.validate().expect("remote host rule is valid");
+        store
+            .upsert(remote, 100)
+            .expect("remote host rule must persist");
+
+        for target in ["localhost:3000", "0.0.0.0:3000", "10.0.0.5:3000", ""] {
+            let mut invalid = make_valid_rule("pf-rem-2", "host-1");
+            invalid.forward_type = PortForwardType::Remote;
+            invalid.remote_target = target.to_string();
+            assert!(
+                invalid.validate().is_err(),
+                "remote target {target:?} must be rejected"
+            );
+        }
+
+        let mut reservation = make_reservation_rule("pf-rem-3", 8090);
+        reservation.forward_type = PortForwardType::Remote;
+        reservation.remote_target = "127.0.0.1:3000".to_string();
+        assert!(
+            reservation.validate().is_err(),
+            "remote rule must not be an offline reservation"
+        );
+    }
+
     /// CORE01: Safe private validation template helper returns Paused with empty session/zero counters.
     #[test]
     fn test_safe_validation_template_status_and_counters() {
@@ -872,9 +910,10 @@ mod tests {
         let dir = test_fixture_dir("validation");
         let mut store = PortForwardStore::new(Some(StorageManager::new(&dir)));
 
-        // Remote forward type rejected
+        // Remote forwarding rejects a non-loopback local target
         let mut invalid_rule = make_valid_rule("pf-bad-1", "host-1");
         invalid_rule.forward_type = PortForwardType::Remote;
+        invalid_rule.remote_target = "10.0.0.5:80".to_string();
         assert!(store.upsert(invalid_rule, 100).is_err());
 
         // Low port rejected

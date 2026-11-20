@@ -414,7 +414,7 @@ describe('Port Forward Persistence Client Service', () => {
           remoteTarget: '127.0.0.1:80',
           description: '',
         })
-      ).rejects.toThrow('本地端口');
+      ).rejects.toThrow('监听端口');
 
       await expect(
         savePortForwardDefinition({

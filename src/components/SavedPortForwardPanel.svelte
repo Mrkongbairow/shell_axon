@@ -49,7 +49,7 @@
   let editingOwner = $state<SavedPortForwardOwner | null>(null);
   let editingHostName = $state<string | null>(null);
 
-  let draftForwardType = $state<'local' | 'dynamic'>('local');
+  let draftForwardType = $state<'local' | 'dynamic' | 'remote'>('local');
   let draftLocalPort = $state(8081);
   let draftRemoteTarget = $state('127.0.0.1:3000');
   let draftDesc = $state('API 后端服务代理');
@@ -215,7 +215,7 @@
   }
 
   function selectOwnerKind(kind: 'host' | 'reservation') {
-    if (draftForwardType === 'dynamic' && kind === 'reservation') {
+    if (draftForwardType !== 'local' && kind === 'reservation') {
       return;
     }
     draftOwnerKind = kind;
@@ -223,12 +223,12 @@
     draftVersion++;
   }
 
-  function selectForwardType(kind: 'local' | 'dynamic') {
-    if (kind === 'dynamic' && editingOwner?.kind === 'reservation') {
+  function selectForwardType(kind: 'local' | 'dynamic' | 'remote') {
+    if (kind !== 'local' && editingOwner?.kind === 'reservation') {
       return;
     }
     draftForwardType = kind;
-    if (kind === 'dynamic' && draftOwnerKind !== 'host' && activeHostId) {
+    if (kind !== 'local' && draftOwnerKind !== 'host' && activeHostId) {
       draftOwnerKind = 'host';
       draftOwnerHostId = activeHostId;
     }
@@ -389,8 +389,8 @@
       }
     }
 
-    if (draftForwardType === 'dynamic' && owner.kind !== 'host') {
-      actionError = '动态 (SOCKS5) 转发必须绑定 SSH 主机';
+    if (draftForwardType !== 'local' && owner.kind !== 'host') {
+      actionError = '动态/远程转发必须绑定 SSH 主机';
       return;
     }
 
@@ -663,8 +663,8 @@
     if (!snapshotConfirmed) return '配置状态未确认';
     if (!snapshot || !snapshot.isReady) return '配置存储处于未就绪或错误状态';
     if (row.definition.owner.kind === 'reservation') {
-      if (row.definition.forwardType === 'dynamic') {
-        return '动态 (SOCKS5) 转发必须绑定 SSH 主机';
+      if (row.definition.forwardType !== 'local') {
+        return '动态/远程转发必须绑定 SSH 主机';
       }
       return undefined;
     }
@@ -776,7 +776,7 @@
           转发类型:
           <select
             value={draftForwardType}
-            onchange={(e) => selectForwardType((e.target as HTMLSelectElement).value as 'local' | 'dynamic')}
+            onchange={(e) => selectForwardType((e.target as HTMLSelectElement).value as 'local' | 'dynamic' | 'remote')}
             data-testid="saved-form-type"
           >
             <option value="local">Local (L) — 固定远端目标</option>
@@ -786,17 +786,27 @@
             >
               Dynamic (D) — 本地 SOCKS5 代理
             </option>
+            <option
+              value="remote"
+              disabled={!activeHostId || editingOwner?.kind === 'reservation'}
+            >
+              Remote (R) — 服务端监听回连本地
+            </option>
           </select>
         </label>
         {#if draftForwardType === 'dynamic'}
           <span class="font-xs" style="color: var(--text-muted, #9ca3af);">
             仅绑定当前 SSH 主机；目标由 SOCKS5 客户端逐连接指定。
           </span>
+        {:else if draftForwardType === 'remote'}
+          <span class="font-xs" style="color: #fcd34d;" data-testid="saved-form-remote-warning">
+            仅请求服务端监听 127.0.0.1；本地目标仅允许 127.0.0.1。远端主机上的本地用户可访问该端口。
+          </span>
         {/if}
       </div>
       <div class="saved-form-row">
         <label>
-          本地端口:
+          {draftForwardType === 'remote' ? '远端监听端口:' : '本地端口:'}
           <input
             type="number"
             bind:value={draftLocalPort}
@@ -819,11 +829,23 @@
               data-testid="saved-form-target"
             />
           </label>
-        {:else}
+        {:else if draftForwardType === 'dynamic'}
           <div class="saved-form-static-field">
             远端目标:
             <span class="mono font-xs" data-testid="saved-form-target-dynamic">由 SOCKS5 客户端指定</span>
           </div>
+        {:else}
+          <label>
+            本地目标:
+            <input
+              type="text"
+              bind:value={draftRemoteTarget}
+              placeholder="127.0.0.1:3000"
+              required
+              oninput={() => { draftVersion++; }}
+              data-testid="saved-form-remote-target"
+            />
+          </label>
         {/if}
         <label>
           描述:
@@ -888,13 +910,13 @@
               type="radio"
               name="savedOwnerKind"
               value="reservation"
-              disabled={draftForwardType === 'dynamic'}
+              disabled={draftForwardType !== 'local'}
               checked={draftOwnerKind === 'reservation'}
               onchange={() => selectOwnerKind('reservation')}
             />
             仅保留本地端口
-            {#if draftForwardType === 'dynamic'}
-              <span class="font-xs" style="color: #888;">(动态转发不支持)</span>
+            {#if draftForwardType !== 'local'}
+              <span class="font-xs" style="color: #888;">(动态/远程转发不支持)</span>
             {/if}
           </label>
           <div style="flex: 1;"></div>
@@ -915,7 +937,7 @@
       <thead>
         <tr>
           <th>模式</th>
-          <th>本地端口</th>
+          <th>监听端口</th>
           <th>目标地址</th>
           <th>描述 & 所有者</th>
           <th>状态</th>
@@ -941,14 +963,20 @@
             <tr>
               <td>
                 <span class="saved-badge-type" data-testid={`saved-pf-type-${row.definition.id}`}>
-                  {row.definition.forwardType === 'dynamic' ? 'Dynamic (D)' : 'Local (L)'}
+                  {row.definition.forwardType === 'dynamic'
+                    ? 'Dynamic (D)'
+                    : row.definition.forwardType === 'remote'
+                      ? 'Remote (R)'
+                      : 'Local (L)'}
                 </span>
               </td>
               <td class="mono font-bold">{row.definition.localPort}</td>
               <td class="mono target-cell">
                 {row.definition.forwardType === 'dynamic'
                   ? 'SOCKS5 客户端动态指定'
-                  : row.definition.remoteTarget}
+                  : row.definition.forwardType === 'remote'
+                    ? `本地目标 ${row.definition.remoteTarget}`
+                    : row.definition.remoteTarget}
               </td>
               <td>
                 <div class="rule-desc">{row.definition.description || '未命名'}</div>

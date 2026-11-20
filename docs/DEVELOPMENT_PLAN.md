@@ -102,7 +102,7 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
   - Production text overwrite remains disabled until atomic replacement and rollback can be proven for the target server.
 
 - **Port Forwarding Lifecycle (`src-tauri/src/session/port_forward.rs`)**:
-  - Local (L) forwarding over a real SSH `direct-tcpip` channel, bound to loopback only; remote (R) and dynamic (D) forwarding are intentionally not implemented.
+  - Local (L) forwarding over a real SSH `direct-tcpip` channel, bound to loopback only; dynamic (D) SOCKS5 and restricted remote (R) forwarding are implemented (see the SOCKS5 and remote-forward threat-design documents).
   - Status management (`active`, `paused`), byte counter accounting, and graceful shutdown.
   - Saved local-forward definitions now persist under the injected storage root with explicit host/reservation ownership; restart restores definitions without starting listeners. Saving, starting, stopping and deleting are separate user actions.
   - Source/offline acceptance on 2026-11-17: frontend check 0 errors/0 warnings, 996 default-parallel tests; native all-test-target compilation and 27 directed tests passed. No new application package or desktop acceptance in this phase. See `D:\irain\shell_axon\docs\PORT_FORWARD_PERSISTENCE_PROGRESS.md` for raw evidence and owned-cache cleanup.
@@ -118,7 +118,7 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
 - External AI provider connectivity requires outbound internet access and valid user API keys.
 - Hardware-backed FIDO2/TouchID presence confirmations for critical production mutation grants.
 - A disposable real-server end-to-end campaign and the final security scan are required before production-server approval.
-- Remote (R) SSH port forwarding and RDP/Serial/TIL transports remain future work. Dynamic (D) SOCKS5 forwarding is implemented under a loopback-only, host-bound scope.
+- RDP/Serial/TIL transports remain future work. Dynamic (D) SOCKS5 and remote (R) forwarding are implemented under their documented loopback-only, host-bound scopes.
 
 ## Functional regression pass — 2026-10-09
 
@@ -693,7 +693,15 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
 - **Authority & lifecycle**: dynamic rules are host-only (no offline reservation), bind the authoritative session generation, stop on disconnect/reconnect/cancel, cap concurrent connections at 32, and share one 10-second absolute handshake/channel budget. `open_direct_tcpip_owned` plus a cleanup task closes SSH channels confirmed after a cancelled/timed-out client.
 - **Persistence & UI**: saved definitions and runtime DTOs accept `local`/`dynamic`; dynamic requires an empty `remote_target` and a host owner. `SavedPortForwardPanel` adds a type selector, hides the fixed target for dynamic, disables reservation, and renders `Dynamic (D)` rows. No new IPC command was introduced.
 - **Verification**: `cargo fmt --check` exit 0; `cargo clippy --all-targets --locked -- -D warnings` exit 0; `cargo test --locked` **799 lib passed, 8 ignored; e2e_docker 29 passed**, including a new in-process SSH end-to-end SOCKS5 test; frontend **58 files / 1010 tests passed** and `svelte-check` 0 errors/0 warnings.
-- **Boundaries**: BIND, UDP ASSOCIATE, username/password and GSSAPI remain unsupported; Remote (R) forwarding stays closed; no packaged installer, real-server campaign, or Docker SFTP E2E was run in this pass. See `docs/SOCKS5_DYNAMIC_FORWARD_PROGRESS.md` §13.
+- **Boundaries**: BIND, UDP ASSOCIATE, username/password and GSSAPI remain unsupported; remote (R) forwarding was not part of this pass; no packaged installer, real-server campaign, or Docker SFTP E2E was run. See `docs/SOCKS5_DYNAMIC_FORWARD_PROGRESS.md` §13.
+
+### Remote (R) Port Forwarding Runtime & UI (remote-forward-runtime-20261120-01) — 2026-11-20
+
+- **Threat design**: `docs/security/remote-forward-threat-design.md` fixes the remote listener to server `127.0.0.1`, the local target to `127.0.0.1`, host-only ownership, explicit user start, and no AI-proposable path.
+- **Runtime**: `SshSessionHandle` requests/cancels `tcpip_forward`; the client handler admits `forwarded-tcpip` channels only for `127.0.0.1` and a live route; a route watcher removes admission immediately on stop and best-effort cancels the server listener. Start is published only after server acceptance, with pre/post active-session and generation revalidation.
+- **Persistence & UI**: saved definitions/runtime DTOs accept `remote`; reservations are rejected; `SavedPortForwardPanel` adds the type, loopback warning, remote-port label, local-target field, and disables reservation. No new IPC command was introduced.
+- **Verification**: `cargo fmt --check` exit 0; `cargo clippy --all-targets --locked -- -D warnings` exit 0; `cargo test --locked` **801 lib passed, 8 ignored; e2e_docker 29 passed**, including a real in-process `tcpip_forward` → `forwarded-tcpip` → local-target byte test; frontend **58 files / 1012 tests passed**, `svelte-check` 0 errors/0 warnings.
+- **Boundaries**: no real OpenSSH campaign, no packaged installer, no wildcard bind/Unix-socket/port-0 remote forwarding, and no automatic re-establishment after reconnect. A malicious server that ignores the loopback bind remains a documented residual risk. See `docs/REMOTE_FORWARD_PROGRESS.md`.
 
 ## Quality gates
 

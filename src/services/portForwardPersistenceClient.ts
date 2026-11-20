@@ -67,6 +67,15 @@ interface NativeSavedPortForwardsSnapshot {
   last_updated_at_utc: number | null;
 }
 
+const REMOTE_LOOPBACK_PREFIX = '127.0.0.1:';
+const REMOTE_LOOPBACK_PATTERN = /^127\.0\.0\.1:\d{1,5}$/;
+
+function isRemoteLoopbackTarget(value: string): boolean {
+  if (!REMOTE_LOOPBACK_PATTERN.test(value)) return false;
+  const port = Number(value.slice(REMOTE_LOOPBACK_PREFIX.length));
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
 function ensureTauri(): void {
   if (!isTauriEnvironment()) {
     throw new Error('已保存端口转发配置仅在桌面环境中受支持');
@@ -108,12 +117,12 @@ export function parseNativeDefinition(raw: any): SavedPortForwardDefinition {
   if (raw.id.length > 128 || /[\x00-\x1f]/.test(raw.id)) {
     throw new Error('端口转发规则 ID 超出长度限制或包含无效控制字符');
   }
-  if (raw.forward_type !== 'local' && raw.forward_type !== 'dynamic') {
-    throw new Error(`不支持的转发类型: ${String(raw.forward_type)}，仅支持 'local' 或 'dynamic'`);
+  if (raw.forward_type !== 'local' && raw.forward_type !== 'dynamic' && raw.forward_type !== 'remote') {
+    throw new Error(`不支持的转发类型: ${String(raw.forward_type)}，仅支持 'local'、'dynamic' 或 'remote'`);
   }
   const forwardType: SavedPortForwardDefinition['forwardType'] = raw.forward_type;
   if (!Number.isSafeInteger(raw.local_port) || raw.local_port < 1024 || raw.local_port > 65535) {
-    throw new Error(`本地端口必须是 1024 到 65535 之间的整数，收到: ${String(raw.local_port)}`);
+    throw new Error(`监听端口必须是 1024 到 65535 之间的整数，收到: ${String(raw.local_port)}`);
   }
   if (typeof raw.remote_target !== 'string') {
     throw new Error('远端目标必须是字符串');
@@ -125,8 +134,12 @@ export function parseNativeDefinition(raw: any): SavedPortForwardDefinition {
     if (raw.remote_target.length > 256) {
       throw new Error('远端目标超出最大字符长度限制');
     }
-  } else if (raw.remote_target !== '') {
-    throw new Error('动态 (SOCKS5) 转发的远端目标必须为空');
+  } else if (forwardType === 'dynamic') {
+    if (raw.remote_target !== '') {
+      throw new Error('动态 (SOCKS5) 转发的远端目标必须为空');
+    }
+  } else if (!isRemoteLoopbackTarget(raw.remote_target)) {
+    throw new Error('远程 (Remote) 转发的本地目标必须是 127.0.0.1:<1..65535>');
   }
   if (typeof raw.description !== 'string') {
     throw new Error('描述必须是字符串');
@@ -135,8 +148,8 @@ export function parseNativeDefinition(raw: any): SavedPortForwardDefinition {
     throw new Error('描述超出最大字符长度限制');
   }
   const owner = parseNativeOwner(raw.owner);
-  if (forwardType === 'dynamic' && owner.kind !== 'host') {
-    throw new Error('动态 (SOCKS5) 转发必须绑定 SSH 主机');
+  if ((forwardType === 'dynamic' || forwardType === 'remote') && owner.kind !== 'host') {
+    throw new Error('动态/远程转发必须绑定 SSH 主机');
   }
   return {
     id: raw.id,
@@ -164,8 +177,8 @@ export function parseNativeRuntime(
   if (typeof raw.id !== 'string' || raw.id !== definition.id) {
     throw new Error(`运行态规则 ID '${String(raw.id)}' 与配置定义 ID '${definition.id}' 不匹配`);
   }
-  if (raw.forward_type !== 'local' && raw.forward_type !== 'dynamic') {
-    throw new Error(`不支持的运行态转发类型: ${String(raw.forward_type)}，仅支持 'local' 或 'dynamic'`);
+  if (raw.forward_type !== 'local' && raw.forward_type !== 'dynamic' && raw.forward_type !== 'remote') {
+    throw new Error(`不支持的运行态转发类型: ${String(raw.forward_type)}，仅支持 'local'、'dynamic' 或 'remote'`);
   }
   if (raw.forward_type !== definition.forwardType) {
     throw new Error(`运行态转发类型 '${String(raw.forward_type)}' 与配置定义 '${definition.forwardType}' 不匹配`);
@@ -315,11 +328,11 @@ export async function savePortForwardDefinition(
   if (!definition || typeof definition !== 'object' || Array.isArray(definition)) {
     throw new Error('保存配置参数无效');
   }
-  if (definition.forwardType !== 'local' && definition.forwardType !== 'dynamic') {
-    throw new Error(`仅支持 local 或 dynamic 转发类型，收到: ${String(definition.forwardType)}`);
+  if (definition.forwardType !== 'local' && definition.forwardType !== 'dynamic' && definition.forwardType !== 'remote') {
+    throw new Error(`仅支持 local、dynamic 或 remote 转发类型，收到: ${String(definition.forwardType)}`);
   }
   if (!Number.isSafeInteger(definition.localPort) || definition.localPort < 1024 || definition.localPort > 65535) {
-    throw new Error(`本地端口必须在 1024 到 65535 之间，收到: ${definition.localPort}`);
+    throw new Error(`监听端口必须在 1024 到 65535 之间，收到: ${definition.localPort}`);
   }
   if (typeof definition.remoteTarget !== 'string') {
     throw new Error('远端目标必须是字符串');
@@ -331,8 +344,12 @@ export async function savePortForwardDefinition(
     if (definition.remoteTarget.length > 256) {
       throw new Error('远端目标超出最大字符长度限制');
     }
-  } else if (definition.remoteTarget !== '') {
-    throw new Error('动态 (SOCKS5) 转发的远端目标必须为空');
+  } else if (definition.forwardType === 'dynamic') {
+    if (definition.remoteTarget !== '') {
+      throw new Error('动态 (SOCKS5) 转发的远端目标必须为空');
+    }
+  } else if (!isRemoteLoopbackTarget(definition.remoteTarget)) {
+    throw new Error('远程 (Remote) 转发的本地目标必须是 127.0.0.1:<1..65535>');
   }
   if (typeof definition.description !== 'string') {
     throw new Error('描述必须是字符串');
@@ -372,8 +389,11 @@ export async function savePortForwardDefinition(
     throw new Error('无效的所有者类型');
   }
 
-  if (definition.forwardType === 'dynamic' && nativeOwner.kind !== 'host') {
-    throw new Error('动态 (SOCKS5) 转发必须绑定 SSH 主机');
+  if (
+    (definition.forwardType === 'dynamic' || definition.forwardType === 'remote') &&
+    nativeOwner.kind !== 'host'
+  ) {
+    throw new Error('动态/远程转发必须绑定 SSH 主机');
   }
 
   const normalizedRemoteTarget =
@@ -447,8 +467,8 @@ export async function startSavedPortForward(
   };
 
   if (definition.owner.kind === 'reservation') {
-    if (definition.forwardType === 'dynamic') {
-      throw new Error('动态 (SOCKS5) 转发必须绑定 SSH 主机，不能作为本地预留启动');
+    if (definition.forwardType !== 'local') {
+      throw new Error('动态/远程转发必须绑定 SSH 主机，不能作为本地预留启动');
     }
     if (req.sessionId !== null && req.sessionId !== undefined) {
       throw new Error('端口保留启动不能指定 sessionId');

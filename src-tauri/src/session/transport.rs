@@ -9,6 +9,7 @@
 
 use super::known_hosts::{HostKeyVerificationResult, KnownHostsStore};
 use super::model::{TerminalLine, TerminalLineType};
+use super::port_forward::{relay_remote_forward_channel, RemoteForwardTable};
 use crate::hosts::model::{AuthMethod, HostProfile, HostProtocol};
 use crate::settings::secrets::{
     host_passphrase_key, host_password_key, host_private_key_key, SecretStore,
@@ -98,6 +99,8 @@ pub struct SshClientHandler {
     now_utc: i64,
     verification_outcome: Arc<Mutex<Option<HostKeyVerificationResult>>>,
     pub(crate) keepalive_timeout_signalled: Arc<AtomicBool>,
+    /// Routes for `forwarded-tcpip` channels opened by the SSH server.
+    pub(crate) remote_forwards: Arc<RemoteForwardTable>,
 }
 
 #[cfg(test)]
@@ -116,6 +119,7 @@ impl SshClientHandler {
             now_utc,
             verification_outcome,
             keepalive_timeout_signalled: Arc::new(AtomicBool::new(false)),
+            remote_forwards: Arc::new(RemoteForwardTable::new()),
         }
     }
 }
@@ -153,6 +157,34 @@ impl russh::client::Handler for SshClientHandler {
                 Ok(false)
             }
         }
+    }
+
+    /// Accepts a server-opened `forwarded-tcpip` channel only when it matches a
+    /// live remote-forward route bound to server loopback.
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        if connected_address == "127.0.0.1" {
+            if let Ok(port) = u16::try_from(connected_port) {
+                if let Some(route) = self.remote_forwards.get(port) {
+                    tokio::spawn(async move {
+                        relay_remote_forward_channel(channel, route).await;
+                    });
+                    return Ok(());
+                }
+            }
+        }
+
+        // No matching route, wrong bind address, or cancelled rule: close the
+        // channel without dialling any local service.
+        let _ = channel.close().await;
+        Ok(())
     }
 
     async fn disconnected(
@@ -299,6 +331,8 @@ pub struct SshSessionHandle {
     pub disconnected: Arc<AtomicBool>,
     pub(crate) atomic_sftp_gate: Arc<AtomicSftpGate>,
     pub(crate) keepalive_timeout_signalled: Arc<AtomicBool>,
+    /// Shared with the client handler; maps server-side listen ports to loopback targets.
+    pub(crate) remote_forwards: Arc<RemoteForwardTable>,
 }
 
 impl SshSessionHandle {
@@ -404,6 +438,29 @@ impl SshSessionHandle {
                 .await
                 .map_err(|e| TransportError::ProtocolError(format!("打开端口转发通道失败: {}", e)))
         }
+    }
+
+    /// Asks the SSH server to listen on its loopback and forward back to us.
+    ///
+    /// The bind address is fixed at `127.0.0.1`; callers cannot choose a wider
+    /// bind. A server denial is returned as an error and no route is published
+    /// by the caller.
+    pub(crate) async fn request_remote_forward(&self, port: u16) -> Result<(), TransportError> {
+        let client = self.client_handle.lock().await;
+        client
+            .tcpip_forward("127.0.0.1", u32::from(port))
+            .await
+            .map(|_| ())
+            .map_err(|e| TransportError::ProtocolError(format!("请求远程端口转发失败: {}", e)))
+    }
+
+    /// Best-effort removal of a server-side remote-forward listener.
+    pub(crate) async fn cancel_remote_forward(&self, port: u16) -> Result<(), TransportError> {
+        let client = self.client_handle.lock().await;
+        client
+            .cancel_tcpip_forward("127.0.0.1", u32::from(port))
+            .await
+            .map_err(|e| TransportError::ProtocolError(format!("取消远程端口转发失败: {}", e)))
     }
 
     /// Explicitly disconnects and closes the SSH transport once.
@@ -1124,6 +1181,7 @@ impl SshTransportHandler {
         // 5. Russh client protocol handshake with host-key verification
         let outcome_holder = Arc::new(Mutex::new(None));
         let keepalive_timeout_signalled = Arc::new(AtomicBool::new(false));
+        let remote_forwards = Arc::new(RemoteForwardTable::new());
         let handler = SshClientHandler {
             host: host.host.clone(),
             port: host.port,
@@ -1131,6 +1189,7 @@ impl SshTransportHandler {
             now_utc,
             verification_outcome: outcome_holder.clone(),
             keepalive_timeout_signalled: keepalive_timeout_signalled.clone(),
+            remote_forwards: remote_forwards.clone(),
         };
 
         let client_config = Arc::new(build_russh_client_config());
@@ -1673,6 +1732,7 @@ impl SshTransportHandler {
             disconnected,
             atomic_sftp_gate: Arc::new(AtomicSftpGate::new()),
             keepalive_timeout_signalled,
+            remote_forwards,
         });
 
         {
@@ -1864,6 +1924,7 @@ impl SshSessionHandle {
             disconnected,
             atomic_sftp_gate: Arc::new(AtomicSftpGate::new()),
             keepalive_timeout_signalled: Arc::new(AtomicBool::new(false)),
+            remote_forwards: Arc::new(RemoteForwardTable::new()),
         })
     }
 
@@ -1891,6 +1952,7 @@ impl SshSessionHandle {
             disconnected,
             atomic_sftp_gate: Arc::new(AtomicSftpGate::new()),
             keepalive_timeout_signalled,
+            remote_forwards: Arc::new(RemoteForwardTable::new()),
         })
     }
 }
@@ -1941,6 +2003,8 @@ pub mod tests {
         pub auth_reached: Option<Arc<tokio::sync::Notify>>,
         pub auth_pause: Option<Arc<tokio::sync::Notify>>,
         pub auth_delay: Option<Duration>,
+        /// Server-side listeners created by `tcpip_forward`, keyed by port.
+        pub forwarded_listeners: Arc<Mutex<HashMap<u32, tokio::task::JoinHandle<()>>>>,
     }
 
     impl russh::server::Handler for TestServerHandler {
@@ -2024,6 +2088,90 @@ pub mod tests {
                 let _ = tokio::io::copy_bidirectional(&mut channel, &mut stream).await;
             });
             Ok(true)
+        }
+
+        /// Serves remote forwarding: bind the requested loopback port and open a
+        /// `forwarded-tcpip` channel back to the client for each connection.
+        async fn tcpip_forward(
+            &mut self,
+            address: &str,
+            port: &mut u32,
+            session: &mut russh::server::Session,
+        ) -> Result<bool, Self::Error> {
+            if address != "127.0.0.1" {
+                return Ok(false);
+            }
+
+            let requested_port = match u16::try_from(*port) {
+                Ok(port) => port,
+                Err(_) => return Ok(false),
+            };
+            let listener = match tokio::net::TcpListener::bind(("127.0.0.1", requested_port)).await
+            {
+                Ok(listener) => listener,
+                Err(_) => return Ok(false),
+            };
+            let actual_port = match listener.local_addr() {
+                Ok(addr) => addr.port(),
+                Err(_) => return Ok(false),
+            };
+            *port = u32::from(actual_port);
+
+            let handle = session.handle();
+            let connected_address = address.to_string();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, peer)) = listener.accept().await else {
+                        break;
+                    };
+                    let handle = handle.clone();
+                    let address = connected_address.clone();
+                    tokio::spawn(async move {
+                        let channel = match handle
+                            .channel_open_forwarded_tcpip(
+                                address,
+                                u32::from(actual_port),
+                                peer.ip().to_string(),
+                                u32::from(peer.port()),
+                            )
+                            .await
+                        {
+                            Ok(channel) => channel,
+                            Err(_) => return,
+                        };
+                        let mut channel = channel.into_stream();
+                        let _ = tokio::io::copy_bidirectional(&mut channel, &mut stream).await;
+                    });
+                }
+            });
+
+            if let Some(previous) = self
+                .forwarded_listeners
+                .lock()
+                .unwrap()
+                .insert(u32::from(actual_port), task)
+            {
+                previous.abort();
+            }
+            Ok(true)
+        }
+
+        async fn cancel_tcpip_forward(
+            &mut self,
+            address: &str,
+            port: u32,
+            _session: &mut russh::server::Session,
+        ) -> Result<bool, Self::Error> {
+            if address != "127.0.0.1" {
+                return Ok(false);
+            }
+            match self.forwarded_listeners.lock().unwrap().remove(&port) {
+                Some(task) => {
+                    task.abort();
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
         }
 
         async fn pty_request(
@@ -2179,6 +2327,7 @@ pub mod tests {
                                 auth_pause: None,
                                 auth_reached: None,
                                 auth_delay: None,
+                                forwarded_listeners: Arc::new(Mutex::new(HashMap::new())),
                             };
                             tokio::spawn(async move {
                                 // 0.60.3: `run_stream` 返回 `RunningSession`（实现 `Future`），
@@ -2259,6 +2408,7 @@ pub mod tests {
                                 auth_pause: None,
                                 auth_reached: None,
                                 auth_delay: None,
+                                forwarded_listeners: Arc::new(Mutex::new(HashMap::new())),
                             };
                             tokio::spawn(async move {
                                 if let Ok(session) =
@@ -2362,6 +2512,7 @@ pub mod tests {
                                     auth_reached: auth_reached.clone(),
                                     auth_pause: auth_pause.clone(),
                                     auth_delay,
+                                    forwarded_listeners: Arc::new(Mutex::new(HashMap::new())),
                                 };
                                 let handles_clone = session_handles_clone.clone();
                                 let session_handle = tokio::spawn(async move {

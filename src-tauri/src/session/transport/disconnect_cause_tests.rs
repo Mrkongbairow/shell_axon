@@ -38,6 +38,7 @@ async fn new_fixture(signal: Arc<AtomicBool>) -> Result<Fixture, String> {
             now_utc: 1700000000,
             verification_outcome: Arc::new(Mutex::new(None)),
             keepalive_timeout_signalled: signal,
+            remote_forwards: Arc::new(crate::session::port_forward::RemoteForwardTable::new()),
         }
     })
     .await
@@ -243,6 +244,7 @@ async fn test_disconnect_cause_handler_signal_isolation_on_unrelated_disconnect_
         now_utc: 1700000000,
         verification_outcome: Arc::new(Mutex::new(None)),
         keepalive_timeout_signalled: signal.clone(),
+        remote_forwards: Arc::new(crate::session::port_forward::RemoteForwardTable::new()),
     };
     let remote = russh::client::RemoteDisconnectInfo {
         reason_code: russh::Disconnect::ByApplication,

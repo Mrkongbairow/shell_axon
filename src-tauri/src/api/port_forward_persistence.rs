@@ -296,6 +296,9 @@ pub async fn start_saved_port_forward_impl(
             if definition.forward_type == PortForwardType::Dynamic {
                 return Err("动态 (SOCKS5) 转发必须绑定 SSH 主机，不能作为本地预留启动".to_string());
             }
+            if definition.forward_type == PortForwardType::Remote {
+                return Err("远程 (Remote) 转发必须绑定 SSH 主机，不能作为本地预留启动".to_string());
+            }
 
             let rule = PortForwardRule {
                 id: definition.id.clone(),
@@ -336,6 +339,66 @@ pub async fn start_saved_port_forward_impl(
                 .await
                 .ok_or_else(|| format!("未找到会话 '{}' 的活跃 SSH 传输句柄", session_id))?;
 
+            // Remote forwarding performs an SSH network round-trip. Validate the
+            // host in a short guard scope, drop the std guards, then await the
+            // manager's pre/post session revalidation.
+            if definition.forward_type == PortForwardType::Remote {
+                let (verified_host_id, expected_endpoint) = {
+                    let deleting_guard = state
+                        .hosts_being_deleted
+                        .lock()
+                        .map_err(|_| "internal_concurrency_error".to_string())?;
+                    if deleting_guard.contains(host_id) {
+                        return Err(format!("主机 '{}' 正在被删除，已阻止启动端口转发", host_id));
+                    }
+                    let hosts_guard = state
+                        .hosts
+                        .lock()
+                        .map_err(|_| "internal_concurrency_error".to_string())?;
+                    let host_profile = hosts_guard
+                        .get_host(host_id)
+                        .ok_or_else(|| format!("未找到所属主机 '{}'", host_id))?;
+                    if host_profile.is_demo {
+                        return Err("演示主机不支持端口转发隧道".to_string());
+                    }
+                    if host_profile.protocol != HostProtocol::Ssh {
+                        return Err(format!("主机 '{}' 不是 SSH 协议主机", host_id));
+                    }
+                    (
+                        host_profile.id.clone(),
+                        format!("{}:{}", host_profile.host, host_profile.port),
+                    )
+                };
+
+                let rule = PortForwardRule {
+                    id: definition.id.clone(),
+                    forward_type: definition.forward_type.clone(),
+                    local_port: definition.local_port,
+                    remote_target: definition.remote_target.clone(),
+                    description: definition.description.clone(),
+                    status: ForwardStatus::Paused,
+                    error_message: None,
+                    session_id: session_id.to_string(),
+                    session_generation,
+                    is_tunnel: true,
+                    active_connections: 0,
+                    total_connections: 0,
+                    bytes_sent: 0,
+                    bytes_received: 0,
+                };
+
+                return state
+                    .sessions
+                    .start_remote_forward_for_verified_host(
+                        rule,
+                        handle,
+                        &verified_host_id,
+                        &expected_endpoint,
+                        session_generation,
+                    )
+                    .await;
+            }
+
             // Acquire hosts_being_deleted -> hosts locks
             let deleting_guard = state
                 .hosts_being_deleted
@@ -363,6 +426,7 @@ pub async fn start_saved_port_forward_impl(
                 return Err(format!("主机 '{}' 不是 SSH 协议主机", host_id));
             }
 
+            let verified_host_id = host_profile.id.clone();
             let expected_endpoint = format!("{}:{}", host_profile.host, host_profile.port);
 
             let rule = PortForwardRule {
@@ -382,11 +446,11 @@ pub async fn start_saved_port_forward_impl(
                 bytes_received: 0,
             };
 
-            // Call start_port_forward_for_verified_host INSIDE host guards
+            // Local/dynamic publication happens under the host and session locks.
             let started_rule = state.sessions.start_port_forward_for_verified_host(
                 rule,
                 handle,
-                &host_profile.id,
+                &verified_host_id,
                 &expected_endpoint,
                 session_generation,
             )?;

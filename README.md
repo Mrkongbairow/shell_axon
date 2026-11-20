@@ -31,7 +31,7 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
     │     ├── OpenSSH Agent auth (`session/agent.rs`)
     │     ├── Real SFTP + transfer tickets (`session/sftp.rs`)
     │     ├── Revision-bound atomic SFTP save (`session/sftp_atomic*`)
-    │     ├── Loopback port forwarding (`session/port_forward.rs`)
+    │     ├── Local / dynamic / remote port forwarding (`session/port_forward.rs`)
     │     └── Dynamic SOCKS5 forwarding (`session/socks5*.rs`)
     ├── Settings & OS secret store (`settings/`)
     ├── Diagnostic engine, providers, log snapshots (`assistant/`)
@@ -61,7 +61,7 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
 | Snippets + search | Implemented | Local catalog, search, terminal prefill only |
 | Local (L) port forwarding | Implemented | Loopback listener over SSH `direct-tcpip`; saved definitions and edit |
 | Dynamic (D) SOCKS5 forwarding | Implemented | Loopback-only RFC 1928 CONNECT/no-auth proxy; host-bound, no offline reservation |
-| Remote (R) port forwarding | Not implemented | Deliberately fail-closed pending a separate threat design |
+| Remote (R) port forwarding | Implemented (restricted) | Server loopback listener → local `127.0.0.1` target only; host-bound, no reservation; see threat design |
 | RDP / Serial / TIL transports | Not implemented | Visible as future protocol choices; fail closed |
 
 ---
@@ -113,7 +113,7 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
 - Saved definitions persist without auto-starting listeners; start/stop/delete/edit are separate user actions.
 - A saved rule can be edited only when it is stopped and its owner context is available; restart is an explicit stop-then-start flow.
 - Dynamic (D) forwarding runs a loopback-only SOCKS5 proxy (RFC 1928 CONNECT, no-auth subset). Each accepted client chooses its target, and the connection is carried over an SSH `direct-tcpip` channel from the server side. A dynamic rule is host-bound, requires a live session, and cannot be saved as an offline port reservation; the handshake and channel open share a 10-second absolute budget, and a success reply is sent only after the SSH channel is genuinely open.
-- Remote (R) forwarding remains closed.
+- Remote (R) forwarding asks the SSH server to listen on its own `127.0.0.1` and carries incoming connections back to a local `127.0.0.1` target. The bind address is fixed natively, the local target is validated as loopback-only, the rule is host-bound (no reservation), and every start is an explicit user action. The remote server's local users can reach that port while the rule is active; see the [threat design](docs/security/remote-forward-threat-design.md).
 
 ### Isolated trial profile
 
@@ -128,9 +128,9 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
 
 ## Trial Boundary
 
-The application is suitable for the built-in Demo workflow and for supervised trials against a disposable SSH test host. Real SSH terminal, host-key trust, SSH Agent, jump routing, read-only SFTP, guarded SFTP mutations/transfers, atomic text save on compatible OpenSSH servers, AI configuration/chat, process/Docker/Cron inspection, remote log follow, and local (L) port forwarding are wired to the native backend.
+The application is suitable for the built-in Demo workflow and for supervised trials against a disposable SSH test host. Real SSH terminal, host-key trust, SSH Agent, jump routing, read-only SFTP, guarded SFTP mutations/transfers, atomic text save on compatible OpenSSH servers, AI configuration/chat, process/Docker/Cron inspection, remote log follow, local (L) and dynamic SOCKS5 forwarding, and restricted remote (R) forwarding are wired to the native backend.
 
-It is **not** approved for an irreplaceable production server. Acceptance against an operator-owned, non-disposable server, the final security scan, and signing/installer acceptance remain outstanding. Remote (R) forwarding and RDP/Serial/TIL transports are not available; dynamic SOCKS5 forwarding is available but loopback-only and requires a live, host-key-verified SSH session.
+It is **not** approved for an irreplaceable production server. Acceptance against an operator-owned, non-disposable server, the final security scan, and signing/installer acceptance remain outstanding. RDP/Serial/TIL transports are not available. Dynamic SOCKS5 and remote (R) forwarding are available only in their documented restricted scopes and require a live, host-key-verified SSH session.
 
 ---
 
@@ -138,8 +138,8 @@ It is **not** approved for an irreplaceable production server. Acceptance agains
 
 Fresh verification on 2026-11-20:
 
-- Frontend: **58 test files / 1010 tests passed**; `svelte-check` **0 errors, 0 warnings**.
-- Rust: **799 library tests passed, 8 ignored**; `tests/e2e_docker.rs` **29 passed**. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are clean. The dynamic SOCKS5 path is covered by an in-process SSH fixture end-to-end test (handshake, pipelined payload, byte counters, teardown).
+- Frontend: **58 test files / 1012 tests passed**; `svelte-check` **0 errors, 0 warnings**.
+- Rust: **801 library tests passed, 8 ignored**; `tests/e2e_docker.rs` **29 passed**. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are clean. Dynamic SOCKS5 and remote (R) forwarding are covered by in-process SSH fixture end-to-end tests (real `direct-tcpip` / `forwarded-tcpip` channels, byte counters, teardown).
 - The JSDOM canvas diagnostic printed by Vitest is nonfatal and does not affect test outcomes.
 - Frontend JSDOM/component tests do not represent a packaged desktop acceptance or a live SSH connection.
 - The live Docker-backed end-to-end suite (`tests/e2e/run.sh`, including real SFTP atomic-save containers) is a separate, explicitly invoked suite and was **not** run in this verification pass.
@@ -229,9 +229,11 @@ shell_axon/
 
 - [Development plan](docs/DEVELOPMENT_PLAN.md)
 - [Threat model](docs/security/threat-model.md)
+- [Remote-forward threat design](docs/security/remote-forward-threat-design.md)
 - [AI execution isolation](docs/architecture/ai-execution-isolation.md)
 - [Technical debt and IPC split plan](docs/tech-debt.md)
 - [SOCKS5 dynamic-forward progress](docs/SOCKS5_DYNAMIC_FORWARD_PROGRESS.md)
+- [Remote-forward progress](docs/REMOTE_FORWARD_PROGRESS.md)
 - [SFTP atomic text-save progress](docs/SFTP_ATOMIC_TEXT_SAVE_PROGRESS.md)
 - [Port-forward persistence progress](docs/PORT_FORWARD_PERSISTENCE_PROGRESS.md)
 - [Port-forward edit progress](docs/PORT_FORWARD_EDIT_PROGRESS.md)

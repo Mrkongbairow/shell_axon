@@ -178,6 +178,52 @@ pub(crate) enum ForwardTarget {
     Local { host: String, port: u16 },
     /// Dynamic forwarding: the SOCKS5 client supplies the target per connection.
     Dynamic,
+    /// Remote forwarding: the SSH server listens and dials this local target.
+    Remote { host: String, port: u16 },
+}
+
+/// One live remote-forward route, keyed by the server-side listen port.
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteForwardRoute {
+    pub(crate) target_host: String,
+    pub(crate) target_port: u16,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) stats: Arc<TunnelStats>,
+}
+
+/// Routes for `forwarded-tcpip` channels opened by the SSH server.
+///
+/// The client handler consults this table; a channel whose port has no route,
+/// or whose route is cancelled, is closed without dialling anything.
+#[derive(Debug, Default)]
+pub(crate) struct RemoteForwardTable {
+    routes: Mutex<HashMap<u16, RemoteForwardRoute>>,
+}
+
+impl RemoteForwardTable {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn insert(&self, port: u16, route: RemoteForwardRoute) -> Result<(), String> {
+        let mut routes = self
+            .routes
+            .lock()
+            .map_err(|_| "远程转发路由表不可用".to_string())?;
+        if routes.contains_key(&port) {
+            return Err(format!("远程监听端口 {} 已有转发规则", port));
+        }
+        routes.insert(port, route);
+        Ok(())
+    }
+
+    pub(crate) fn remove(&self, port: u16) -> Option<RemoteForwardRoute> {
+        self.routes.lock().ok()?.remove(&port)
+    }
+
+    pub(crate) fn get(&self, port: u16) -> Option<RemoteForwardRoute> {
+        self.routes.lock().ok()?.get(&port).cloned()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -213,14 +259,11 @@ impl PortForwardManager {
 
     /// Validates a rule without binding anything.
     ///
-    /// Returns the fixed target for a local rule, or [`ForwardTarget::Dynamic`]
+    /// Returns the fixed target for local/remote rules, or [`ForwardTarget::Dynamic`]
     /// when every accepted connection supplies its own SOCKS5 target.
     pub(crate) fn validate_rule(rule: &PortForwardRule) -> Result<ForwardTarget, String> {
-        if rule.forward_type == PortForwardType::Remote {
-            return Err("远程 (Remote) 转发尚未实现，当前版本保持关闭".to_string());
-        }
         if rule.local_port < 1024 {
-            return Err("本地监听端口必须在 1024..65535 范围内".to_string());
+            return Err("监听端口必须在 1024..65535 范围内".to_string());
         }
         if rule.description.trim().is_empty() || rule.description.chars().count() > 128 {
             return Err("端口规则说明必须为 1..128 个字符".to_string());
@@ -240,6 +283,33 @@ impl PortForwardManager {
                 return Err("动态 (SOCKS5) 转发不能指定固定远端目标".to_string());
             }
             return Ok(ForwardTarget::Dynamic);
+        }
+
+        if rule.forward_type == PortForwardType::Remote {
+            // Threat design: the remote side may only dial this machine's
+            // loopback, and the server listener is always bound to its own
+            // loopback (passed separately to `tcpip_forward`).
+            if rule.remote_target.trim() != rule.remote_target
+                || rule.remote_target.is_empty()
+                || rule.remote_target.chars().count() > 21
+                || rule.remote_target.chars().any(|ch| ch.is_control())
+            {
+                return Err("远程转发的本地目标格式无效".to_string());
+            }
+            let (local_host, local_port_text) = rule
+                .remote_target
+                .rsplit_once(':')
+                .ok_or_else(|| "远程转发的本地目标必须使用 127.0.0.1:port 格式".to_string())?;
+            let local_port = local_port_text
+                .parse::<u16>()
+                .map_err(|_| "远程转发的本地目标端口必须在 1..65535 范围内".to_string())?;
+            if local_host != "127.0.0.1" || local_port == 0 {
+                return Err("远程 (Remote) 转发仅允许本地目标 127.0.0.1:<1..65535>".to_string());
+            }
+            return Ok(ForwardTarget::Remote {
+                host: "127.0.0.1".to_string(),
+                port: local_port,
+            });
         }
 
         if rule.remote_target.trim() != rule.remote_target
@@ -280,7 +350,156 @@ impl PortForwardManager {
         rule: PortForwardRule,
         handle: Option<Arc<SshSessionHandle>>,
     ) -> Result<PortForwardRule, String> {
+        if rule.forward_type == PortForwardType::Remote {
+            return self.start_remote_forward(rule, handle).await;
+        }
         self.start_forward_sync(rule, handle)
+    }
+
+    /// Requests a server-side listener and registers the route used by
+    /// `forwarded-tcpip` channels.
+    ///
+    /// The remote bind address is fixed at `127.0.0.1`; the local target is
+    /// restricted to `127.0.0.1` by `validate_rule`. A rule is published only
+    /// after the server accepts the forwarding request.
+    async fn start_remote_forward(
+        &self,
+        mut rule: PortForwardRule,
+        handle: Option<Arc<SshSessionHandle>>,
+    ) -> Result<PortForwardRule, String> {
+        let target = Self::validate_rule(&rule)?;
+        let ForwardTarget::Remote {
+            host: target_host,
+            port: target_port,
+        } = target
+        else {
+            return Err("远程转发规则校验结果不一致".to_string());
+        };
+
+        let handle = handle
+            .ok_or_else(|| "远程 (Remote) 转发必须绑定活动 SSH 会话，不支持离线预留".to_string())?;
+        if rule.session_id.is_empty() {
+            return Err("远程 (Remote) 转发必须绑定有效 SSH 会话".to_string());
+        }
+        if rule.session_generation == 0 {
+            return Err("远程 (Remote) 转发必须绑定大于 0 的会话代次".to_string());
+        }
+        if handle.session_id != rule.session_id || handle.generation != rule.session_generation {
+            return Err("远程转发规则与会话句柄不匹配".to_string());
+        }
+        if handle.is_disconnected() || handle.cancel_token.load(Ordering::SeqCst) {
+            return Err("SSH 会话已断开或已取消".to_string());
+        }
+
+        // Pre-flight checks; the lock is released before the network round-trip.
+        {
+            let tunnels = self
+                .tunnels
+                .lock()
+                .map_err(|_| "端口规则状态不可用".to_string())?;
+            if !rule.id.is_empty() && tunnels.contains_key(&rule.id) {
+                return Err("端口规则 ID 已存在".to_string());
+            }
+            if tunnels.len() >= MAX_PORT_FORWARDS {
+                return Err(format!("端口转发规则数量已达上限 ({})", MAX_PORT_FORWARDS));
+            }
+        }
+
+        let id = if rule.id.is_empty() {
+            format!("pf-{}", uuid::Uuid::new_v4())
+        } else {
+            rule.id.clone()
+        };
+        rule.id = id.clone();
+        rule.status = ForwardStatus::Active;
+        rule.error_message = None;
+        rule.is_tunnel = true;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(TunnelStats::default());
+        handle.remote_forwards.insert(
+            rule.local_port,
+            RemoteForwardRoute {
+                target_host,
+                target_port,
+                cancel: cancel.clone(),
+                stats: stats.clone(),
+            },
+        )?;
+
+        if let Err(error) = handle.request_remote_forward(rule.local_port).await {
+            handle.remote_forwards.remove(rule.local_port);
+            return Err(format!("请求远程端口转发失败: {}", error));
+        }
+
+        // Publish after the server accepted, re-checking bounds that could have
+        // changed while the lock was released for the network round-trip. The
+        // guard is confined to this scope so the async function stays `Send`.
+        #[derive(Clone, Copy)]
+        enum PublishOutcome {
+            Published,
+            Conflict,
+            Unavailable,
+        }
+        let publish = match self.tunnels.lock() {
+            Ok(mut tunnels) => {
+                if (!rule.id.is_empty() && tunnels.contains_key(&rule.id))
+                    || tunnels.len() >= MAX_PORT_FORWARDS
+                {
+                    PublishOutcome::Conflict
+                } else {
+                    tunnels.insert(
+                        id.clone(),
+                        ActiveTunnel {
+                            rule: rule.clone(),
+                            cancel: cancel.clone(),
+                            stats,
+                            listener: None,
+                        },
+                    );
+                    PublishOutcome::Published
+                }
+            }
+            Err(_) => PublishOutcome::Unavailable,
+        };
+
+        match publish {
+            PublishOutcome::Published => {}
+            PublishOutcome::Conflict | PublishOutcome::Unavailable => {
+                handle.remote_forwards.remove(rule.local_port);
+                let _ = handle.cancel_remote_forward(rule.local_port).await;
+                return Err(if matches!(publish, PublishOutcome::Conflict) {
+                    "端口转发规则在建立期间发生冲突或已达上限".to_string()
+                } else {
+                    "端口规则状态不可用".to_string()
+                });
+            }
+        }
+
+        // Stop/delete/disconnect only flips the cancel flag; this watcher owns
+        // the asynchronous remote cancel and removes the route immediately so
+        // new forwarded channels are refused.
+        let watcher_handle = handle.clone();
+        let watcher_cancel = cancel.clone();
+        let remote_port = rule.local_port;
+        tokio::spawn(async move {
+            wait_for_cancel(&watcher_cancel).await;
+            watcher_handle.remote_forwards.remove(remote_port);
+            let _ = watcher_handle.cancel_remote_forward(remote_port).await;
+        });
+
+        // A disconnect can race the request/publication window. Fail closed and
+        // tear down the rule rather than exposing a dead active entry.
+        if handle.is_disconnected()
+            || handle.cancel_token.load(Ordering::SeqCst)
+            || handle.generation != rule.session_generation
+        {
+            cancel.store(true, Ordering::SeqCst);
+            let _ = self.delete_forward(&id);
+            return Err("SSH 会话在远程转发建立期间断开或代次已变更".to_string());
+        }
+
+        Ok(rule)
     }
 
     /// Synchronously binds a loopback listener and publishes the active tunnel or reservation.
@@ -290,6 +509,9 @@ impl PortForwardManager {
         handle: Option<Arc<SshSessionHandle>>,
     ) -> Result<PortForwardRule, String> {
         let target = Self::validate_rule(&rule)?;
+        if matches!(&target, ForwardTarget::Remote { .. }) {
+            return Err("远程转发必须通过异步启动路径".to_string());
+        }
         let is_dynamic = matches!(&target, ForwardTarget::Dynamic);
 
         // Dynamic forwarding has no fixed target: without a live SSH session it
@@ -362,6 +584,9 @@ impl PortForwardManager {
                         cancel.clone(),
                         stats.clone(),
                     );
+                }
+                ForwardTarget::Remote { .. } => {
+                    return Err("远程转发必须通过异步启动路径".to_string());
                 }
             }
             tunnels.insert(
@@ -777,6 +1002,58 @@ async fn forward_connection(
     Ok(())
 }
 
+/// Relays one `forwarded-tcpip` channel to its loopback target.
+///
+/// Admission is decided by the caller (address/port/route checks). This
+/// function enforces the concurrency cap and counts the connection.
+pub(crate) async fn relay_remote_forward_channel(
+    channel: russh::Channel<russh::client::Msg>,
+    route: RemoteForwardRoute,
+) {
+    if route.cancel.load(Ordering::SeqCst) {
+        let _ = channel.close().await;
+        return;
+    }
+
+    let active = route.stats.active_connections.load(Ordering::SeqCst);
+    if active >= MAX_ACTIVE_CONNECTIONS {
+        let _ = channel.close().await;
+        return;
+    }
+
+    route
+        .stats
+        .active_connections
+        .fetch_add(1, Ordering::SeqCst);
+    route.stats.total_connections.fetch_add(1, Ordering::SeqCst);
+
+    let target = format!("{}:{}", route.target_host, route.target_port);
+    let local = match tokio::net::TcpStream::connect(&target).await {
+        Ok(stream) => stream,
+        Err(_) => {
+            let _ = channel.close().await;
+            route
+                .stats
+                .active_connections
+                .fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+    };
+
+    relay_streams(
+        local,
+        channel.into_stream(),
+        route.cancel.clone(),
+        route.stats.clone(),
+    )
+    .await;
+
+    route
+        .stats
+        .active_connections
+        .fetch_sub(1, Ordering::SeqCst);
+}
+
 /// Relays one established local stream to an established SSH channel.
 async fn relay_streams<R>(
     local: tokio::net::TcpStream,
@@ -1035,13 +1312,38 @@ mod tests {
         assert_eq!(remaining[0].id, current.id);
     }
 
+    /// Remote forwarding is host-only and may only target local loopback.
     #[tokio::test]
-    async fn test_remote_forwarding_stays_closed() {
+    async fn test_remote_forwarding_requires_a_session_and_loopback_target() {
         let mgr = PortForwardManager::new();
-        let mut rule = rule_on_port("sess-a", 1, free_port());
-        rule.forward_type = PortForwardType::Remote;
-        let err = mgr.start_forward(rule, None).await;
-        assert!(err.is_err(), "Remote must not be startable");
+
+        let mut valid_shape = rule_on_port("sess-a", 1, free_port());
+        valid_shape.forward_type = PortForwardType::Remote;
+        valid_shape.remote_target = "127.0.0.1:3000".to_string();
+        let err = mgr
+            .start_forward(valid_shape, None)
+            .await
+            .expect_err("remote reservation must fail closed");
+        assert!(err.contains("活动 SSH 会话"), "unexpected error: {err}");
+
+        for target in [
+            "",
+            "localhost:3000",
+            "0.0.0.0:3000",
+            "10.0.0.5:3000",
+            "[::1]:3000",
+            "127.0.0.1:0",
+            "127.0.0.1:3000 ",
+            "127.0.0.1",
+        ] {
+            let mut rule = rule_on_port("sess-a", 1, free_port());
+            rule.forward_type = PortForwardType::Remote;
+            rule.remote_target = target.to_string();
+            assert!(
+                mgr.start_forward(rule, None).await.is_err(),
+                "expected remote target {target:?} to be rejected"
+            );
+        }
     }
 
     /// Dynamic forwarding is host-only: without a live session it would accept
