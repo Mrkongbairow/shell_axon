@@ -1,6 +1,6 @@
 # Shellaxon
 
-Shellaxon is an AI-assisted remote operations desktop application built with Tauri 2, Rust, Svelte 5, and TypeScript.
+Shellaxon is an AI-assisted remote operations desktop application built with Tauri 2, Rust, Svelte 5, and TypeScript. It combines a real SSH terminal, SFTP, guarded host tools, local port forwarding, and an AI diagnostic assistant whose output never carries execution authority.
 
 ---
 
@@ -9,110 +9,184 @@ Shellaxon is an AI-assisted remote operations desktop application built with Tau
 1. **AI Output Is Untrusted Data:** AI responses never possess execution authority. All mutating operations must be structured into native `OperationProposal`s and submitted to the Rust `SecurityBroker`.
 2. **Deterministic Canonical SHA-256 Digest:** User confirmation is bound to a cryptographic SHA-256 digest calculated from length-prefixed canonical representations of host, session, capability, command, and policy revision. Any parameter alteration invalidates the digest.
 3. **Single-Use Approval Grants:** Approvals generate an OS-random cryptographic nonce with strict TTL expiry. Grants are consumable once and cannot be replayed or inherited.
-4. **Deny-by-Default Policy & Enforced `ConfirmPerOperation` Mode:** The application runs under `ConfirmPerOperation` mode, so every real execution requires explicit, per-operation human confirmation. No direct or automated background executions are permitted; the fail-closed `SuggestOnly` policy remains the deny-by-default fallback.
-5. **Native Secret Isolation:** Passwords and API keys are held only in the native Rust layer, persisted through the operating system credential store (Windows Credential Manager / macOS Keychain / Linux Secret Service) and never serialized into config files or JSON, leaked to frontend state, or passed into prompts. Keys are rendered masked (`sk-••••`).
-6. **Honest Connection & AI Boundaries:** When external network connectivity, servers, or API keys are unavailable, the application provides authentic diagnostic feedback and error states. It strictly avoids fabricating successful remote sessions or mock network successes.
+4. **Deny-by-Default Policy & Enforced `ConfirmPerOperation` Mode:** Every real execution requires explicit, per-operation human confirmation. No direct or automated background executions are permitted; the fail-closed `SuggestOnly` policy remains the deny-by-default fallback.
+5. **Native Secret Isolation:** Passwords, private-key passphrases, and API keys are held only in the native Rust layer, persisted through the operating system credential store (Windows Credential Manager / macOS Keychain / Linux Secret Service) and never serialized into config files or JSON, leaked to frontend state, or passed into prompts.
+6. **Honest Connection & AI Boundaries:** When external network connectivity, servers, or API keys are unavailable, the application provides authentic diagnostic feedback and error states. It never fabricates successful remote sessions or mock network successes.
 7. **Tamper-Evident Append-Only Audit Log:** Audit events form a SHA-256 hash chain that can be verified on demand to detect intermediate deletion or alteration.
+8. **Host-Key Verification Is Mandatory:** Changed keys fail closed; first-use trust is an explicit user action with a visible fingerprint.
 
 ---
 
 ## Workspace Architecture
 
 ```
-Frontend (Svelte 5 + TypeScript + Vite)
+Frontend (Svelte 5 + TypeScript + Vite + xterm.js)
     │
-    │ Tauri IPC (Restricted `core:default` permissions, strict CSP)
+    │ Tauri IPC (restricted core permissions, strict CSP)
     ▼
-Tauri Native API Layer (`src-tauri/src/api.rs`)
-    ├── Host Store (`src-tauri/src/hosts/store.rs`)
-    ├── Session Manager (`src-tauri/src/session/manager.rs`)
-    ├── Settings Store & OS Secret Store (`src-tauri/src/settings/store.rs`, `secrets.rs`)
-    ├── Diagnostic Engine (`src-tauri/src/assistant/engine.rs`)
-    └── Rust Security Broker (`src-tauri/src/security/broker.rs`)
-        ├── Typed Capabilities (`capability.rs`)
-        ├── Canonical Digests (`digest.rs`)
-        ├── Policy Engine (`policy.rs`)
-        ├── Single-Use Grants (`approval.rs`)
-        ├── Context Redactor (`redaction.rs`)
-        └── Tamper-Evident Audit Log (`audit.rs`)
+Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
+    ├── Hosts, groups, recency, jump links (`hosts/`, `settings/`)
+    ├── Named workspace layout catalog (`settings/workspaces.rs`)
+    ├── Session Manager / PTY / SSH transport (`session/`)
+    │     ├── OpenSSH Agent auth (`session/agent.rs`)
+    │     ├── Real SFTP + transfer tickets (`session/sftp.rs`)
+    │     ├── Revision-bound atomic SFTP save (`session/sftp_atomic*`)
+    │     ├── Loopback port forwarding (`session/port_forward.rs`)
+    │     └── SOCKS5 protocol core staged (`session/socks5*.rs`)
+    ├── Settings & OS secret store (`settings/`)
+    ├── Diagnostic engine, providers, log snapshots (`assistant/`)
+    └── Rust Security Broker (`security/`)
+        ├── Typed capabilities, policy, canonical digests
+        ├── Single-use grants and context redaction
+        └── Tamper-evident audit log
 ```
 
 ---
 
-## Current Trial Capabilities
+## Current Implementation Status (2026-11-20)
 
-- **Host & Profile Management**: Add, edit, delete, group, search, and star SSH host profiles. Truthful "最近" (recent) connection history and filter backed by genuine native successful connections (`recent_hosts.json` via `StorageManager`), ordered chronologically most-recent-first across groups, restored on restart, and composed with search. RDP, Serial, and TIL are visible future protocol choices but real transports are deliberately disabled.
-- **Session & Terminal Control**: Multi-tab session strip and host manager list with authoritative live connection status indicators (clearing stale persisted 'online' indicators), reconnect triggers, ANSI-escaped terminal output, buffer truncation, understandable Chinese lifecycle status and disconnect explanations (e.g. for `channel_stream_ended`) with safe bounded technical disclosure, and command line execution loop with security broker command interception. Terminal display preferences (font size integer 10..32, default 13; scrollback lines integer 100..50000, default 1000) restore independently on workspace startup, wire acknowledged persistence via typed single-flight callbacks, and propagate in place to active, background, and newly created tabs without adapter recreation, buffer loss, shell commands, or reconnect side effects. Truthful startup read failure feedback with actionable retry, and stale delayed read rejection.
-- **Operation Review & Approval**: Native `OperationReviewDialog` approval workflow distinguishing remote file operations (such as `sftp:upload`) from remote command executions, presenting truthful remote host targets without blanket "不可逆" claims, while retaining full cryptographic digest bindings and the mandatory OS-confirmation step.
-- **Remote Log Viewer (Bounded Snapshot + Manual Refresh) & AI Log Context Attachment**: Real connected hosts can toggle a dedicated remote log viewer to view snapshots of user-specified absolute remote log files via read-only SFTP seeking (default 32 KiB, 64 KiB hard cap, bounded 500 lines) with manual refresh, strict physical single-flight guard separation (promise-settlement ownership independent of UI invalidation), scoped in-flight coordinator in `tauriClient.ts` preventing duplicate unresolved reads during close/reopen, open-handle metadata binding (fstat), shrink/early-EOF protection, and strict host/session/generation guards. Eligible real snapshots can be staged as optional AI context with native binding ('加入 AI 上下文'), staging only an opaque ID and safe metadata without auto-sending or pasting raw logs into drafts. Native preview generates bounded, redacted excerpts (max 4096 bytes, 50 lines, redaction before truncation, sensitive path exclusions) with single-use cryptographically random approval tokens. Outbound AI dispatch strictly verifies and atomically consumes the approval token, preventing duplicate or replayed sends. Pure chat and terminal-only flows remain backward compatible. Continuous automatic follow (`tail -f`) is marked as future work.
-- **AI Assistant Chat & Operation Review**: Diagnostic assistant that only proposes operations (it holds no execution authority) with checklists, evidence boxes, proposed operation cards, and native `OperationReviewDialog` approval workflow.
-- **Settings, Native OS Secret Store, Redaction Sandbox & Local Data Status Snapshot**: User preferences, AI provider management with native key masking, interactive regex redaction tester, audit hash chain verification, and a compact read-only local data status snapshot in the audit branch (`LocalDataStatusPanel.svelte`). The status snapshot is presented as a default-collapsed disclosure with lazy first read on explicit expansion without issuing IPC calls during general modal opening or tab navigation. The disclosure can be collapsed and reopened while a read is pending without dispatching duplicate IPC calls or releasing the read lock, and settled responses are cached for the living component instance. It renders backend-listed configuration file entries returned by native `get_local_data_inventory` (`hosts.json`, `host_groups.json`, `known_hosts.json`, `settings.json`, `conversations_v2.json`, `workspace_layout.json`) with selectable authoritative storage directory, distinguishing true zero-byte files (`已存在`, 0 字节) from non-existent configurations (`未生成`). Note: The snapshot is strictly limited to the 6 backend-enumerated configuration files (it is not a full disk or audit-log inventory) and makes no claims regarding durability, integrity, or security. Native `hostsWithCredentials` currently enumerates host IDs rather than querying credential presence and is not presented as credential proof. In browser preview mode, real disk access is unavailable and the panel fails closed with explicit unavailable wording and actionable retry. Single-flight guards prevent concurrent reads, and refresh failures preserve the previous snapshot marked explicitly as stale.
-- **DevOps Auxiliary Tools**: Process inspection with safe termination review, Docker status/logs/restart review, reusable command snippets, and a bounded read-only `crontab -l` viewer. Local (L) port forwarding is implemented: it binds a loopback listener and relays each accepted connection over an SSH `direct-tcpip` channel. Remote (R) and dynamic/SOCKS (D) forwarding are intentionally not implemented, pending their own security designs.
-- **Isolated Trial Profile Bootstrap (`--isolated-trial <DIR>`)**: Opt-in runtime profile partitioning for controlled trial runs. CLI flag `--isolated-trial <DIR>` safely validates path ownership (rejecting non-absolute paths, system/user/workspace roots via component-based comparison, device namespaces, and links/reparse points) and routes all application state (`<DIR>/data`), native SFTP staging (`<DIR>/staging`), and WebView2 user data (`<DIR>/webview2`) to the specified leaf directory with a marker file (`.shellaxon_isolated_trial_profile`). Uses an isolated in-memory secret store (credentials are discarded on process exit and never query/migrate OS keyring). Frontend truthfully advertises memory-only lifetime with trial badges and credential warnings, while maintaining neutral presentation when pending or unverified. Note: Profile isolation is an application-level state partition, not an OS sandbox or network isolation layer. Normal production mode retains existing default roots (`%APPDATA%\shellaxon`) and OS keyring policies. Note that earlier deliverables (e.g. `output/trial-20261022-01`) represent an earlier baseline and do not include the `--isolated-trial` CLI feature.
-
-### Trial boundary
-
-The application is suitable for the built-in Demo workflow and for supervised trials against a disposable SSH test host. Real SSH terminal, host-key trust, read-only SFTP, guarded SFTP mutations/transfers, AI provider configuration/chat, process inspection, Docker tools, read-only Cron inspection, and local (L) SSH port forwarding are wired to the native backend.
-
-It is not yet approved for an irreplaceable production server. The containerized disposable-server end-to-end campaign is complete (`tests/e2e/run.sh`); acceptance against an operator-owned, non-disposable server and the final security scan remain outstanding. Production SFTP text overwrite remains fail-closed because atomic rollback cannot yet be guaranteed, and remote (R) / dynamic (D) SSH port forwarding plus RDP/Serial/TIL transports are not implemented (local (L) forwarding is implemented).
+| Area | Status | Notes |
+| --- | --- | --- |
+| SSH terminal / PTY / reconnect | Implemented | Real `russh` transport, multi-tab, bounded buffer, lifecycle feedback |
+| SSH Agent authentication | Implemented | Capability-gated; disabled in isolated trial/memory-only profiles |
+| Jump host (single hop) | Implemented | Target SSH handshake runs over `direct-tcpip` through one jump host |
+| Host groups / favorites / recents | Implemented | Durable native stores, truthful recent history |
+| Named workspaces | Implemented | Restores tabs/panel layout only; no hosts, credentials, or auto-connect |
+| Security Broker / approvals / audit | Implemented | Every mutation requires a bound, single-use user approval |
+| SFTP browse / preview / mutations / transfers | Implemented | Guarded create, rename, delete, upload, download, cancel |
+| SFTP text editor + atomic save | Implemented, server-dependent | Requires OpenSSH `posix-rename@openssh.com` v1 + `fsync@openssh.com` v1; otherwise fails closed |
+| Remote log snapshot / refresh / follow | Implemented | Snapshot + manual refresh + optional auto-refresh + bounded incremental follow |
+| AI chat, providers, log context | Implemented | DeepSeek/OpenAI/Anthropic/Gemini/Ollama; streaming and cancellation |
+| Processes / Docker / Cron tools | Implemented | Read-only inspection plus review-gated kill/restart |
+| Snippets + search | Implemented | Local catalog, search, terminal prefill only |
+| Local (L) port forwarding | Implemented | Loopback listener over SSH `direct-tcpip`; saved definitions and edit |
+| Dynamic (D) SOCKS5 forwarding | Protocol core only | `socks5.rs`/`socks5_io.rs` implemented and tested; runtime/UI still closed |
+| Remote (R) port forwarding | Not implemented | Deliberately fail-closed pending a separate threat design |
+| RDP / Serial / TIL transports | Not implemented | Visible as future protocol choices; fail closed |
 
 ---
 
-## Testing & Quality Assurance
+## Capabilities
 
-### Frontend Test Suite (Vitest + JSDOM)
+### Hosts, jumps, and workspaces
 
-- `src/__tests__/connectionFeedbackPresentation.test.ts`: Tests authoritative real-session status indicator derivation (`getHostDisplayState`, `getAuthoritativeSession`), exact host identity matching rejecting foreign or empty/missing host IDs, closing priority precedence across manager title, tab badge, and subheader badge (`断开中...`), ConnectionManager component status presentation (clearing stale persisted 'online' green dots, neutral unconnected states, live connected green indicators, dynamic live disconnect transition with `channel_stream_ended`, grouped/favorite/recent agreement), mounted harness closing and mismatch invariants, and routed App integration proving host-list indicator transitions upon native terminal state events (20 tests; note that frontend JSDOM/IPC unit tests do not represent live desktop SSH E2E).
+- Host CRUD, groups, favorites, live search, and native recent-connection history.
+- Single jump-host routing: the jump host is authenticated and host-key verified normally, then the target SSH handshake is carried over an SSH `direct-tcpip` channel.
+- Named workspace snapshots stored in the native layout catalog. Switching restores the visible tabs and panel layout; it does not dial SSH or read credentials.
+- `Ctrl+K` command palette for host selection, panel visibility, and AI search focus. It performs no remote execution.
 
-- `src/__tests__/recentHostHistory.test.ts`: Tests "最近" (recent) tab filter showing only successfully connected hosts, chronological ordering across groups (most-recent-first), search composition, truthful empty and loading states (including inventory restore pending), error banner with retry, delete cleanup, isolated failed connection behavior without false success, DOM/IPC workspace integration without auto-connect, exact-once awaited disposal with descriptor restoration, pending recent-read unmount, and newest-request-first/old-late regressions with owned deferred settlement (14 tests; note that frontend JS DOM/IPC tests do not represent live desktop SSH E2E).
-- `src/__tests__/isolatedTrialProfile.test.ts`: Tests isolated trial UI presentation including top-bar badge rendering in trial mode, absence in normal production mode, fail-closed error indicator on IPC status load error, neutral pending indicator, truthful memory-only credential pills/warnings in ConnectionManager and SettingsModal, clean empty workspace initialization with no-connect and no-provider spies, unmount callback isolation, TestCleanupTracker pending completion and disposer failure reporting with auto-settled deferreds, safeMount/safeUnmount actual disposal lifecycle wrappers with guaranteed real Svelte disposal across controllable pending completion, controllable rejection, natural svelte unmount, and assertion-failure paths, and executeLifecycleTeardown falsy/normal error propagation, pending owned work awaiting with guaranteed finalization, delayed failure propagation, and exact native globals descriptor restoration (11 tests).
-- `src/__tests__/remoteLogViewer.test.ts`: Tests real remote log viewer visibility, collapse, no auto-read, demo isolation, disconnected/preview behavior, explicit load, refresh, empty file, truncation, inline validation, errors/retry, epoch race resilience, host switch, generation switch, same-generation disconnect, disconnect/reconnect late replies, path edit invalidation, mixed host/session identity, mismatched response metadata, physical single-flight guard across button/Enter/form events, in-flight IPC prevention across path edits and disconnect/reconnect, close/reopen coordinator rejection and retry recovery, and clean unmount disposal (29 tests).
-- `src/__tests__/remoteLogAutoRefresh.test.ts`: Tests opt-in automatic bounded remote-log snapshot refresh with pause and exact origin lifecycle ownership: default OFF on mount/remount with zero reads until valid manual load; explicit opt-in scheduling next read after 5000ms delay without duplicate immediate read; single-flight read pacing across multiple intervals scheduling next read 5000ms after physical settlement; manual refresh/submit/enter restart cadence after settlement; pause while pending in-flight read updates snapshot without resurrecting timer; path editing immediately stops auto mode and invalidates timers; host/session/generation transitions (A->B->A, reconnect, generation-only change, Demo, invalid binding, session.hostId mismatch) stop auto mode; close/collapse cancels auto mode and late completions are ignored; document hidden suspends scheduling with visible status and resumes only unchanged origin with fresh 5000ms delay; context change or pause while hidden defeats visibility resume; visible transition while a read is pending waits for actual physical settlement before scheduling one tick after 5000ms; error or metadata mismatch stops auto refresh while empty successful snapshots continue; AI boundary ensuring auto ticks emit zero staging/AI/command actions and explicit user staging pauses auto mode; canonical path handling with repeated slashes and dot segments (`/var//log/./syslog` and trimmed whitespace) auto-refreshing confirmed canonical path without premature stop; actual unmount/remount of same origin with pending read ignoring late completion and new instance defaulting to OFF; and rigorous local test teardown capturing and restoring exact `window.__TAURI_INTERNALS__` and `document.visibilityState`/`hidden` property descriptors or absence across repeated visibility transitions with Tauri already captured, settling owned deferred IPC, and awaiting unmount without swallowing errors (19 tests; note that periodic bounded snapshots are read-only snapshot polls, not streaming or tail -f, and frontend unit tests do not represent live desktop SSH E2E).
-- `src/__tests__/operationReviewDialog.test.ts`: Tests review modal interaction, cancel triggers, demo boundary enforcement, zero approval calls upon render alone, and accurate distinction between native read-only file access (`file:read`), known mutating SFTP capabilities (`sftp:upload`, `sftp:delete`, etc.), remote commands (`service:*`, `shell:*`), and unknown capabilities (including reserved prefix unknowns like `sftp:future_read` or `service:future_capability`) with truthful neutral wording (19 tests).
-- `src/__tests__/terminalLifecycleFeedback.test.ts`: Tests terminal lifecycle event validation, exit code parsing, EOF classification, abnormal disconnects, Chinese explanations with bounded safe technical disclosure, reconnect resets, host switching isolation, and authoritative SessionInfo liveness winning over stale summaries with guaranteed single-owner disposal (61 tests).
-- `src/__tests__/hostManagement.test.ts`: Tests host list rendering, live search filtering, favorite toggling, persisted-online neutral indicators without live sessions, dynamic session-connected indicators, and form validation with guaranteed awaited disposal (19 tests).
-- `src/__tests__/settingsModal.test.ts`: Tests tab navigation, security policy display, provider key masking, honest test feedback, and audit chain verification.
-- `src/__tests__/aiConfigLiveSync.test.ts`: Tests live configuration synchronization between SettingsModal and AiAssistantPanel, atomic reload epochs, false-deletion guarding, and request invalidation boundaries.
-- `src/__tests__/terminalAndSessions.test.ts`: Tests terminal input loop, broker command interception, log viewer "解释报错" triggers, and tab bar session indicators.
-- `src/__tests__/aiAssistant.test.ts`: Tests chat submission, checklist rendering, operation card actions, and context redaction preview modal.
-- `src/__tests__/aiHostScope.test.ts`: Tests host-scoped history, disconnected-host pure chat, rapid host switching, cancellation before the first token, SSH-generation changes, component teardown, late replies/subscriptions/previews, and asynchronous conversation toolbar actions.
-- `src/__tests__/aiPromptReveal.test.ts`: Tests that both AI prompt entry points (the top search box and the terminal's "生成命令" box) still submit when the assistant panel is hidden — regression coverage for a silent prompt-drop defect.
-- `src/__tests__/sftpAndTools.test.ts`: Tests SFTP directory navigation, audit reading, port forwarding, process inspection, docker container actions, and command snippet execution.
-- `src/__tests__/sftpContextIsolation.test.ts`: Tests SFTP context cleanup across disconnect/error/connecting states, A → B and A → B → A transitions, DOM tool switching (A → other tool → B → A) without hidden fetches, same-session A → B → A directory navigation with monotonic directory revisions, path draft vs confirmed directory snapshot action gating, genuine root and empty confirmed directory handling, preview lifecycle (close/reopen same-file isolation, directory transition reset, same-file selection without stranding), negative rejection/listing/teardown boundaries, and invalid/empty reload path rejection (21 tests).
-- `src/__tests__/portForwardOwnerBinding.test.ts`: Tests frontend port-forward owner-session preservation (snake_case/camelCase mapping), distinguishing deliberate empty reservations from missing/unknown owner data, preventing silent owner upgrades or active-session fallbacks, owner validation and ready-connected context gating for SSH rule resume, explicitly non-atomic two-phase delete-plus-start restart lifecycle with validation before and between delete/start steps, truthful error reporting with recreation guidance, monotonic view revision and A → B → A context/tab change invalidation, authoritative native-settlement current-view reconciliation without reviving stale writes or clearing newer action errors, snapshot and action ordering guards, unconfirmed snapshot and sync failure reactive feedback with explicit non-destructive user retry and handler/DOM action gating (PF08), authoritative coalescing of same-origin interleaved restarts and out-of-order stale/new mutations (PF09), test teardown without blanket promise rejection suppression (PF10), operation lifetime single-flight locks, browser simulation truthful real-traffic isolation forcing `isTunnel: false`, and unmount cleanup (35 tests).
-- `src/__tests__/sessionLifecycle.test.ts`: Tests workspace session lifecycle and demo-content isolation.
-- `src/__tests__/realPtyAndXterm.test.ts`: Tests the terminal adapter, Tauri event-bridge payload validation, real SSH streaming, and multi-session tab isolation.
-- `src/__tests__/layoutControls.test.ts`: Tests top-bar workspace layout controls and layout persistence.
-- `src/__tests__/layoutDefaultsParity.test.ts`: Tests that the native default layout (`settings/layout.rs`), `DEFAULT_WORKSPACE_LAYOUT`, and `App.svelte`'s first-paint state agree, so the workspace does not expand then collapse on startup.
-- `src/__tests__/providerStatus.test.ts`: Tests the provider status five-state model — no provider reads as connected until a real connection test has succeeded.
-- `src/__tests__/sidebarNavigation.test.ts`: Tests that sidebar navigation restores the host list after the panel is collapsed.
-- `src/__tests__/trustedUserActionHardening.test.ts`: Tests frontend trusted user-action hardening (the legacy `trustHostKey` API is absent, snippets only prefill, and no demo session is substituted when none is active).
-- `src/__tests__/snippetReviewContext.test.ts`: Tests command snippet proposal preparation readiness in DOM and handler for missing IDs, undefined status, and nonconnected states without IPC; exact typed capability payload delivery; same-row single-flight duplicate click prevention and "preparing proposal" pending label; independent session concurrency and cross-session lock isolation; A → B → A duplicate suppression and late settlement discard; disconnect/reconnect and tool tab departure presentation invalidation; awaited unmount safety; native host/session metadata mismatch rejection; and ordinary snippet terminal-prefill isolation without execution (10 tests).
-- `src/__tests__/tauriClientHostPayload.test.ts`: Tests the native IPC payload for saving a host (aliased Rust field names sent exactly once).
-- `src/__tests__/hostToolsContextIsolation.test.ts`: Tests host tools (processes, Docker, crontab) context epoch and view lifetime ownership, monotonic tab departure invalidation, independent operation proposal locks with routed handler duplicate guards, restored manual-refresh out-of-order settlement (including newer-resolves-first and late-older-resolution/rejection ordering), unselected/offline context notices, proposal review origin binding, Docker log dialog replacement identity, and single-owned awaited teardown (44 tests).
-- `src/__tests__/hostGroupManagement.test.ts`: Tests host group lifecycle, rendering, inline and standalone group creation, complete native-ID Up/Down order, monotonic creation/host modal draft generation tokens, origin form selection preservation, prompt unblocked parent reconciliation after ack, truthful false-deletion rejection, explicit read-only recovery without repeating mutations, handler and DOM single-flight locks, whole-recovery synchronous pending ownership and duplicate routed click prevention, independent parent and list refresh error state separation, inline creator cancellation draft protection with routed Escape scope, guarded read-overlap prevention, favorites complete native-ID reorder payloads, and exact-once unmount callback guarantees (36 tests).
-- `src/__tests__/panelResizePersistence.test.ts`: Tests workspace panel resize and dimension persistence, including restoration of saved dimensions from `getWorkspaceLayout`, boundary handle visibility and absence of orphan handles, correct pointer directions (host rightward expands, AI leftward expands, bottom SFTP upward expands), preference vs constrained effective display separation, no-op separator click preference preservation, keyboard adjustments and conflict prevention during drag, ARIA value bounds within preference domain, actual layout budget accounting for complete chrome without 1/3 fallback, narrow window terminal reservation, primary-pointer ownership and repeated-down rejection, non-primary pointer (`isPrimary: false`) rejection, pointercancel/lostcapture handling, scoped cursor/userSelect body style restoration, intent-revision tracking and return-to-acknowledged cancellation, A → B → C coalescing, delayed nondefault layout read merge with untouched fields preserved across concurrent UI edits, per-field local intent and dirty tracking across hydration/reload lifecycles (preserving changed-and-changed-back choices and early user edits made while `list_hosts` is pending before `get_workspace_layout` dispatch, without treating them as untouched), pre-read dirty edits protection (preserving queued C=290 across reads returning persisted B=270 before and after B ack, and dirty debounced edits when reads finish first, maintaining max concurrency 1 and serialized saves), stale read protection after latest save acknowledgement (preserving confirmed C=290 and acknowledgement cache when a stale read captured at B arrives after C ack, maintaining request sequence [260, 270, 290] without rollback write), read-failure recovery distinguishing automatic fallback projection (`activeHost = hosts[0]`, `sftpLastPaths = {}`) from genuine early user choices upon retry without auto-connect, early user-opened tab retention and hydration merge preserving explicit selected host in open tabs against saved-host subsets, early explicit close countercase without reviving closed tabs, raw save args capture before backend normalization, mandatory routed recovery retry button assertions without skipped UI branches, reload during active write ownership, late disk read protection, late native clamps, truthful 0/unmeasured geometry transitions, non-disruptive save failure retry, and real central cleanup helper settling real dispatched IPC, exact-once awaited unmount, nonempty ambient style restoration, and robust descriptor/absence restoration with error propagation (39 tests). Native disk write-error feedback and state preservation are implemented in `LayoutStore` and `save_workspace_layout`.
-- `src/__tests__/hostToolTabPersistence.test.ts`: Tests workspace-level host tool tab memory and restoration across collapse/reopen, mandatory SettingsModal roundtrip with genuine `aria-label="设置"` and `aria-label="关闭设置"` controls, host-tab switching with saved hosts/tabs preserving selection metadata without auto-connect, and full awaited App unmount/mount restart simulation. Covers normalization of all 6 valid keys in camelCase and snake_case (`sftp`, `ports`, `processes`, `docker`, `snippets`, `tasks`), fallback strictly for this field to `'sftp'` on missing, empty, unknown or wrong JSON types without discarding valid layout, browser preview fallback roundtrip restoring prior layout in finally, UI state-only restoration with active `aria-selected="true"` verified across every supported key with zero mutating IPC commands, delayed initial read preserving early user selection while restoring untouched metadata, read failure followed by user choice and real recovery retry button asserting no guessed defaults before recovery, rapid toggle coalescing (A -> B -> A) within debounce asserting intermediate Ports/B activation and exact absence of redundant writes, serialized queued C save with max concurrent save 1 during in-flight B save without stale rollback, layout reload delivering an older read after genuine Docker selection save acknowledgement preserving confirmed choice and mandatory host panel metadata with post-read metadata save ordering, unconfirmed save failure state with latest-selection retry, mandatory control assertions, and real central cleanup helper settling genuine dispatched pending read and pending save deferreds with separated settlement/caller consumption, exact-once awaited unmount, `inFlightSaves === 0`, ambient style/descriptor restoration, and error propagation (16 tests).
-- `src/__tests__/remoteLogAiContext.test.ts`: Tests remote log AI context staging, draft preservation for non-empty typed messages, default neutral draft prefill when empty, raw log text exclusion from chat input and dispatch payloads, truthful metadata display, context preview redaction display, unreviewed send locking, explicit user confirmation modal workflow, invalidation on draft edit / provider change / conversation switch / session disconnect, late callback isolation (removal, reselection, new attachment, edited draft, A-B-A host switch, unmount disposal with active unhandled rejection listeners), entry point protection against auto-dispatching across queued prompt dispatchers, failed send lifecycle restoring draft and attachment with revoked approval, expired snapshot detection, preview configuration identity under same-ID deferred reloads, reactive valid-to-expired fake clock transitions with zero IPC send blocks, typed deferred IPC lifecycle with real central cleanup helper parameterizing genuine pending read/preview/send deferreds, helper-owned exact-once unmount, completion identity and error provenance retention without swallow, fake timer disposal, exact property-descriptor and absence restoration, and early test-body failure recovery (32 tests).
-- `src/__tests__/terminalPreferences.test.ts`: Tests terminal display preferences live synchronization, bounded integer validation and clamping for font size (10..32) and scrollback (100..50000), MockTerminalAdapter and XtermAdapter live options update in place without recreation or output loss, controlled local `@xterm/xterm` module double proving successful init (`hasInitFailed` false), single constructor invocation, deferred boundary option propagation, pending write flushing, active/background/new-tab multi-tab options propagation, SettingsModal save single-flight guard, real error provenance, Scenario A close/reopen physical save lock release and propagation to living App, Scenario B newer unsaved draft preservation with editable input controls during pending saves, Scenario C reopen delayed read with draft preservation, monotonic intent revision arbitration for changed-and-changed-back edits, and untouched scrollback hydration, App workspace startup restoration, rendered terminal view and adapter font style updates, truthful error banner, actionable retry with loading feedback and concurrent request coalescing, stale read rejection after newer save, zero shell/reconnect/AI side effects, and strict resource ownership disposing all mounted components and adapters with error propagation and alert descriptor restoration (19 tests; note that frontend JSDOM/unit tests do not represent live desktop SSH E2E or packaged installer verification).
+### Terminal and session lifecycle
 
-### Backend Rust Test Suite (`cargo test`)
+- Real PTY sessions with multi-tab isolation, reconnect, ANSI sanitization, bounded scrollback, and explicit disconnect causes (including SSH keepalive timeouts).
+- Font size and scrollback preferences persist and apply in place to active, background, and newly created tabs without reconnecting.
+- Browser-preview mode is explicitly simulated and never claims a live SSH session.
 
-- `src-tauri/src/runtime_profile.rs`: Tests CLI parser (`--isolated-trial <DIR>` and `--isolated-trial=<DIR>`), fail-closed behavior on missing/empty/duplicate/malformed arguments, path rejection of relative paths and synthetic forbidden root directories with component-based semantics, device/verbatim namespace rejection (`\\?\`, UNC, reserved device names), file-vs-directory checks, directory structure initialization and restart marker reuse, marker version and foreign identity validation, in-memory secret store roundtrip and process vanishing, WebView2 window data directory configuration, AppState profile routing with native staging injection and inventory base matching, synthetic injected workspace root policy regression (permitting narrow owned child leaves while rejecting broad workspace/ancestor roots and protected appdata zones), mandatory Windows junction setup with observable link rejection (--nocapture), asserting exact link, ancestor link, and child junction policy rejection without link traversal, safe unlinking, and target data preservation, and controlled fallible initialization failure, fail-closed unmarked non-empty directories with fresh-leaf guidance, and truthful retry with a fresh leaf (18 tests).
-- Native IPC Registration Drift Guard: `test_tauri_ipc_registration_drift_guard` (1 test).
-- `src-tauri/src/session/sftp.rs`: Tests bounded tail reader, byte limit clamping, line truncation, open-handle metadata validation, fail-closed file shrink and early EOF handling, strict UTF-8 continuation boundary trimming, invalid byte prefix rejection, binary detection, nonregular file rejection, and disconnect guarding.
-- `src-tauri/src/security/tests.rs`: Tests broker proposal creation, digest hashing, expiry, replay rejection, policy evaluation, and audit chaining.
-- `src-tauri/src/hosts/store.rs`: Tests host profile validation and store CRUD operations.
-- `src-tauri/src/hosts/recency.rs`: Tests native recency store bounded to `MAX_RECENT_HOSTS = 2000`, deduplication by host ID, most-recent-first ordering with deterministic tie-break, pruning of deleted/unknown IDs, corrupted file detection and recovery reporting, actual disk write failure transactional rollback at actual capacity 2000 verifying persisted file bytes and in-memory state preservation with writability recovery and retry, and deterministic load capping/canonicalization (8 tests).
-- `src-tauri/src/session/manager.rs`: Tests ANSI escape sequence sanitization, demo vs real uncredentialed host handling, newly-established vs session reuse distinction, terminal command broker interception, session lock hierarchy, and deterministic EOF vs confirmation ordering (11 executed tests, 1 ignored owned child scenario runner; 3 original concurrency tests routed through OwnedTestChild OS-process isolation with matching completion markers).
-- `src-tauri/src/settings/store.rs`: Tests settings validation, native key masking, and provider testing.
-- `src-tauri/src/settings/layout.rs`: Tests workspace layout store in-memory clamping, restart persistence, legacy migrations, bounds validation, and deterministic persistence error handling (no-storage in-memory success, disk success, portable forced temporary write failure, and Windows-specific sharing-lock replace failure preserving confirmed in-memory layout and stored bytes with clean writability recovery and retry; test fixtures prefer `SHELLAXON_TEST_FIXTURES_DIR` when provided and fall back to temporary directory, managed via RAII guards).
-- `src-tauri/src/assistant/log_context.rs`: Tests native log snapshot store bounds (max 16 entries, 300s TTL, oldest-created capacity and expiry pruning), sensitive file exclusions, <= 32 KiB raw eligibility cap (returns explicit `ineligible_exceeds_redactor_limit` or `ineligible_redaction_truncated` if redactor cap exceeded), full redaction of raw bounded read before excerpt selection, sentinel tail preservation within 500 lines limit, exact newest sanitized tail truncation (<= 4096 UTF-8 bytes and <= 50 lines total including marker), IEEE-754 exact float bit fingerprinting distinguishing values colliding under four decimals like 0.70001 vs 0.70002 (`temp_bits:{:08x}`), and single-use cryptographically random approval token issuance, consumption, approval TTL capped to snapshot expiry, and replay rejection (16 tests).
-- `src-tauri/src/assistant/context.rs`: Tests context assembly and truthful log markers (`[远端日志快照: ...]`), terminal buffer isolation, and defense-in-depth re-redaction (5 tests).
-- `src-tauri/src/assistant/engine.rs`: Tests context redaction and diagnostic engine proposal generation.
-- `src-tauri/src/api.rs`: Tests Tauri application state initialization, recent host history commands and qualification integration (empty on startup, persist on successful connection, chronological ordering, tie breaking, stale rollback prevention, deletion cleanup, demo connection recording without reuse bump, qualification and recording seam with late deletion and configuration mutation rejection, list read-error recovery and prune, deterministic interleavings of qualification with session disconnect, reconnection, host mutation, deletion, reader-writer prune serialization, forced disconnect/snapshot handshakes with observable attempt synchronization, guard verification of actual commit call with qualification concurrency routed through OwnedTestChild OS-process isolation, and owned test child lifecycle regressions covering normal completion, probe panic/poison containment, blocked child timeout with readiness verification at actual commit probe and handle reaping, and early-return drop cleanup with retained cleanup-completion receipts; 13 executed tests, 1 ignored child scenario runner), context redaction preview command boundaries, pure session/host/generation binding validators, strict conversation host equality, remote log viewer guard enforcement, `save_workspace_layout` persistence error propagation, and remote log AI context approval lifecycle with real provenance reader seam, post-blocking consume linearization point validation with delayed mutation hook, concurrent valid token execution, deleted host checks, session disconnect/generation change invalidation, terminal-only preview without AI keys, blank snapshot ID fail-closed rejection, and atomic consumption and parallel race single-runner guarantees (19 tests).
-- Standalone preview validations: `test_terminal_only_preview_without_ai_key_succeeds` (1 test) and `test_preview_ai_context_rejects_blank_snapshot_id` (1 test).
-- Testing scope note: Fresh validation for remote log auto-refresh test isolation closeout (`remote-log-auto-refresh-test-closeout-20261029-03`). Focused auto-refresh tests (19 tests across 1 file in `src/__tests__/remoteLogAutoRefresh.test.ts`), full frontend suite gates (712 tests across 36 files passing), and static typechecking (`npm.cmd run check`, 0 errors, 0 warnings) were freshly verified. Defect where `beforeEach` capture of `window.__TAURI_INTERNALS__` bypassed `document.visibilityState` / `hidden` capture has been resolved with an idempotent target/property guard and unconditional initial capture, backed by a direct regression test exercising multiple transitions and exact descriptor/absence restoration. All production components (`RemoteLogPanel.svelte`, `remoteLogAutoRefresh.ts`), Rust native backend code, the unchanged delivered binary at `output/trial-20261027-01/shellaxon.exe` (and previous `output/trial-20261022-01`), and target source backups remain frozen and intact. Frontend unit and component integration tests execute in JSDOM with mock IPC/events and do not represent a packaged desktop acceptance, live SSH connection, or security audit. Native `get_local_data_inventory` enumerates only 6 core configuration files (`hosts.json`, `host_groups.json`, `known_hosts.json`, `settings.json`, `conversations_v2.json`, `workspace_layout.json`) and does not represent a full disk inventory. Native `hostsWithCredentials` collects host IDs rather than querying credential presence and is not presented as credential proof. Browser preview has no real disk access and explicitly rejects. No packaged binary, installer execution, live SSH, or native acceptance is claimed in this run. Prior historical evidence from connection feedback closeout (`connection-feedback-ux-20261028-01` through `05`), terminal preferences recovery (`terminal-preferences-closeout-recovery-20261029-04`), local data status (`local-data-status-ui-20261029-02`), and earlier auto-refresh rounds (`01` and `02`) remains preserved.
+### Security Broker and guarded operations
+
+- Typed capabilities, canonical digests, policy evaluation, single-use grants, and a hash-chained audit log.
+- Operation review distinguishes read-only access from mutating SFTP, command, process, Docker, and forwarding actions.
+- All real mutations remain `ConfirmPerOperation`; AI proposals cannot execute themselves.
+
+### SFTP and remote logs
+
+- Directory navigation, file preview, guarded mutations, upload/download with progress and cancellation.
+- Text editor with native revision tokens, conflict detection, draft retention, and a 512 KiB UTF-8 limit.
+- Atomic save writes a temporary file, verifies and fsyncs it, then atomically renames it over the target. The save path fails closed if the server does not advertise the required OpenSSH extensions.
+- Remote log viewer supports bounded snapshots (64 KiB cap, 500 lines), optional auto-refresh, and incremental follow by polling an offset. Follow is read-only and explicitly user-enabled.
+
+### AI and context
+
+- Chat with checklist/evidence/proposal rendering; all actionable output goes through Operation Review.
+- Provider configuration, live model fetch, connectivity tests, streaming, and cancellation.
+- Remote log snapshots can be attached as bounded, redacted AI context through a native single-use approval token; raw log text is not pasted into chat drafts.
+
+### Host tools
+
+- Process inspection with review-gated kill proposals.
+- Docker container status/logs with review-gated restart proposals.
+- Read-only `crontab -l` viewer.
+- Snippet catalog with in-memory search; snippets prefill the terminal and do not execute.
+
+### Port forwarding and network boundaries
+
+- Local (L) forwarding binds `127.0.0.1` only and relays accepted connections over SSH `direct-tcpip`.
+- Saved definitions persist without auto-starting listeners; start/stop/delete/edit are separate user actions.
+- A saved rule can be edited only when it is stopped and its owner context is available; restart is an explicit stop-then-start flow.
+- Dynamic (D) SOCKS5 forwarding is **not enabled**. The RFC 1928 protocol core and stream negotiation adapter exist and are tested, but no listener, UI option, or runtime wiring is exposed.
+- Remote (R) forwarding remains closed.
+
+### Isolated trial profile
+
+- `--isolated-trial <DIR>` routes app state, SFTP staging, and WebView2 data to a validated leaf directory, uses an in-memory secret store, and advertises the memory-only lifetime in the UI.
+- This is an application-level partition, not an OS sandbox or network isolation layer.
+
+### Configuration
+
+- Portable export/import for supported configuration data, with explicit import modes and truthful result reporting.
+
+---
+
+## Trial Boundary
+
+The application is suitable for the built-in Demo workflow and for supervised trials against a disposable SSH test host. Real SSH terminal, host-key trust, SSH Agent, jump routing, read-only SFTP, guarded SFTP mutations/transfers, atomic text save on compatible OpenSSH servers, AI configuration/chat, process/Docker/Cron inspection, remote log follow, and local (L) port forwarding are wired to the native backend.
+
+It is **not** approved for an irreplaceable production server. Acceptance against an operator-owned, non-disposable server, the final security scan, and signing/installer acceptance remain outstanding. Dynamic (D) and remote (R) forwarding and RDP/Serial/TIL transports are not available.
+
+---
+
+## Testing & Quality Gates
+
+Fresh verification on 2026-11-20:
+
+- Frontend: **58 test files / 1008 tests passed**; `svelte-check` **0 errors, 0 warnings**.
+- Rust: **795 library tests passed, 8 ignored**; `tests/e2e_docker.rs` **29 passed**. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are clean.
+- The JSDOM canvas diagnostic printed by Vitest is nonfatal and does not affect test outcomes.
+- Frontend JSDOM/component tests do not represent a packaged desktop acceptance or a live SSH connection.
+- The live Docker-backed end-to-end suite (`tests/e2e/run.sh`, including real SFTP atomic-save containers) is a separate, explicitly invoked suite and was **not** run in this verification pass.
+
+Rust tests that exercise filesystem fixtures require an explicit fixture root outside protected system/appdata directories:
+
+```powershell
+$env:SHELLAXON_TEST_FIXTURES_DIR = "D:\shellaxon-test-fixtures"
+# Required only for the reparse-point rejection test:
+$env:SHELLAXON_PF_REPARSE_ROOT = "D:\shellaxon-test-fixtures\pf-reparse-root"
+$env:SHELLAXON_PF_REPARSE_TARGET = "D:\shellaxon-test-fixtures\pf-reparse-target"
+cd src-tauri
+cargo test --locked
+```
+
+Create the reparse fixture as a junction/symlink (`mklink /J`) before running the full suite, and point `SHELLAXON_PF_REPARSE_ROOT` at it.
+
+---
+
+## Running Locally
+
+```bash
+npm install
+npm run tauri:dev     # develop the desktop app
+npm test              # Vitest
+npm run check         # svelte-check
+npm run build         # frontend production build
+```
+
+```powershell
+cd src-tauri
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+```
+
+Disposable Docker SSH/SFTP/port-forward E2E:
+
+```bash
+tests/e2e/run.sh
+```
+
+Isolated trial profile:
+
+```powershell
+shellaxon.exe --isolated-trial D:\shellaxon-trial
+```
 
 ---
 
@@ -121,52 +195,46 @@ It is not yet approved for an irreplaceable production server. The containerized
 ```
 shell_axon/
 ├── docs/
-│   ├── DEVELOPMENT_PLAN.md                     # Multi-phase development roadmap
-│   ├── architecture/
-│   │   └── ai-execution-isolation.md          # AI provider vs Broker isolation model
-│   └── security/
-│       └── threat-model.md                     # Security threat model & invariants
+│   ├── DEVELOPMENT_PLAN.md                    # Roadmap, phase records, current status
+│   ├── tech-debt.md                           # Measured oversized files and split plan
+│   ├── SOCKS5_DYNAMIC_FORWARD_PROGRESS.md     # Protocol-core scope and remaining runtime work
+│   ├── SFTP_ATOMIC_TEXT_SAVE_PROGRESS.md      # Atomic-save design, evidence, limits
+│   ├── PORT_FORWARD_*_PROGRESS.md             # Persistence/edit delivery records
+│   ├── SSH_*_PROGRESS.md                      # Agent, idle-liveness, disconnect causes
+│   └── security/threat-model.md               # Threat model and invariants
 ├── src/
-│   ├── components/                             # Svelte 5 UI components
-│   │   ├── AiAssistantPanel.svelte            # AI chat, checklists & proposal cards
-│   │   ├── ConnectionManager.svelte           # Host list, search, modal form & groups
-│   │   ├── HostTabBar.svelte                  # Tab strip with live session status dots
-│   │   ├── LocalDataStatusPanel.svelte        # Read-only configuration file snapshot panel
-│   │   ├── OperationReviewDialog.svelte       # Typed security review & approval modal
-│   │   ├── PanelResizeHandle.svelte           # Accessible, unobtrusive panel boundary resize handle
-│   │   ├── SettingsModal.svelte               # Security policies, providers, redaction sandbox, audit
-│   │   ├── SftpPanel.svelte                   # SFTP, port forwarding, processes, docker, snippets
-│   │   ├── SidebarNav.svelte                  # Main sidebar navigation
-│   │   ├── TerminalPanel.svelte               # Terminal emulator & log viewer
-│   │   └── TopBar.svelte                      # Top app header with settings trigger
-│   ├── data/
-│   │   └── demoWorkspace.ts                   # Standard default fixtures & mock data
-│   ├── services/
-│   │   ├── connectionPresentation.ts          # Truthful lifecycle status mappings & safe disconnect descriptions
-│   │   ├── tauriClient.ts                     # Dual-mode Tauri 2 IPC client & browser preview fallback
-│   │   └── workspaceLayoutSizing.ts           # Panel bounds, validation, effective sizing & equality checks
-│   ├── types/
-│   │   ├── security.ts                        # Security broker types & contracts
-│   │   └── workspace.ts                       # Host, session, terminal & AI types
-│   ├── App.svelte                             # Workspace root layout and reactive coordinator
-│   ├── main.ts                                # Application bootstrap
-│   └── __tests__/                             # Vitest comprehensive frontend test suites
-└── src-tauri/
-    ├── Cargo.toml                             # Rust dependencies & metadata
-    ├── tauri.conf.json                        # Tauri 2 configuration & CSP
-    └── src/
-        ├── lib.rs                             # App initialization (#![forbid(unsafe_code)])
-        ├── main.rs                            # Windows subsystem entry
-        ├── runtime_profile.rs                 # Isolated trial profile CLI parser, paths & markers
-        ├── api.rs                             # Safe Tauri IPC command handlers
-        ├── security/                          # Security policy broker & audit engine
-        ├── hosts/                             # Host profile data store & models
-        ├── session/                           # Terminal sessions & ANSI sanitization
-        ├── settings/                          # App settings & OS secret store
-        └── assistant/                         # AI diagnostic engine, context redactor & log snapshots
-            ├── log_context.rs                 # Native log snapshot memory store & approval tokens
-            └── ...
+│   ├── components/                            # Svelte 5 UI (terminal, SFTP, workspace, review)
+│   ├── services/                              # IPC client, layout, log follow, palette, prefs
+│   ├── types/                                 # Host, session, workspace, security contracts
+│   ├── __tests__/                             # Vitest suites and mounted harnesses
+│   └── App.svelte                             # Workspace coordinator
+├── src-tauri/
+│   ├── src/
+│   │   ├── api.rs + api/                      # Tauri commands and domain helpers
+│   │   ├── security/                          # Broker, digests, policy, grants, audit
+│   │   ├── hosts/                             # Hosts, groups, recency, jump validation
+│   │   ├── session/                           # SSH, PTY, SFTP, atomic save, forwarding
+│   │   ├── settings/                          # Secret store, layout, workspaces
+│   │   ├── assistant/                         # Providers, engine, log context
+│   │   └── runtime_profile.rs                 # Isolated trial profile
+│   ├── tests/e2e_docker.rs                    # Docker-backed integration suite
+│   └── Cargo.toml
+├── tests/e2e/run.sh                           # Disposable sshd E2E runner
+└── .github/workflows/ci.yml                   # Format, lint, tests, dependency audits
 ```
+
+---
+
+## Documentation Index
+
+- [Development plan](docs/DEVELOPMENT_PLAN.md)
+- [Threat model](docs/security/threat-model.md)
+- [AI execution isolation](docs/architecture/ai-execution-isolation.md)
+- [Technical debt and IPC split plan](docs/tech-debt.md)
+- [SOCKS5 dynamic-forward progress](docs/SOCKS5_DYNAMIC_FORWARD_PROGRESS.md)
+- [SFTP atomic text-save progress](docs/SFTP_ATOMIC_TEXT_SAVE_PROGRESS.md)
+- [Port-forward persistence progress](docs/PORT_FORWARD_PERSISTENCE_PROGRESS.md)
+- [Port-forward edit progress](docs/PORT_FORWARD_EDIT_PROGRESS.md)
 
 ---
 
