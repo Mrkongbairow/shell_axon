@@ -51,7 +51,7 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
 | --- | --- | --- |
 | SSH terminal / PTY / reconnect | Implemented | Real `russh` transport, multi-tab, bounded buffer, lifecycle feedback |
 | SSH Agent authentication | Implemented | Capability-gated; disabled in isolated trial/memory-only profiles |
-| Jump host (single hop) | Implemented | Target SSH handshake runs over `direct-tcpip` through one jump host |
+| Jump host chains | Implemented | Up to 8 hops; each hop has its own credentials and host-key check |
 | Host groups / favorites / recents | Implemented | Durable native stores, truthful recent history |
 | Named workspaces | Implemented | Restores tabs/panel layout only; no hosts, credentials, or auto-connect |
 | Security Broker / approvals / audit | Implemented | Every mutation requires a bound, single-use user approval |
@@ -75,7 +75,7 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
 ### Hosts, jumps, and workspaces
 
 - Host CRUD, groups, favorites, live search, and native recent-connection history.
-- Single jump-host routing: the jump host is authenticated and host-key verified normally, then the target SSH handshake is carried over an SSH `direct-tcpip` channel.
+- Jump-host chains up to 8 hops: every hop is authenticated and host-key verified independently, and each handshake is carried over the previous hop's SSH `direct-tcpip` channel. Cycles and over-deep chains are rejected before connecting.
 - Named workspace snapshots stored in the native layout catalog. Switching restores the visible tabs and panel layout; it does not dial SSH or read credentials.
 - `Ctrl+K` command palette for host selection, panel visibility, and AI search focus. It performs no remote execution.
 
@@ -155,7 +155,7 @@ It is **not** approved for an irreplaceable production server. Acceptance agains
 Fresh verification on 2026-11-20:
 
 - Frontend: **58 test files / 1014 tests passed**; `svelte-check` **0 errors, 0 warnings**.
-- Rust: **811 library tests passed, 8 ignored**; `tests/e2e_docker.rs` **29 passed**. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are clean. Dynamic SOCKS5 and remote (R) forwarding are covered by in-process SSH fixture end-to-end tests (real `direct-tcpip` / `forwarded-tcpip` channels, byte counters, teardown); Serial by device-allowlist/actor/error tests; TIL by shell-allowlist, real PTY roundtrip, and error-session tests.
+- Rust: **813 library tests passed, 8 ignored**; `tests/e2e_docker.rs` **29 passed**. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are clean. Dynamic SOCKS5 and remote (R) forwarding are covered by in-process SSH fixture end-to-end tests (real `direct-tcpip` / `forwarded-tcpip` channels, byte counters, teardown); Serial by device-allowlist/actor/error tests; TIL by shell-allowlist, real PTY roundtrip, and error-session tests; jump chains by a two-hop real SSH fixture with exec and cascading teardown.
 - The JSDOM canvas diagnostic printed by Vitest is nonfatal and does not affect test outcomes.
 - Frontend JSDOM/component tests do not represent a packaged desktop acceptance or a live SSH connection.
 - The live Docker-backed end-to-end suite (`tests/e2e/run.sh`, including real SFTP atomic-save containers) is a separate, explicitly invoked suite and was **not** run in this verification pass.
@@ -252,6 +252,7 @@ shell_axon/
 - [Remote-forward progress](docs/REMOTE_FORWARD_PROGRESS.md)
 - [Serial console progress](docs/SERIAL_TRANSPORT_PROGRESS.md)
 - [TIL local terminal progress](docs/TIL_LOCAL_TERMINAL_PROGRESS.md)
+- [SSH jump-chain progress](docs/JUMP_CHAIN_PROGRESS.md)
 - [SFTP atomic text-save progress](docs/SFTP_ATOMIC_TEXT_SAVE_PROGRESS.md)
 - [Port-forward persistence progress](docs/PORT_FORWARD_PERSISTENCE_PROGRESS.md)
 - [Port-forward edit progress](docs/PORT_FORWARD_EDIT_PROGRESS.md)

@@ -719,6 +719,13 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
 - **Lifecycle**: open/spawn failure creates an honest Error session; closing kills the child and drops the PTY; a reader failure emits an Error state and advances the generation; a normal `exit` emits an Exit state with the child code.
 - **Verification**: `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings` exit 0; `cargo test --locked` **811 lib passed, 8 ignored; e2e_docker 29 passed**; frontend **58 files / 1014 tests passed**, `svelte-check` 0/0. New tests cover shell allowlists/host validation, a real PTY roundtrip (computed output + exit), the manager invalid-shell Error session, and the TIL form payload. No packaged desktop acceptance was run. See `docs/TIL_LOCAL_TERMINAL_PROGRESS.md`.
 
+### SSH Jump Chains (jump-chain-20261123-01) — 2026-11-23
+
+- **Routing**: up to 8 SSH hops, nearest first. The farthest hop connects directly; each nearer hop and the target travel over the previous hop's `direct-tcpip` channel, with an independent SSH handshake and host-key check at every hop.
+- **Safety**: `JumpLinkStore::set` rejects cycles at write time; `chain_ids_for` rejects cycles and over-deep chains at connection time; duplicate hop hosts are rejected; failures tear down every upstream session; disconnecting the target recursively disconnects all hops.
+- **UI**: the jump-link editor no longer rejects multi-level chains; the help text describes the 8-hop limit and per-hop trust requirement. Existing single-hop behavior is preserved.
+- **Verification**: jump-store chain/cycle/depth tests plus `test_multi_hop_chain_routes_and_tears_down`, which drives a target through two real in-process SSH jump fixtures, executes a command through the chain, and verifies cascading teardown. Full gates: **813 lib passed, 8 ignored; e2e_docker 29 passed**; frontend **58 files / 1014 tests**, `svelte-check` 0/0; `cargo fmt`/`clippy -D warnings` clean. See `docs/JUMP_CHAIN_PROGRESS.md`.
+
 ## Quality gates
 
 - TypeScript strict mode; no `any` in trust-boundary code.

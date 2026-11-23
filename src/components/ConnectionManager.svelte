@@ -2021,7 +2021,7 @@
                 </button>
               </div>
             {/if}
-            <p class="group-note" id="f-jump-help" data-testid="jump-route-help">直连由本电脑直接访问；配置跳板机时由跳板机解析并连接目标地址。首次使用请先单独连接跳板机并信任其主机密钥。</p>
+            <p class="group-note" id="f-jump-help" data-testid="jump-route-help">直连由本电脑直接访问；跳板机可继续设置上级跳板，形成最多 8 级 SSH 链。每一级都会独立校验主机密钥。首次使用请先单独连接每台跳板机并确认指纹。</p>
           </div>
 
           <div class="form-row">

@@ -3531,15 +3531,6 @@ pub fn set_jump_link(state: State<'_, AppState>, req: SetJumpLinkRequest) -> Res
             .get(jump_id)
             .ok_or_else(|| "未找到作为跳板机的主机".to_string())?;
         crate::hosts::jump::validate_jump_choice(target, jump)?;
-        if state
-            .jump_links
-            .lock()
-            .map_err(|_| "internal_concurrency_error".to_string())?
-            .get(jump_id)
-            .is_some()
-        {
-            return Err("暂不支持多级跳板。请选择一台直接连接的 SSH 主机作为跳板机。".to_string());
-        }
     }
     let now = chrono::Utc::now().timestamp();
     state
@@ -3702,7 +3693,7 @@ pub fn qualify_and_record_recent_connection(
 /// external credential disclosure or unauthorized signing before network I/O or session creation.
 fn validate_connection_auth_policy(
     target: &HostProfile,
-    jump: Option<&HostProfile>,
+    jumps: &[HostProfile],
     is_isolated_trial: bool,
 ) -> Result<(), String> {
     if !is_isolated_trial {
@@ -3719,7 +3710,7 @@ fn validate_connection_auth_policy(
             "隔离试用模式下禁用 SSH Agent 认证，以防止外部凭据泄露或未授权签名".to_string(),
         );
     }
-    if let Some(jump_host) = jump {
+    for jump_host in jumps {
         if jump_host.auth_method == crate::hosts::model::AuthMethod::Agent {
             return Err(
                 "隔离试用模式下禁用 SSH Agent 认证，以防止外部凭据泄露或未授权签名".to_string(),
@@ -3754,50 +3745,37 @@ pub async fn connect_session_impl(
     let originating_host = host.clone();
 
     // Native policy guard: Reject Agent in isolated-trial BEFORE any Agent endpoint/contact/signing.
-    validate_connection_auth_policy(&host, None, state.runtime_profile.is_isolated_trial)?;
+    validate_connection_auth_policy(&host, &[], state.runtime_profile.is_isolated_trial)?;
 
-    let jump = {
-        let jump_id = state
+    let jump_chain = {
+        // Lock order matches set_jump_link: hosts -> jump_links.
+        let hosts_store = state
+            .hosts
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        let jump_links = state
             .jump_links
             .lock()
-            .map_err(|_| "internal_concurrency_error".to_string())?
-            .get(host.id.trim());
-        if let Some(jump_id) = jump_id {
-            let hosts_store = state
-                .hosts
-                .lock()
-                .map_err(|_| "internal_concurrency_error".to_string())?;
-            let jump_host = hosts_store
-                .get(&jump_id)
-                .ok_or_else(|| "跳板机不存在或已被删除".to_string())?
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        let chain_ids = jump_links.chain_ids_for(host.id.trim())?;
+        let mut chain = Vec::with_capacity(chain_ids.len());
+        for id in chain_ids {
+            let hop = hosts_store
+                .get(&id)
+                .ok_or_else(|| format!("跳板机 '{}' 不存在或已被删除", id))?
                 .clone();
-            if state
-                .jump_links
-                .lock()
-                .map_err(|_| "internal_concurrency_error".to_string())?
-                .get(&jump_host.id)
-                .is_some()
-            {
-                return Err(
-                    "暂不支持多级跳板。请让跳板机直接连接，不要再给它设置跳板机。".to_string(),
-                );
-            }
-            Some(jump_host)
-        } else {
-            None
+            crate::hosts::jump::validate_jump_choice(&host, &hop)?;
+            chain.push(hop);
         }
+        chain
     };
 
-    validate_connection_auth_policy(
-        &host,
-        jump.as_ref(),
-        state.runtime_profile.is_isolated_trial,
-    )?;
+    validate_connection_auth_policy(&host, &jump_chain, state.runtime_profile.is_isolated_trial)?;
 
     let now = chrono::Utc::now().timestamp();
     let (session, is_new_successful_connection) =
         if host.protocol == crate::hosts::model::HostProtocol::Serial {
-            if jump.is_some() {
+            if !jump_chain.is_empty() {
                 return Err("串口连接不支持跳板机".to_string());
             }
             if host.is_demo {
@@ -3808,7 +3786,7 @@ pub async fn connect_session_impl(
                 .connect_serial_host_detailed(&host, host.serial_baud_rate, now)
                 .await
         } else if host.protocol == crate::hosts::model::HostProtocol::Til {
-            if jump.is_some() {
+            if !jump_chain.is_empty() {
                 return Err("TIL 本地终端不支持跳板机".to_string());
             }
             if host.is_demo {
@@ -3818,7 +3796,7 @@ pub async fn connect_session_impl(
         } else {
             state
                 .sessions
-                .connect_host_detailed_via(&host, jump.as_ref(), now)
+                .connect_host_detailed_chain(&host, &jump_chain, now)
                 .await
         };
 
@@ -16322,9 +16300,10 @@ mod tests {
             let target = make_host("target", target_auth);
             for jump_opt in jump_options {
                 let jump_host = jump_opt.map(|j_auth| make_host("jump", j_auth));
+                let jump_slice: &[HostProfile] = jump_host.as_slice();
 
                 // 1. ISOLATED TRIAL MODE (is_isolated_trial = true)
-                let trial_res = validate_connection_auth_policy(&target, jump_host.as_ref(), true);
+                let trial_res = validate_connection_auth_policy(&target, jump_slice, true);
                 let should_reject =
                     target_auth == AuthMethod::Agent || jump_opt == Some(AuthMethod::Agent);
                 if should_reject {
@@ -16346,8 +16325,7 @@ mod tests {
 
                 // 2. NORMAL RUNTIME MODE (is_isolated_trial = false)
                 // In normal runtime mode, all auth combinations must pass this policy gate without calling Agent
-                let normal_res =
-                    validate_connection_auth_policy(&target, jump_host.as_ref(), false);
+                let normal_res = validate_connection_auth_policy(&target, jump_slice, false);
                 assert!(
                     normal_res.is_ok(),
                     "Failed normal mode acceptance for target={:?}, jump={:?}",

@@ -1119,6 +1119,22 @@ impl SessionManager {
         jump: Option<&HostProfile>,
         now_utc: i64,
     ) -> (SessionInfo, bool) {
+        match jump {
+            Some(jump) => {
+                self.connect_host_detailed_chain(host, std::slice::from_ref(jump), now_utc)
+                    .await
+            }
+            None => self.connect_host_detailed_chain(host, &[], now_utc).await,
+        }
+    }
+
+    /// Connects to a host through a chain of SSH jump hosts, nearest hop first.
+    pub async fn connect_host_detailed_chain(
+        &self,
+        host: &HostProfile,
+        chain: &[HostProfile],
+        now_utc: i64,
+    ) -> (SessionInfo, bool) {
         let (session_id, is_reconnect) = {
             let mut sessions = self.sessions.write().expect("lock sessions");
             if let Some(existing) = sessions.values_mut().find(|s| s.info.host_id == host.id) {
@@ -1160,7 +1176,7 @@ impl SessionManager {
         // Real SSH connection or demo connection executed without holding session manager lock
         let outcome = self
             .transport
-            .connect_with_jump(host, jump, &session_id, &cancel_token, now_utc)
+            .connect_with_chain(host, chain, &session_id, &cancel_token, now_utc)
             .await;
 
         // Check if this generation is still current before mutating state

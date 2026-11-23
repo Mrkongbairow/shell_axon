@@ -1,10 +1,11 @@
-//! One-hop SSH jump links.
+//! SSH jump links (single or chained).
 //!
 //! A link says "reach this host through that other SSH host". It is not a group
-//! label, and it does not grant a connection by itself. The target and the jump
-//! host each keep their own host-key check and their own credentials.
+//! label, and it does not grant a connection by itself. Every hop keeps its own
+//! host-key check and its own credentials. Chains are cycle-checked at write
+//! time and bounded at connection time.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +13,9 @@ use crate::hosts::model::{HostProfile, HostProtocol};
 use crate::storage::{PersistedEnvelope, StorageManager};
 
 pub const JUMP_LINKS_FILE: &str = "jump_links.json";
+
+/// Maximum number of SSH hops between this client and the target.
+pub const MAX_JUMP_HOPS: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -56,6 +60,28 @@ impl JumpLinkStore {
             .collect()
     }
 
+    /// Resolves the upstream chain for `host_id`, nearest hop first.
+    ///
+    /// Fails closed on a cycle or a chain longer than [`MAX_JUMP_HOPS`]. This is
+    /// the authoritative bound even for a hand-edited or older link file.
+    pub fn chain_ids_for(&self, host_id: &str) -> Result<Vec<String>, String> {
+        let mut chain = Vec::new();
+        let mut seen = BTreeSet::new();
+        seen.insert(host_id.to_string());
+        let mut current = self.links.get(host_id).cloned();
+        while let Some(id) = current {
+            if !seen.insert(id.clone()) {
+                return Err("跳板机链存在循环引用".to_string());
+            }
+            if chain.len() >= MAX_JUMP_HOPS {
+                return Err(format!("跳板机链最多支持 {} 级", MAX_JUMP_HOPS));
+            }
+            chain.push(id.clone());
+            current = self.links.get(&id).cloned();
+        }
+        Ok(chain)
+    }
+
     pub fn set(
         &mut self,
         host_id: &str,
@@ -69,7 +95,25 @@ impl JumpLinkStore {
         let mut candidate = self.links.clone();
         match jump_host_id.map(str::trim).filter(|id| !id.is_empty()) {
             Some(jump) => {
+                if jump == host_id {
+                    return Err("不能把主机自己设为跳板机".to_string());
+                }
                 candidate.insert(host_id.to_string(), jump.to_string());
+
+                // Reject cycles and over-deep chains at write time, so a stored
+                // graph can never make connection resolution unbounded.
+                let mut cursor = jump.to_string();
+                let mut depth = 0usize;
+                while let Some(next) = candidate.get(&cursor) {
+                    depth += 1;
+                    if depth >= MAX_JUMP_HOPS {
+                        return Err(format!("跳板机链最多支持 {} 级", MAX_JUMP_HOPS));
+                    }
+                    if next == host_id {
+                        return Err("跳板机链存在循环引用".to_string());
+                    }
+                    cursor = next.clone();
+                }
             }
             None => {
                 candidate.remove(host_id);
@@ -162,6 +206,32 @@ mod tests {
                 .contains("演示")
         );
         assert!(validate_jump_choice(&target, &host("bastion", HostProtocol::Ssh, false)).is_ok());
+    }
+
+    #[test]
+    fn jump_links_resolve_chains_and_reject_cycles_and_depth() {
+        let mut store = JumpLinkStore::load(None).unwrap();
+        store.set("target", Some("jump1"), 1).unwrap();
+        store.set("jump1", Some("jump2"), 2).unwrap();
+        assert_eq!(
+            store.chain_ids_for("target").unwrap(),
+            vec!["jump1".to_string(), "jump2".to_string()]
+        );
+
+        // A cycle is rejected at write time.
+        let err = store.set("jump2", Some("target"), 3).unwrap_err();
+        assert!(err.contains("循环"), "unexpected error: {err}");
+
+        // A hand-built over-deep graph is rejected at resolution time.
+        let mut deep = BTreeMap::new();
+        for index in 0..=MAX_JUMP_HOPS {
+            deep.insert(format!("h{index}"), format!("h{}", index + 1));
+        }
+        let store = JumpLinkStore {
+            links: deep,
+            storage: None,
+        };
+        assert!(store.chain_ids_for("h0").is_err());
     }
 
     #[test]

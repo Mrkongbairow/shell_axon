@@ -16,7 +16,7 @@ use crate::settings::secrets::{
 };
 use russh::keys::PublicKey;
 use russh::keys::PublicKeyBase64;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -802,10 +802,6 @@ impl SshTransportHandler {
     }
 
     /// Connects `host` through an already described SSH jump host.
-    ///
-    /// The jump host is connected with the normal SSH path, including its own
-    /// host-key check. Its key is never recorded as the target's key. The target
-    /// SSH handshake then runs over a `direct-tcpip` channel and is checked again.
     pub async fn connect_with_jump(
         &self,
         host: &HostProfile,
@@ -814,13 +810,61 @@ impl SshTransportHandler {
         cancel_token: &Arc<AtomicBool>,
         now_utc: i64,
     ) -> ConnectionAttemptOutcome {
-        let Some(jump) = jump else {
+        match jump {
+            Some(jump) => {
+                self.connect_with_chain(
+                    host,
+                    std::slice::from_ref(jump),
+                    session_id,
+                    cancel_token,
+                    now_utc,
+                )
+                .await
+            }
+            None => self.connect(host, session_id, cancel_token, now_utc).await,
+        }
+    }
+
+    /// Connects `host` through a chain of SSH jump hosts, nearest hop first.
+    ///
+    /// Every hop is connected with its own credentials and host-key check. Each
+    /// hop's `direct-tcpip` channel carries the next hop's SSH handshake; the
+    /// target's handshake runs over the last hop's channel. Any failure tears
+    /// down every upstream session opened for this attempt.
+    pub async fn connect_with_chain(
+        &self,
+        host: &HostProfile,
+        chain: &[HostProfile],
+        session_id: &str,
+        cancel_token: &Arc<AtomicBool>,
+        now_utc: i64,
+    ) -> ConnectionAttemptOutcome {
+        if chain.is_empty() {
             return self.connect(host, session_id, cancel_token, now_utc).await;
-        };
-        if let Err(message) = crate::hosts::jump::validate_jump_choice(host, jump) {
+        }
+        if chain.len() > crate::hosts::jump::MAX_JUMP_HOPS {
             return ConnectionAttemptOutcome::Failed {
-                error: TransportError::ProtocolError(message),
+                error: TransportError::ProtocolError(format!(
+                    "跳板机链最多支持 {} 级",
+                    crate::hosts::jump::MAX_JUMP_HOPS
+                )),
             };
+        }
+        let mut seen = HashSet::new();
+        seen.insert(host.id.as_str());
+        for hop in chain {
+            if let Err(message) = crate::hosts::jump::validate_jump_choice(host, hop) {
+                return ConnectionAttemptOutcome::Failed {
+                    error: TransportError::ProtocolError(message),
+                };
+            }
+            if !seen.insert(hop.id.as_str()) {
+                return ConnectionAttemptOutcome::Failed {
+                    error: TransportError::ProtocolError(
+                        "跳板机链存在重复主机或循环引用".to_string(),
+                    ),
+                };
+            }
         }
         if cancel_token.load(Ordering::SeqCst) {
             return ConnectionAttemptOutcome::Failed {
@@ -836,47 +880,118 @@ impl SshTransportHandler {
             };
         }
 
-        let jump_session_id = format!("{session_id}#jump");
-        let jump_outcome = self
-            .connect(jump, &jump_session_id, cancel_token, now_utc)
-            .await;
-        match jump_outcome {
-            ConnectionAttemptOutcome::Connected { .. } => {}
-            ConnectionAttemptOutcome::FirstTrustRequired {
-                host: jump_host,
-                port,
-                ..
-            } => {
-                let _ = self.disconnect_session(&jump_session_id).await;
-                return ConnectionAttemptOutcome::Failed {
-                    error: TransportError::ProtocolError(format!(
-                        "跳板机 {jump_host}:{port} 的主机密钥尚未确认。请先直接连接该跳板机并确认指纹，再连接目标。"
-                    )),
+        let mut upstream_handle: Option<Arc<SshSessionHandle>> = None;
+        let mut upstream_session_id: Option<String> = None;
+        let mut connected_ids: Vec<String> = Vec::new();
+        let mut via_parts: Vec<String> = Vec::new();
+
+        for (reverse_index, hop) in chain.iter().rev().enumerate() {
+            let hop_session_id = if chain.len() == 1 {
+                format!("{session_id}#jump")
+            } else {
+                format!("{session_id}#jump-{}", reverse_index + 1)
+            };
+            let hop_via = (!via_parts.is_empty()).then(|| via_parts.join(" → "));
+
+            let outcome = if let Some(parent) = &upstream_handle {
+                let channel = match parent
+                    .open_direct_tcpip(hop.host.trim(), u32::from(hop.port), "127.0.0.1", 0)
+                    .await
+                {
+                    Ok(channel) => channel,
+                    Err(error) => {
+                        self.cleanup_chain_sessions(&connected_ids).await;
+                        return ConnectionAttemptOutcome::Failed {
+                            error: TransportError::ProtocolError(format!(
+                                "跳板机 {} 通道打开失败: {error}",
+                                hop.name
+                            )),
+                        };
+                    }
                 };
-            }
-            ConnectionAttemptOutcome::Failed { error } => {
-                let _ = self.disconnect_session(&jump_session_id).await;
-                return ConnectionAttemptOutcome::Failed {
-                    error: TransportError::ProtocolError(format!("跳板机连接失败: {error}")),
+                let (generation, old_handle) = {
+                    let mut gens = self.session_generations.lock().await;
+                    let next_gen = gens.get(&hop_session_id).copied().unwrap_or(0) + 1;
+                    gens.insert(hop_session_id.clone(), next_gen);
+                    let mut handles = self.active_handles.lock().await;
+                    (next_gen, handles.remove(&hop_session_id))
                 };
+                if let Some(old_handle) = old_handle {
+                    let _ = old_handle.disconnect().await;
+                }
+                self.connect_real_host(
+                    hop,
+                    &hop_session_id,
+                    cancel_token,
+                    generation,
+                    now_utc,
+                    Some(channel.into_stream()),
+                    hop_via,
+                )
+                .await
+            } else {
+                self.connect(hop, &hop_session_id, cancel_token, now_utc)
+                    .await
+            };
+
+            match outcome {
+                ConnectionAttemptOutcome::Connected { .. } => {}
+                ConnectionAttemptOutcome::FirstTrustRequired {
+                    host: jump_host,
+                    port,
+                    ..
+                } => {
+                    self.cleanup_chain_sessions(&connected_ids).await;
+                    return ConnectionAttemptOutcome::Failed {
+                        error: TransportError::ProtocolError(format!(
+                            "跳板机 {jump_host}:{port} 的主机密钥尚未确认。请先直接连接该跳板机并确认指纹，再连接目标。"
+                        )),
+                    };
+                }
+                ConnectionAttemptOutcome::Failed { error } => {
+                    self.cleanup_chain_sessions(&connected_ids).await;
+                    return ConnectionAttemptOutcome::Failed {
+                        error: TransportError::ProtocolError(format!(
+                            "跳板机 {} 连接失败: {error}",
+                            hop.name
+                        )),
+                    };
+                }
             }
+
+            let handle = match self.get_session_handle(&hop_session_id).await {
+                Some(handle) => handle,
+                None => {
+                    self.cleanup_chain_sessions(&connected_ids).await;
+                    return ConnectionAttemptOutcome::Failed {
+                        error: TransportError::ProtocolError("跳板机会话没有保留下来".to_string()),
+                    };
+                }
+            };
+            if let Some(parent_id) = &upstream_session_id {
+                self.jump_upstreams
+                    .lock()
+                    .await
+                    .insert(hop_session_id.clone(), parent_id.clone());
+            }
+            connected_ids.push(hop_session_id.clone());
+            via_parts.push(format!("{} ({}:{})", hop.name, hop.host, hop.port));
+            upstream_handle = Some(handle);
+            upstream_session_id = Some(hop_session_id);
         }
 
-        let jump_handle = match self.get_session_handle(&jump_session_id).await {
-            Some(handle) => handle,
-            None => {
-                return ConnectionAttemptOutcome::Failed {
-                    error: TransportError::ProtocolError("跳板机会话没有保留下来".to_string()),
-                };
-            }
+        let Some(parent) = upstream_handle else {
+            return ConnectionAttemptOutcome::Failed {
+                error: TransportError::ProtocolError("跳板机链为空".to_string()),
+            };
         };
-        let channel = match jump_handle
+        let channel = match parent
             .open_direct_tcpip(host.host.trim(), u32::from(host.port), "127.0.0.1", 0)
             .await
         {
             Ok(channel) => channel,
             Err(error) => {
-                let _ = self.disconnect_session(&jump_session_id).await;
+                self.cleanup_chain_sessions(&connected_ids).await;
                 return ConnectionAttemptOutcome::Failed { error };
             }
         };
@@ -892,7 +1007,7 @@ impl SshTransportHandler {
             let _ = handle.disconnect().await;
         }
 
-        let via = format!("{} ({}:{})", jump.name, jump.host, jump.port);
+        let via = via_parts.join(" → ");
         let outcome = self
             .connect_real_host(
                 host,
@@ -905,14 +1020,22 @@ impl SshTransportHandler {
             )
             .await;
         if matches!(outcome, ConnectionAttemptOutcome::Connected { .. }) {
-            self.jump_upstreams
-                .lock()
-                .await
-                .insert(session_id.to_string(), jump_session_id);
+            if let Some(last_hop_id) = upstream_session_id {
+                self.jump_upstreams
+                    .lock()
+                    .await
+                    .insert(session_id.to_string(), last_hop_id);
+            }
         } else {
-            let _ = self.disconnect_session(&jump_session_id).await;
+            self.cleanup_chain_sessions(&connected_ids).await;
         }
         outcome
+    }
+
+    async fn cleanup_chain_sessions(&self, ids: &[String]) {
+        for id in ids.iter().rev() {
+            let _ = self.disconnect_session(id).await;
+        }
     }
 
     fn connect_demo_profile(
@@ -1815,11 +1938,22 @@ impl SshTransportHandler {
     /// Explicitly disconnects an active session handle and closes transport.
     pub async fn disconnect_session(&self, session_id: &str) -> Result<bool, String> {
         let removed = self.disconnect_retained(session_id).await;
-        let jump_id = self.jump_upstreams.lock().await.remove(session_id);
-        if let Some(jump_id) = jump_id {
-            let _ = self.disconnect_retained(&jump_id).await;
-        }
+        self.disconnect_upstream_chain(session_id).await;
         Ok(removed)
+    }
+
+    /// Tears down every upstream hop recorded for a session, nearest to farthest.
+    async fn disconnect_upstream_chain(&self, session_id: &str) {
+        let mut visited = HashSet::new();
+        visited.insert(session_id.to_string());
+        let mut next = self.jump_upstreams.lock().await.remove(session_id);
+        while let Some(jump_id) = next {
+            if !visited.insert(jump_id.clone()) {
+                break;
+            }
+            let _ = self.disconnect_retained(&jump_id).await;
+            next = self.jump_upstreams.lock().await.remove(&jump_id);
+        }
     }
 
     /// Disconnects only if the handle's generation matches the requested generation,
@@ -1850,10 +1984,7 @@ impl SshTransportHandler {
 
         if let Some(handle) = handle_opt {
             let _ = handle.disconnect().await;
-            let jump_id = self.jump_upstreams.lock().await.remove(session_id);
-            if let Some(jump_id) = jump_id {
-                let _ = self.disconnect_retained(&jump_id).await;
-            }
+            self.disconnect_upstream_chain(session_id).await;
             Ok(true)
         } else {
             Ok(false)
