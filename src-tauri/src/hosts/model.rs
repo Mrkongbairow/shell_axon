@@ -212,6 +212,92 @@ pub struct SetHostCredentialRequest {
     pub clear_passphrase: Option<bool>,
 }
 
+/// Shell selectors accepted for the TIL local terminal.
+///
+/// `local`/`default` picks the platform default. The allowlist prevents a host
+/// record from launching an arbitrary executable as a local shell.
+pub fn validate_til_shell(selector: &str) -> Result<(), String> {
+    validate_til_shell_for(selector, cfg!(windows))
+}
+
+fn validate_til_shell_for(selector: &str, windows: bool) -> Result<(), String> {
+    let normalized = selector.trim();
+    if normalized.is_empty() || normalized.len() > 64 {
+        return Err("TIL 本地 Shell 选择必须为 1..64 个字符".to_string());
+    }
+    if normalized
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err("TIL 本地 Shell 选择包含空白或控制字符".to_string());
+    }
+
+    if windows {
+        let lower = normalized.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "local"
+                | "default"
+                | "powershell"
+                | "powershell.exe"
+                | "pwsh"
+                | "pwsh.exe"
+                | "cmd"
+                | "cmd.exe"
+        ) {
+            return Ok(());
+        }
+        return Err("Windows TIL 仅支持 local、powershell、pwsh 或 cmd".to_string());
+    }
+
+    if matches!(
+        normalized,
+        "local"
+            | "default"
+            | "bash"
+            | "zsh"
+            | "sh"
+            | "/bin/bash"
+            | "/bin/zsh"
+            | "/bin/sh"
+            | "/usr/bin/bash"
+            | "/usr/bin/zsh"
+    ) {
+        Ok(())
+    } else {
+        Err("TIL 本地 Shell 仅支持 local、bash、zsh 或 sh".to_string())
+    }
+}
+
+/// Resolves an allowlisted TIL selector to the program to spawn.
+pub(crate) fn resolve_til_shell(selector: &str) -> Result<String, String> {
+    validate_til_shell(selector)?;
+    let normalized = selector.trim();
+
+    if cfg!(windows) {
+        return Ok(match normalized.to_ascii_lowercase().as_str() {
+            "pwsh" | "pwsh.exe" => "pwsh.exe".to_string(),
+            "cmd" | "cmd.exe" => "cmd.exe".to_string(),
+            _ => "powershell.exe".to_string(),
+        });
+    }
+
+    Ok(match normalized {
+        "local" | "default" => {
+            let env_shell = std::env::var("SHELL").unwrap_or_default();
+            let basename = env_shell.rsplit('/').next().unwrap_or("");
+            match basename {
+                "bash" | "zsh" | "sh" => env_shell,
+                _ => "/bin/sh".to_string(),
+            }
+        }
+        "bash" => "/bin/bash".to_string(),
+        "zsh" => "/bin/zsh".to_string(),
+        "sh" => "/bin/sh".to_string(),
+        other => other.to_string(),
+    })
+}
+
 impl HostProfile {
     pub fn validate(&self) -> Result<(), String> {
         let name = self.name.trim();
@@ -239,7 +325,12 @@ impl HostProfile {
             if self.port != 0 {
                 return Err("串口主机的端口字段必须为 0".to_string());
             }
-        } else if self.protocol != HostProtocol::Til && self.port == 0 {
+        } else if self.protocol == HostProtocol::Til {
+            validate_til_shell(&self.host)?;
+            if self.port != 0 {
+                return Err("TIL 本地终端主机的端口字段必须为 0".to_string());
+            }
+        } else if self.port == 0 {
             return Err("此协议的端口号必须在 1~65535 之间".to_string());
         }
 
@@ -365,5 +456,69 @@ mod serial_validation_tests {
         let mut bad_baud = base_serial_host();
         bad_baud.serial_baud_rate = 12_345;
         assert!(bad_baud.validate().is_err());
+    }
+
+    fn base_til_host() -> HostProfile {
+        HostProfile {
+            id: "til-1".to_string(),
+            name: "local".to_string(),
+            host: "local".to_string(),
+            port: 0,
+            protocol: HostProtocol::Til,
+            username: String::new(),
+            auth_method: AuthMethod::Password,
+            key_path: None,
+            group: "未分组".to_string(),
+            os: String::new(),
+            notes: String::new(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 0,
+            serial_baud_rate: default_serial_baud_rate(),
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        }
+    }
+
+    #[test]
+    fn test_til_shell_allowlist() {
+        for valid in ["local", "default", "powershell", "pwsh", "cmd", "cmd.exe"] {
+            assert!(
+                validate_til_shell_for(valid, true).is_ok(),
+                "{valid} must be a valid Windows TIL shell"
+            );
+        }
+        for invalid in ["bash", "/bin/sh", "calc.exe", "powershell.exe -NoLogo"] {
+            assert!(
+                validate_til_shell_for(invalid, true).is_err(),
+                "{invalid} must be rejected on Windows"
+            );
+        }
+
+        for valid in ["local", "bash", "zsh", "sh", "/bin/bash", "/usr/bin/zsh"] {
+            assert!(
+                validate_til_shell_for(valid, false).is_ok(),
+                "{valid} must be a valid Unix TIL shell"
+            );
+        }
+        for invalid in ["powershell", "/etc/passwd", "bash -i"] {
+            assert!(
+                validate_til_shell_for(invalid, false).is_err(),
+                "{invalid} must be rejected on Unix"
+            );
+        }
+    }
+
+    #[test]
+    fn test_til_host_profile_validation() {
+        base_til_host().validate().expect("valid TIL host");
+
+        let mut wrong_port = base_til_host();
+        wrong_port.port = 22;
+        assert!(wrong_port.validate().is_err());
+
+        let mut bad_shell = base_til_host();
+        bad_shell.host = "calc.exe".to_string();
+        assert!(bad_shell.validate().is_err());
     }
 }

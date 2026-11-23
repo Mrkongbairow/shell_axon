@@ -3711,6 +3711,9 @@ fn validate_connection_auth_policy(
     if target.protocol == crate::hosts::model::HostProtocol::Serial {
         return Err("隔离试用模式下禁用本机串口设备访问".to_string());
     }
+    if target.protocol == crate::hosts::model::HostProtocol::Til {
+        return Err("隔离试用模式下禁用本地 Shell 终端".to_string());
+    }
     if target.auth_method == crate::hosts::model::AuthMethod::Agent {
         return Err(
             "隔离试用模式下禁用 SSH Agent 认证，以防止外部凭据泄露或未授权签名".to_string(),
@@ -3804,6 +3807,14 @@ pub async fn connect_session_impl(
                 .sessions
                 .connect_serial_host_detailed(&host, host.serial_baud_rate, now)
                 .await
+        } else if host.protocol == crate::hosts::model::HostProtocol::Til {
+            if jump.is_some() {
+                return Err("TIL 本地终端不支持跳板机".to_string());
+            }
+            if host.is_demo {
+                return Err("演示主机不支持 TIL 本地终端".to_string());
+            }
+            state.sessions.connect_til_host_detailed(&host, now).await
         } else {
             state
                 .sessions

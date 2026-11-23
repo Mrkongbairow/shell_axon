@@ -115,6 +115,7 @@ pub struct SessionManager {
     pty_actors: Arc<std::sync::RwLock<HashMap<String, PtySessionHandle>>>,
     serial_actors:
         Arc<std::sync::RwLock<HashMap<String, crate::session::serial::SerialSessionHandle>>>,
+    til_actors: Arc<std::sync::RwLock<HashMap<String, crate::session::til::TilSessionHandle>>>,
     event_sink: Arc<std::sync::RwLock<Arc<dyn TerminalEventSink>>>,
     transport: Arc<SshTransportHandler>,
     known_hosts: KnownHostsStore,
@@ -147,6 +148,7 @@ impl Default for SessionManager {
             session_generations: Arc::new(std::sync::RwLock::new(HashMap::new())),
             pty_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             serial_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            til_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             event_sink: Arc::new(std::sync::RwLock::new(Arc::new(InMemoryEventSink::new()))),
             transport,
             known_hosts,
@@ -192,6 +194,7 @@ impl SessionManager {
             session_generations: Arc::new(std::sync::RwLock::new(HashMap::new())),
             pty_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             serial_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            til_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             event_sink: Arc::new(std::sync::RwLock::new(Arc::new(InMemoryEventSink::new()))),
             transport,
             known_hosts,
@@ -1710,6 +1713,289 @@ impl SessionManager {
         }
     }
 
+    /// Connects a TIL host by spawning its allowlisted local shell in a PTY.
+    ///
+    /// Like Serial, a successful PTY/process spawn is the connection. The
+    /// session shares generation, cancellation, and event bookkeeping with SSH
+    /// and Serial sessions so the terminal UI is uniform.
+    pub async fn connect_til_host_detailed(
+        &self,
+        host: &HostProfile,
+        now_utc: i64,
+    ) -> (SessionInfo, bool) {
+        let (session_id, is_reconnect) = {
+            let mut sessions = self.sessions.write().expect("lock sessions");
+            if let Some(existing) = sessions.values_mut().find(|s| s.info.host_id == host.id) {
+                if existing.info.status == SessionStatus::Connected {
+                    existing.info.last_activity_utc = now_utc;
+                    return (existing.info.clone(), false);
+                }
+                (existing.info.session_id.clone(), true)
+            } else {
+                (format!("sess-{}", uuid::Uuid::new_v4()), false)
+            }
+        };
+
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        let generation = {
+            let mut gens = self.session_generations.write().expect("lock generations");
+            let next_gen = gens.get(&session_id).copied().unwrap_or(0) + 1;
+            gens.insert(session_id.clone(), next_gen);
+            next_gen
+        };
+
+        {
+            let mut tokens = self
+                .session_cancel_tokens
+                .write()
+                .expect("lock cancel tokens");
+            if let Some(old_token) = tokens.insert(session_id.clone(), cancel_token.clone()) {
+                old_token.store(true, Ordering::SeqCst);
+            }
+        }
+
+        self.invalidate_prior_challenges(&host.id, &session_id);
+
+        let sink = self.event_sink();
+        let manager = self.clone();
+        let actor_result = crate::session::til::open_til_session(
+            crate::session::til::TilSessionConfig {
+                session_id: session_id.clone(),
+                generation,
+                shell: host.host.clone(),
+                cancel_token,
+                sink: sink.clone(),
+                ring: self.pty_output.clone(),
+            },
+            move |sid, gen, reason| manager.handle_til_actor_closed(sid, gen, reason),
+        );
+
+        let initial_lines = vec![
+            TerminalLine {
+                line_type: TerminalLineType::System,
+                content: format!("已启动本地终端 ({})", host.host),
+                timestamp_utc: now_utc,
+            },
+            TerminalLine {
+                line_type: TerminalLineType::System,
+                content: "工作目录: 本地用户主目录 · 输入 exit 结束会话".to_string(),
+                timestamp_utc: now_utc,
+            },
+        ];
+
+        match actor_result {
+            Ok(actor) => {
+                self.til_actors
+                    .write()
+                    .expect("lock til_actors")
+                    .insert(session_id.clone(), actor);
+
+                // A shell can exit before publication completes. The actor
+                // callback advances the generation even if the session record
+                // was not inserted yet; do not emit a phantom Connected state.
+                let still_current = self
+                    .session_generations
+                    .read()
+                    .map(|generations| generations.get(&session_id).copied() == Some(generation))
+                    .unwrap_or(false);
+                if !still_current {
+                    if let Ok(mut actors) = self.til_actors.write() {
+                        actors.remove(&session_id);
+                    }
+                    let message = "本地终端在启动期间已退出".to_string();
+                    let error_info = SessionInfo {
+                        session_id: session_id.clone(),
+                        host_id: host.id.clone(),
+                        host_name: host.name.clone(),
+                        status: SessionStatus::Error,
+                        connected_at_utc: None,
+                        last_activity_utc: now_utc,
+                        error_message: Some(message.clone()),
+                        is_demo: false,
+                        pending_host_key_challenge: None,
+                        generation,
+                    };
+                    {
+                        let mut sessions = self.sessions.write().expect("lock sessions");
+                        let lines = vec![TerminalLine {
+                            line_type: TerminalLineType::Error,
+                            content: message.clone(),
+                            timestamp_utc: now_utc,
+                        }];
+                        if let Some(session) = sessions.get_mut(&session_id) {
+                            session.info = error_info.clone();
+                            session.lines.extend(lines);
+                        } else {
+                            sessions.insert(
+                                session_id.clone(),
+                                TerminalSessionState {
+                                    info: error_info.clone(),
+                                    lines,
+                                    host_name: host.name.clone(),
+                                    username: host.username.clone(),
+                                    cols: 80,
+                                    rows: 24,
+                                },
+                            );
+                        }
+                    }
+                    let _ = sink.emit_state(&TerminalStateEvent {
+                        session_id,
+                        generation,
+                        sequence: 0,
+                        state: TerminalLifecycleState::Error,
+                        exit_status: None,
+                        error_message: Some(message),
+                        timestamp_utc: now_utc,
+                    });
+                    return (error_info, false);
+                }
+
+                let info = SessionInfo {
+                    session_id: session_id.clone(),
+                    host_id: host.id.clone(),
+                    host_name: host.name.clone(),
+                    status: SessionStatus::Connected,
+                    connected_at_utc: Some(now_utc),
+                    last_activity_utc: now_utc,
+                    error_message: None,
+                    is_demo: false,
+                    pending_host_key_challenge: None,
+                    generation,
+                };
+
+                {
+                    let mut sessions = self.sessions.write().expect("lock sessions");
+                    if is_reconnect {
+                        if let Some(session) = sessions.get_mut(&session_id) {
+                            session.info = info.clone();
+                            session.lines.extend(initial_lines);
+                            if session.lines.len() > MAX_TERMINAL_BUFFER_LINES {
+                                let drain_count = session.lines.len() - MAX_TERMINAL_BUFFER_LINES;
+                                session.lines.drain(0..drain_count);
+                            }
+                        }
+                    } else {
+                        sessions.insert(
+                            session_id.clone(),
+                            TerminalSessionState {
+                                info: info.clone(),
+                                lines: initial_lines,
+                                host_name: host.name.clone(),
+                                username: host.username.clone(),
+                                cols: 80,
+                                rows: 24,
+                            },
+                        );
+                    }
+                }
+
+                let _ = sink.emit_state(&TerminalStateEvent {
+                    session_id,
+                    generation,
+                    sequence: 0,
+                    state: TerminalLifecycleState::Connected,
+                    exit_status: None,
+                    error_message: None,
+                    timestamp_utc: now_utc,
+                });
+
+                (info, true)
+            }
+            Err(error) => {
+                let message = crate::security::redaction::sanitize_error_message(&error);
+                let info = SessionInfo {
+                    session_id: session_id.clone(),
+                    host_id: host.id.clone(),
+                    host_name: host.name.clone(),
+                    status: SessionStatus::Error,
+                    connected_at_utc: None,
+                    last_activity_utc: now_utc,
+                    error_message: Some(message.clone()),
+                    is_demo: false,
+                    pending_host_key_challenge: None,
+                    generation,
+                };
+
+                {
+                    let mut sessions = self.sessions.write().expect("lock sessions");
+                    let lines = vec![TerminalLine {
+                        line_type: TerminalLineType::Error,
+                        content: message.clone(),
+                        timestamp_utc: now_utc,
+                    }];
+                    if let Some(session) = sessions.get_mut(&session_id) {
+                        session.info = info.clone();
+                        session.lines.extend(lines);
+                    } else {
+                        sessions.insert(
+                            session_id.clone(),
+                            TerminalSessionState {
+                                info: info.clone(),
+                                lines,
+                                host_name: host.name.clone(),
+                                username: host.username.clone(),
+                                cols: 80,
+                                rows: 24,
+                            },
+                        );
+                    }
+                }
+
+                let _ = sink.emit_state(&TerminalStateEvent {
+                    session_id,
+                    generation,
+                    sequence: 0,
+                    state: TerminalLifecycleState::Error,
+                    exit_status: None,
+                    error_message: Some(message),
+                    timestamp_utc: now_utc,
+                });
+
+                (info, false)
+            }
+        }
+    }
+
+    /// Marks a TIL session closed after its actor exits.
+    pub(crate) fn handle_til_actor_closed(
+        &self,
+        session_id: &str,
+        generation: u64,
+        error: Option<&str>,
+    ) {
+        let mut sessions = match self.sessions.write() {
+            Ok(sessions) => sessions,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut generations = match self.session_generations.write() {
+            Ok(generations) => generations,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        if generations.get(session_id).copied() != Some(generation) {
+            return;
+        }
+
+        let next_generation = generation + 1;
+        generations.insert(session_id.to_string(), next_generation);
+        if let Ok(mut actors) = self.til_actors.write() {
+            actors.remove(session_id);
+        }
+        if let Some(session) = sessions.get_mut(session_id) {
+            session.info.status = SessionStatus::Disconnected;
+            session.info.generation = next_generation;
+            if let Some(error) = error {
+                session.info.error_message = Some(error.to_string());
+                session.lines.push(TerminalLine {
+                    line_type: TerminalLineType::Error,
+                    content: error.to_string(),
+                    timestamp_utc: chrono::Utc::now().timestamp(),
+                });
+            }
+        }
+    }
+
     /// Marks a serial session closed after its actor exits.
     ///
     /// The reader thread emits the terminal Error event before calling this;
@@ -1799,6 +2085,14 @@ impl SessionManager {
             .ok()
             .and_then(|mut actors| actors.remove(session_id));
         if let Some(actor) = serial_actor {
+            let _ = actor.close();
+        }
+        let til_actor = self
+            .til_actors
+            .write()
+            .ok()
+            .and_then(|mut actors| actors.remove(session_id));
+        if let Some(actor) = til_actor {
             let _ = actor.close();
         }
 
@@ -1975,6 +2269,14 @@ impl SessionManager {
             .ok()
             .and_then(|mut actors| actors.remove(session_id));
         if let Some(actor) = serial_actor {
+            let _ = actor.close();
+        }
+        let til_actor = self
+            .til_actors
+            .write()
+            .ok()
+            .and_then(|mut actors| actors.remove(session_id));
+        if let Some(actor) = til_actor {
             let _ = actor.close();
         }
 
@@ -2254,6 +2556,15 @@ impl SessionManager {
             session.rows = rows;
         }
 
+        let til_actor = self
+            .til_actors
+            .read()
+            .ok()
+            .and_then(|actors| actors.get(session_id).cloned());
+        if let Some(actor) = til_actor {
+            actor.resize(cols, rows)?;
+        }
+
         let actor_opt = {
             let actors = self.pty_actors.read().expect("lock pty_actors");
             actors.get(session_id).cloned()
@@ -2277,6 +2588,25 @@ impl SessionManager {
                 .ok_or_else(|| "未找到指定会话".to_string())?;
             session.info.is_demo
         };
+
+        let til_actor = self
+            .til_actors
+            .read()
+            .ok()
+            .and_then(|actors| actors.get(session_id).cloned());
+        if let Some(actor) = til_actor {
+            actor.send_input(raw_input.as_bytes().to_vec())?;
+            if let Ok(mut sessions) = self.sessions.write() {
+                if let Some(session) = sessions.get_mut(session_id) {
+                    session.info.last_activity_utc = now_utc;
+                }
+            }
+            return Ok(TerminalOutputChunk {
+                session_id: session_id.to_string(),
+                lines: Vec::new(),
+                active_prompt: String::new(),
+            });
+        }
 
         let serial_actor = self
             .serial_actors
@@ -2801,6 +3131,47 @@ mod tests {
         let sessions = manager.list_sessions();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].status, SessionStatus::Error);
+    }
+
+    /// A TIL host with a non-allowlisted shell must fail before spawning.
+    #[tokio::test]
+    async fn test_til_invalid_shell_records_error_session() {
+        let manager = SessionManager::default();
+        let host = HostProfile {
+            id: "til-invalid".to_string(),
+            name: "til-invalid".to_string(),
+            host: "calc.exe".to_string(),
+            port: 0,
+            protocol: HostProtocol::Til,
+            username: String::new(),
+            auth_method: AuthMethod::Password,
+            key_path: None,
+            group: "test".to_string(),
+            os: String::new(),
+            notes: String::new(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 0,
+            serial_baud_rate: 115_200,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        let (info, is_new) = manager
+            .connect_til_host_detailed(&host, 1_700_000_000)
+            .await;
+
+        assert!(!is_new);
+        assert_eq!(info.status, SessionStatus::Error);
+        assert!(
+            info.error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("TIL"),
+            "unexpected error: {:?}",
+            info.error_message
+        );
+        assert_eq!(manager.list_sessions().len(), 1);
     }
 
     #[test]

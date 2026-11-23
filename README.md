@@ -30,6 +30,7 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
     ├── Session Manager / PTY / SSH transport (`session/`)
     │     ├── OpenSSH Agent auth (`session/agent.rs`)
     │     ├── Local serial console (`session/serial.rs`)
+    │     ├── TIL local terminal (`session/til.rs`)
     │     ├── Real SFTP + transfer tickets (`session/sftp.rs`)
     │     ├── Revision-bound atomic SFTP save (`session/sftp_atomic*`)
     │     ├── Local / dynamic / remote port forwarding (`session/port_forward.rs`)
@@ -64,7 +65,8 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
 | Dynamic (D) SOCKS5 forwarding | Implemented | Loopback-only RFC 1928 CONNECT/no-auth proxy; host-bound, no offline reservation |
 | Remote (R) port forwarding | Implemented (restricted) | Server loopback listener → local `127.0.0.1` target only; host-bound, no reservation; see threat design |
 | Serial console | Implemented | Local `COM*`/`/dev/tty*` device, 8N1, explicit open; disabled in isolated trial |
-| RDP / TIL transports | Not implemented | Visible as future protocol choices; fail closed when an existing record uses them |
+| TIL local terminal | Implemented | Allowlisted local shell in a native PTY (ConPTY/openpty); disabled in isolated trial |
+| RDP transport | Not implemented | Visible as a future protocol choice; fails closed when an existing record uses it |
 
 ---
 
@@ -88,6 +90,12 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
 - Host profile protocol `Serial` opens a local `COM*`/`/dev/tty*` device with 8 data bits, no parity, one stop bit, and no flow control.
 - Baud rate is stored per host (1200–230400); the device path is validated against an OS-specific allowlist before any native open call.
 - Connecting is an explicit user action. The isolated trial profile disables local hardware access; jump routing, SFTP, host tools, port forwarding, and AI log context remain SSH-only.
+
+### TIL local terminal
+
+- Host profile protocol `TIL` launches an allowlisted local shell in a native PTY (ConPTY on Windows, openpty on Unix).
+- Shell selectors are limited to the platform defaults plus PowerShell/pwsh/cmd (Windows) or bash/zsh/sh (Unix); a host record cannot launch an arbitrary executable.
+- Terminal input/output uses the same bounded event and output-ring path as SSH. Resize propagates to the PTY; closing the tab kills the child shell. The isolated trial profile disables local shell access.
 
 ### Security Broker and guarded operations
 
@@ -136,9 +144,9 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
 
 ## Trial Boundary
 
-The application is suitable for the built-in Demo workflow, supervised trials against a disposable SSH test host, and local serial-console sessions against a device the operator explicitly selects. Real SSH terminal, host-key trust, SSH Agent, jump routing, read-only SFTP, guarded SFTP mutations/transfers, atomic text save on compatible OpenSSH servers, AI configuration/chat, process/Docker/Cron inspection, remote log follow, local (L) and dynamic SOCKS5 forwarding, restricted remote (R) forwarding, and Serial console transport are wired to the native backend.
+The application is suitable for the built-in Demo workflow, supervised trials against a disposable SSH test host, local serial-console sessions against a device the operator explicitly selects, and local-shell sessions in an explicitly opened TIL terminal. Real SSH terminal, host-key trust, SSH Agent, jump routing, read-only SFTP, guarded SFTP mutations/transfers, atomic text save on compatible OpenSSH servers, AI configuration/chat, process/Docker/Cron inspection, remote log follow, local (L) and dynamic SOCKS5 forwarding, restricted remote (R) forwarding, Serial console, and TIL local terminal are wired to the native backend.
 
-It is **not** approved for an irreplaceable production server. Acceptance against an operator-owned, non-disposable server, the final security scan, and signing/installer acceptance remain outstanding. RDP/TIL transports are not available. Dynamic SOCKS5 and remote (R) forwarding are available only in their documented restricted scopes and require a live, host-key-verified SSH session; Serial is local-only and disabled in isolated trials.
+It is **not** approved for an irreplaceable production server. Acceptance against an operator-owned, non-disposable server, the final security scan, and signing/installer acceptance remain outstanding. RDP is not available. Dynamic SOCKS5 and remote (R) forwarding are available only in their documented restricted scopes and require a live, host-key-verified SSH session; Serial and TIL are local-only and disabled in isolated trials.
 
 ---
 
@@ -146,8 +154,8 @@ It is **not** approved for an irreplaceable production server. Acceptance agains
 
 Fresh verification on 2026-11-20:
 
-- Frontend: **58 test files / 1013 tests passed**; `svelte-check` **0 errors, 0 warnings**.
-- Rust: **807 library tests passed, 8 ignored**; `tests/e2e_docker.rs` **29 passed**. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are clean. Dynamic SOCKS5 and remote (R) forwarding are covered by in-process SSH fixture end-to-end tests (real `direct-tcpip` / `forwarded-tcpip` channels, byte counters, teardown); Serial is covered by device-allowlist, actor byte-flow, and error-session tests.
+- Frontend: **58 test files / 1014 tests passed**; `svelte-check` **0 errors, 0 warnings**.
+- Rust: **811 library tests passed, 8 ignored**; `tests/e2e_docker.rs` **29 passed**. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are clean. Dynamic SOCKS5 and remote (R) forwarding are covered by in-process SSH fixture end-to-end tests (real `direct-tcpip` / `forwarded-tcpip` channels, byte counters, teardown); Serial by device-allowlist/actor/error tests; TIL by shell-allowlist, real PTY roundtrip, and error-session tests.
 - The JSDOM canvas diagnostic printed by Vitest is nonfatal and does not affect test outcomes.
 - Frontend JSDOM/component tests do not represent a packaged desktop acceptance or a live SSH connection.
 - The live Docker-backed end-to-end suite (`tests/e2e/run.sh`, including real SFTP atomic-save containers) is a separate, explicitly invoked suite and was **not** run in this verification pass.
@@ -243,6 +251,7 @@ shell_axon/
 - [SOCKS5 dynamic-forward progress](docs/SOCKS5_DYNAMIC_FORWARD_PROGRESS.md)
 - [Remote-forward progress](docs/REMOTE_FORWARD_PROGRESS.md)
 - [Serial console progress](docs/SERIAL_TRANSPORT_PROGRESS.md)
+- [TIL local terminal progress](docs/TIL_LOCAL_TERMINAL_PROGRESS.md)
 - [SFTP atomic text-save progress](docs/SFTP_ATOMIC_TEXT_SAVE_PROGRESS.md)
 - [Port-forward persistence progress](docs/PORT_FORWARD_PERSISTENCE_PROGRESS.md)
 - [Port-forward edit progress](docs/PORT_FORWARD_EDIT_PROGRESS.md)

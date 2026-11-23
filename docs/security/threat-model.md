@@ -73,7 +73,7 @@ execution primitives. Protected assets:
   - Bounded file size, line count and record count
 ───────────────────────────────── [ Boundary 7: Execution Boundary ]
 [ Operating System & Remote Target ]
-  - PTY channels; SFTP subsystem; local/dynamic/remote port forwards; local serial console; gated remote exec
+  - PTY channels; SFTP subsystem; local/dynamic/remote port forwards; local serial console; local TIL shell; gated remote exec
 ```
 
 ---
@@ -339,6 +339,9 @@ not been exercised against real infrastructure:
   in-process SSH test server (real `direct-tcpip` / `forwarded-tcpip` channels), not
   against a real OpenSSH server. Remote-forward restrictions are documented in
   `docs/security/remote-forward-threat-design.md`.
+- **Serial and TIL local transports**: exercised against an in-process TCP-loopback
+  serial actor and a real local PTY on the build host. Physical serial hardware,
+  packaged GUI acceptance, and Unix openpty were not run.
 - **Session-teardown cascade**: the cascade from a session ending into AI-request
   cancellation, proposal invalidation and PTY/SFTP/port-forward teardown is exercised
   against in-process fakes as *call sequencing*. The real-transport suite above observes

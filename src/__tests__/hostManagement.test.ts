@@ -495,7 +495,7 @@ describe('ConnectionManager Host Lifecycle & Form Validation', () => {
     // Only implemented protocols are offered; legacy RDP/TIL records remain visible
     // when editing that specific record.
     const values = Array.from(protoSelect.options).map((o) => o.value);
-    expect(values).toEqual(['SSH', 'Serial']);
+    expect(values).toEqual(['SSH', 'Serial', 'TIL']);
 
     unmount(component);
   });
@@ -551,6 +551,57 @@ describe('ConnectionManager Host Lifecycle & Form Validation', () => {
         port: 0,
         protocol: 'Serial',
         serialBaudRate: 9600,
+      })
+    );
+
+    unmount(component);
+  });
+
+  it('TIL host form selects a local shell and hides SSH/network fields', async () => {
+    const onSaveHost = vi.fn();
+    const component = mount(ConnectionManager, {
+      target,
+      props: { hosts: mockHosts, onSaveHost },
+    });
+    await flushUi();
+
+    (target.querySelector('[data-testid="btn-add-host"]') as HTMLButtonElement).click();
+    await flushUi();
+
+    const protoSelect = target.querySelector(
+      '[data-testid="select-host-protocol"]'
+    ) as HTMLSelectElement;
+    protoSelect.value = 'TIL';
+    protoSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    expect(target.textContent).toContain('本地 Shell');
+    expect(target.querySelector('[data-testid="input-host-address"]')).toBeNull();
+    expect(target.querySelector('[data-testid="input-host-port"]')).toBeNull();
+    expect(target.querySelector('[data-testid="input-host-username"]')).toBeNull();
+    expect(target.querySelector('[data-testid="select-jump-host"]')).toBeNull();
+
+    const shellSelect = target.querySelector(
+      '[data-testid="select-til-shell"]'
+    ) as HTMLSelectElement;
+    expect(shellSelect).not.toBeNull();
+    shellSelect.value = 'local';
+    shellSelect.dispatchEvent(new Event('change', { bubbles: true }));
+
+    const nameInput = target.querySelector('[data-testid="input-host-name"]') as HTMLInputElement;
+    nameInput.value = 'local-terminal';
+    nameInput.dispatchEvent(new Event('input'));
+
+    (target.querySelector('.modal-form') as HTMLFormElement).dispatchEvent(new Event('submit'));
+    await flushUi();
+
+    expect(onSaveHost).toHaveBeenCalledTimes(1);
+    expect(onSaveHost).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'local-terminal',
+        host: 'local',
+        port: 0,
+        protocol: 'TIL',
       })
     );
 

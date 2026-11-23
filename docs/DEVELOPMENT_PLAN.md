@@ -30,8 +30,8 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
   - Strict context secret redactor and byte bounding (`redaction.rs`).
 
 - **Host & Profile Management (`src-tauri/src/hosts/`, `src/components/ConnectionManager.svelte`)**:
-  - Full CRUD operations for host profiles; real transports are SSH and local Serial. RDP and TIL fail closed until dedicated transports are implemented.
-  - Validation for port bounds, hostnames, serial device paths/baud rates, protocols, and groups.
+  - Full CRUD operations for host profiles; real transports are SSH, local Serial, and TIL local terminal. RDP fails closed until a dedicated transport is implemented.
+  - Validation for port bounds, hostnames, serial device paths/baud rates, TIL shell selectors, protocols, and groups.
   - Live filtering by search keyword, favorite status, group categorization, and truthful "最近" (recent) connection history.
   - Truthful recent host history store (`recent_hosts.json` via `StorageManager`, bounded to `MAX_RECENT_HOSTS = 2000`) recording qualifying events exclusively upon genuine native successful connection (`status == Connected`), ordered chronologically most-recent-first across groups with deterministic tie-breaks, deduplicated by host ID, and pruned of deleted or unknown hosts.
   - Read-only IPC query command `list_recent_hosts` exposing recent connection history without mutation IPC, with rollback on persistence failure preserving active sessions.
@@ -118,7 +118,7 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
 - External AI provider connectivity requires outbound internet access and valid user API keys.
 - Hardware-backed FIDO2/TouchID presence confirmations for critical production mutation grants.
 - A disposable real-server end-to-end campaign and the final security scan are required before production-server approval.
-- RDP/TIL transports remain future work. Dynamic (D) SOCKS5 and remote (R) forwarding are implemented under their documented loopback-only, host-bound scopes; Serial is implemented as a local, explicitly opened console transport.
+- RDP remains future work. Dynamic (D) SOCKS5 and remote (R) forwarding are implemented under their documented loopback-only, host-bound scopes; Serial and TIL are implemented as local, explicitly opened transports.
 
 ## Functional regression pass — 2026-10-09
 
@@ -710,6 +710,14 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
 - **Model & UI**: `serial_baud_rate` is a defaulted host field; `ConnectionManager` offers Serial, swaps the port field for a baud selector, and hides jump/username/auth fields. Existing host records without the field load with 115200.
 - **Lifecycle**: open failure creates an honest Error session; input is capped at 4096 bytes/queue 64; device read/write failure emits an Error terminal state and advances the generation; disconnect/reconnect drops the actor and port.
 - **Verification**: `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings` exit 0; `cargo test --locked` **807 lib passed, 8 ignored; e2e_docker 29 passed**; frontend **58 files / 1013 tests passed**, `svelte-check` 0/0. New tests cover device allowlists, actor byte flow/failure, manager error session, and the Serial form payload. No physical serial hardware was available, so hardware acceptance remains pending. See `docs/SERIAL_TRANSPORT_PROGRESS.md`.
+
+### TIL Local Terminal (til-local-terminal-20261123-01) — 2026-11-23
+
+- **Transport**: `session/til.rs` opens a native PTY (ConPTY/openpty), spawns one allowlisted shell, and routes input, resize, output, and exit through the same terminal event/ring path as SSH PTY sessions.
+- **Security**: shell selectors are allowlisted (`local`, PowerShell/pwsh/cmd on Windows; bash/zsh/sh on Unix), arbitrary executables/arguments are rejected, the isolated trial profile disables local shells, and TIL has no SSH/SFTP/forwarding authority.
+- **Model & UI**: the TIL host's `host` field is the shell selector and `port` is 0; `ConnectionManager` offers TIL, shows a platform-appropriate shell selector, and hides network/credential fields.
+- **Lifecycle**: open/spawn failure creates an honest Error session; closing kills the child and drops the PTY; a reader failure emits an Error state and advances the generation; a normal `exit` emits an Exit state with the child code.
+- **Verification**: `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings` exit 0; `cargo test --locked` **811 lib passed, 8 ignored; e2e_docker 29 passed**; frontend **58 files / 1014 tests passed**, `svelte-check` 0/0. New tests cover shell allowlists/host validation, a real PTY roundtrip (computed output + exit), the manager invalid-shell Error session, and the TIL form payload. No packaged desktop acceptance was run. See `docs/TIL_LOCAL_TERMINAL_PROGRESS.md`.
 
 ## Quality gates
 

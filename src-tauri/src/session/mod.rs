@@ -15,6 +15,7 @@ pub(crate) mod sftp_atomic_runtime;
 pub(crate) mod sftp_text_revision;
 pub(crate) mod socks5;
 pub(crate) mod socks5_io;
+pub mod til;
 pub mod tools;
 pub mod transport;
 
@@ -37,6 +38,7 @@ pub use pty::{
 };
 pub use serial::{SerialSessionHandle, SERIAL_INPUT_QUEUE_LIMIT, SERIAL_MAX_INPUT_BYTES};
 pub use sftp::{SftpEntry, SftpManager};
+pub use til::{TilSessionHandle, TIL_INPUT_QUEUE_LIMIT, TIL_MAX_INPUT_BYTES};
 pub use transport::{
     ConnectionAttemptOutcome, SshTransportHandler, TransportConfig, TransportError,
 };
