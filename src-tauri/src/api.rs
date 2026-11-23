@@ -2364,7 +2364,12 @@ pub async fn save_host_impl(
             .lock()
             .map_err(|_| "internal_concurrency_error".to_string())?;
         match store.get_host(&host.id) {
-            Some(existing) => existing.host != host.host || existing.port != host.port,
+            Some(existing) => {
+                existing.host != host.host
+                    || existing.port != host.port
+                    || existing.protocol != host.protocol
+                    || existing.serial_baud_rate != host.serial_baud_rate
+            }
             None => false,
         }
     };
@@ -3640,6 +3645,7 @@ pub fn qualify_and_record_recent_connection(
                 && current.username == originating_host.username
                 && current.auth_method == originating_host.auth_method
                 && current.key_path == originating_host.key_path
+                && current.serial_baud_rate == originating_host.serial_baud_rate
                 && current.is_demo == originating_host.is_demo
                 && current.updated_at_utc == originating_host.updated_at_utc
         });
@@ -3701,6 +3707,9 @@ fn validate_connection_auth_policy(
 ) -> Result<(), String> {
     if !is_isolated_trial {
         return Ok(());
+    }
+    if target.protocol == crate::hosts::model::HostProtocol::Serial {
+        return Err("隔离试用模式下禁用本机串口设备访问".to_string());
     }
     if target.auth_method == crate::hosts::model::AuthMethod::Agent {
         return Err(
@@ -3783,10 +3792,24 @@ pub async fn connect_session_impl(
     )?;
 
     let now = chrono::Utc::now().timestamp();
-    let (session, is_new_successful_connection) = state
-        .sessions
-        .connect_host_detailed_via(&host, jump.as_ref(), now)
-        .await;
+    let (session, is_new_successful_connection) =
+        if host.protocol == crate::hosts::model::HostProtocol::Serial {
+            if jump.is_some() {
+                return Err("串口连接不支持跳板机".to_string());
+            }
+            if host.is_demo {
+                return Err("演示主机不支持串口连接".to_string());
+            }
+            state
+                .sessions
+                .connect_serial_host_detailed(&host, host.serial_baud_rate, now)
+                .await
+        } else {
+            state
+                .sessions
+                .connect_host_detailed_via(&host, jump.as_ref(), now)
+                .await
+        };
 
     let completed_at_utc = chrono::Utc::now().timestamp();
     qualify_and_record_recent_connection(
@@ -6935,6 +6958,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: prod.name.clone(),
             os: "Linux".to_string(),
@@ -7111,6 +7135,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -7219,6 +7244,7 @@ mod tests {
                     protocol: crate::hosts::model::HostProtocol::Ssh,
                     username: "ops".to_string(),
                     auth_method: crate::hosts::model::AuthMethod::Password,
+                    serial_baud_rate: 115_200,
                     key_path: None,
                     group: "".to_string(),
                     os: "Linux".to_string(),
@@ -7305,6 +7331,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -7375,6 +7402,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "生产环境".to_string(),
             os: "Linux".to_string(),
@@ -7492,6 +7520,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -7559,6 +7588,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -7729,6 +7759,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -7975,6 +8006,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "root".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -8119,6 +8151,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -8201,6 +8234,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -8298,6 +8332,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -8465,6 +8500,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -8649,6 +8685,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -8810,6 +8847,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -8968,6 +9006,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -9069,6 +9108,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -9168,6 +9208,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Production".to_string(),
             os: "Linux".to_string(),
@@ -9240,6 +9281,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -9315,6 +9357,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -9406,6 +9449,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -9499,6 +9543,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -9590,6 +9635,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -9830,6 +9876,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -10053,6 +10100,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -10229,6 +10277,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -10310,6 +10359,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -10487,6 +10537,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -10777,6 +10828,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -10832,6 +10884,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -10941,6 +10994,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -11185,6 +11239,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "root".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Production".to_string(),
             os: "Linux".to_string(),
@@ -11256,6 +11311,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "root".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Demo".to_string(),
             os: "Linux".to_string(),
@@ -11339,6 +11395,7 @@ mod tests {
                 protocol: crate::hosts::model::HostProtocol::Ssh,
                 username: "root".to_string(),
                 auth_method: crate::hosts::model::AuthMethod::Password,
+                serial_baud_rate: 115_200,
                 key_path: None,
                 group: "Group".to_string(),
                 os: "Linux".to_string(),
@@ -11427,6 +11484,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "root".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Group".to_string(),
             os: "Linux".to_string(),
@@ -11494,6 +11552,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "root".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Group".to_string(),
             os: "Linux".to_string(),
@@ -11582,6 +11641,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -11677,6 +11737,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -11790,6 +11851,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -11902,6 +11964,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -11990,6 +12053,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -12642,6 +12706,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "demo".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Demo".to_string(),
             os: "Linux".to_string(),
@@ -12684,6 +12749,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "root".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -13068,6 +13134,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Production".to_string(),
             os: "Linux".to_string(),
@@ -14434,6 +14501,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "root".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Default".to_string(),
             os: "Linux".to_string(),
@@ -14780,6 +14848,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "生产".to_string(),
             os: "Linux".to_string(),
@@ -14843,6 +14912,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Group".to_string(),
             os: "Linux".to_string(),
@@ -14899,6 +14969,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -14942,6 +15013,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -14990,6 +15062,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "生产".to_string(),
             os: "Ubuntu".to_string(),
@@ -15050,6 +15123,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -15137,6 +15211,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -15207,6 +15282,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -15357,6 +15433,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -15568,6 +15645,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "tester".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -15644,6 +15722,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -15727,6 +15806,7 @@ mod tests {
                         protocol: HostProtocol::Ssh,
                         username: "tester".to_string(),
                         auth_method: AuthMethod::Password,
+                        serial_baud_rate: 115_200,
                         key_path: None,
                         group: "ChildGroup".to_string(),
                         os: "Linux".to_string(),
@@ -15778,6 +15858,7 @@ mod tests {
                         protocol: HostProtocol::Ssh,
                         username: "tester".to_string(),
                         auth_method: AuthMethod::Password,
+                        serial_baud_rate: 115_200,
                         key_path: None,
                         group: "ChildGroup".to_string(),
                         os: "Linux".to_string(),
@@ -15830,6 +15911,7 @@ mod tests {
                         protocol: HostProtocol::Ssh,
                         username: "tester".to_string(),
                         auth_method: AuthMethod::Password,
+                        serial_baud_rate: 115_200,
                         key_path: None,
                         group: "ChildGroup".to_string(),
                         os: "Linux".to_string(),
@@ -16018,6 +16100,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "testuser".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -16100,6 +16183,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "targetuser".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -16119,6 +16203,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "jumpuser".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -16199,6 +16284,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "user".to_string(),
             auth_method: auth,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -16314,6 +16400,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "testuser".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -16372,6 +16459,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "testuser".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),

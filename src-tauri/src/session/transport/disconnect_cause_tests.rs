@@ -478,6 +478,7 @@ async fn test_disconnect_cause_manager_generation_retention_and_stale_rejection(
         protocol: HostProtocol::Ssh,
         username: "test-user".into(),
         auth_method: AuthMethod::Password,
+        serial_baud_rate: 115_200,
         key_path: None,
         group: "".into(),
         os: "Linux".into(),

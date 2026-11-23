@@ -384,6 +384,7 @@ where
             protocol: HostProtocol::Ssh,
             username: config.user.clone(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "docker-e2e".to_string(),
             os: "Linux".to_string(),

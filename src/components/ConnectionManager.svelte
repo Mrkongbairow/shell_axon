@@ -145,6 +145,18 @@
   let formHost = $state('');
   let formPort = $state(22);
   let formProtocol = $state<HostProtocol>('SSH');
+  let formSerialBaudRate = $state(115200);
+  const SERIAL_BAUD_RATES = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400];
+  const SERIAL_DEVICE_PATTERN = /^(\\\\.\\COM([1-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-6])|COM([1-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-6])|\/dev\/(tty(S|USB|ACM|AMA)[A-Za-z0-9._-]+|serial\/by-(id|path)\/[A-Za-z0-9._:+-]+))$/i;
+
+  function handleProtocolFieldChange(event: Event) {
+    const next = (event.target as HTMLSelectElement).value as HostProtocol;
+    if (next === 'Serial' || next === 'TIL') {
+      formPort = 0;
+    } else if (formPort === 0) {
+      formPort = next === 'RDP' ? 3389 : 22;
+    }
+  }
   let formUsername = $state('ops');
   let formAuthMethod = $state<AuthMethod>('key_file');
   let formGroup = $state('生产环境');
@@ -986,6 +998,7 @@
     formHost = '';
     formPort = 22;
     formProtocol = 'SSH';
+    formSerialBaudRate = 115200;
     formUsername = 'ops';
     formAuthMethod = 'key_file';
     formGroup = groups().find((group) => group !== '未分组') ?? '未分组';
@@ -1020,6 +1033,7 @@
     formHost = host.host;
     formPort = host.port;
     formProtocol = host.protocol;
+    formSerialBaudRate = host.serialBaudRate ?? 115200;
     formUsername = host.username ?? 'ops';
     formAuthMethod = host.authMethod ?? 'key_file';
     formGroup = host.group;
@@ -1083,7 +1097,19 @@
       return;
     }
 
-    if (formProtocol !== 'TIL' && (formPort < 1 || formPort > 65535)) {
+    if (formProtocol === 'Serial') {
+      if (!SERIAL_DEVICE_PATTERN.test(host)) {
+        formError = '串口设备必须为 COM1..COM256 或 /dev/tty* / /dev/serial/* 下的设备';
+        return;
+      }
+      if (!SERIAL_BAUD_RATES.includes(formSerialBaudRate)) {
+        formError = '请选择受支持的串口波特率';
+        return;
+      }
+    } else if (
+      formProtocol !== 'TIL' &&
+      (formPort < 1 || formPort > 65535)
+    ) {
       formError = '端口号必须在 1~65535 之间';
       return;
     }
@@ -1132,8 +1158,10 @@
     // Synchronously capture complete snapshot of form fields before any async operations
     const snapName = name;
     const snapHost = host;
-    const snapPort = Number(formPort);
     const snapProtocol = formProtocol;
+    const snapPort =
+      snapProtocol === 'Serial' || snapProtocol === 'TIL' ? 0 : Number(formPort);
+    const snapSerialBaudRate = formSerialBaudRate;
     const snapUsername = username;
     const snapAuthMethod = formAuthMethod;
     const snapKeyPath = (snapAuthMethod === 'key_file' && formKeyPath.trim()) ? formKeyPath.trim() : '';
@@ -1166,6 +1194,7 @@
           username: snapUsername,
           authMethod: snapAuthMethod,
           keyPath: snapKeyPath || undefined,
+          serialBaudRate: snapSerialBaudRate,
           isDemo: snapIsDemo,
           group: snapGroup,
           notes: snapNotes,
@@ -1846,7 +1875,7 @@
                   <span class="mode-text">当前主机处于本地演示模拟模式，不会连接真实服务器。</span>
                 </div>
               {/if}
-              {#if formProtocol !== 'SSH'}
+              {#if formProtocol === 'RDP' || formProtocol === 'TIL'}
                 <div class="mode-summary-item unsupported-protocol" data-testid="form-mode-protocol-warning">
                   <span class="mode-badge unsupported">{formProtocol} 协议</span>
                   <span class="mode-text">当前构建尚未接入 {formProtocol} 协议，无法发起真实网络连接（保留原有配置）。</span>
@@ -1869,31 +1898,43 @@
 
           <div class="form-grid-2">
             <div class="form-row">
-              <label for="f-host">主机地址 (IP 或域名) *</label>
+              <label for="f-host">{formProtocol === 'Serial' ? '串口设备 *' : '主机地址 (IP 或域名) *'}</label>
               <input
                 id="f-host"
                 type="text"
                 bind:value={formHost}
-                placeholder="例如: 10.0.1.12"
+                placeholder={formProtocol === 'Serial' ? '例如: COM3 或 /dev/ttyUSB0' : '例如: 10.0.1.12'}
                 required
                 data-testid="input-host-address"
               />
             </div>
 
-            <div class="form-row">
-              <label for="f-port">端口 *</label>
-              <input
-                id="f-port"
-                type="number"
-                bind:value={formPort}
-                min="1"
-                max="65535"
-                required
-                data-testid="input-host-port"
-              />
-            </div>
+            {#if formProtocol === 'Serial'}
+              <div class="form-row">
+                <label for="f-serial-baud">波特率 *</label>
+                <select id="f-serial-baud" bind:value={formSerialBaudRate} data-testid="select-serial-baud">
+                  {#each SERIAL_BAUD_RATES as rate}
+                    <option value={rate}>{rate} · 8N1 · 无流控</option>
+                  {/each}
+                </select>
+              </div>
+            {:else if formProtocol !== 'TIL'}
+              <div class="form-row">
+                <label for="f-port">端口 *</label>
+                <input
+                  id="f-port"
+                  type="number"
+                  bind:value={formPort}
+                  min="1"
+                  max="65535"
+                  required
+                  data-testid="input-host-port"
+                />
+              </div>
+            {/if}
           </div>
 
+          {#if formProtocol === 'SSH'}
           <div class="form-row">
             <label for="f-jump">SSH 跳板机</label>
             <select
@@ -1997,6 +2038,7 @@
               </label>
             </div>
           </div>
+          {/if}
 
           {#if formProtocol === 'SSH' && !formIsDemo}
             <div class="credential-section">
@@ -2283,13 +2325,16 @@
                   record stays editable and visibly flagged rather than silently
                   rewritten to SSH.
                 -->
-                <select id="f-proto" bind:value={formProtocol} data-testid="select-host-protocol">
+                <select
+                  id="f-proto"
+                  bind:value={formProtocol}
+                  onchange={handleProtocolFieldChange}
+                  data-testid="select-host-protocol"
+                >
                   <option value="SSH">SSH</option>
+                  <option value="Serial">Serial（串口控制台）</option>
                   {#if formProtocol === 'RDP'}
                     <option value="RDP">RDP（尚未接入，仅用于保留此现有配置）</option>
-                  {/if}
-                  {#if formProtocol === 'Serial'}
-                    <option value="Serial">Serial（尚未接入，仅用于保留此现有配置）</option>
                   {/if}
                   {#if formProtocol === 'TIL'}
                     <option value="TIL">TIL 本地终端（尚未接入，仅用于保留此现有配置）</option>

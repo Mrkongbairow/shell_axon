@@ -819,6 +819,7 @@ export async function listHosts(): Promise<HostItem[]> {
       username: h.username,
       authMethod: h.authMethod ?? h.auth_method,
       keyPath: h.keyPath ?? h.key_path ?? null,
+      serialBaudRate: h.serialBaudRate ?? h.serial_baud_rate ?? 115200,
       isDemo: Boolean(h.isDemo ?? h.is_demo),
       notes: h.notes,
     }));
@@ -892,7 +893,7 @@ export async function saveHost(
   host: Partial<HostItem> & { name: string; host: string }
 ): Promise<HostSaveOutcome> {
   const protocol = host.protocol ?? 'SSH';
-  const port = host.port ?? (protocol === 'TIL' ? 0 : 22);
+  const port = protocol === 'TIL' || protocol === 'Serial' ? 0 : (host.port ?? 22);
 
   if (isTauriEnvironment()) {
     const { invoke } = await import('@tauri-apps/api/core');
@@ -906,6 +907,7 @@ export async function saveHost(
         username: host.username ?? 'root',
         auth_method: host.authMethod ?? 'key_file',
         key_path: host.keyPath ?? null,
+        serial_baud_rate: host.serialBaudRate ?? 115200,
         is_demo: Boolean(host.isDemo),
         group: host.group ?? '未分组',
         os: host.os ?? 'Linux',
@@ -933,6 +935,7 @@ export async function saveHost(
         username: saved.username,
         authMethod: saved.authMethod ?? saved.auth_method,
         keyPath: saved.keyPath ?? saved.key_path ?? null,
+        serialBaudRate: saved.serialBaudRate ?? saved.serial_baud_rate ?? 115200,
         isDemo: Boolean(saved.isDemo ?? saved.is_demo),
         notes: saved.notes,
       },
@@ -957,6 +960,7 @@ export async function saveHost(
     username: host.username ?? 'root',
     authMethod: host.authMethod ?? 'key_file',
     keyPath: host.keyPath ?? null,
+    serialBaudRate: host.serialBaudRate ?? 115200,
     isDemo: Boolean(host.isDemo),
     notes: host.notes ?? '',
   };

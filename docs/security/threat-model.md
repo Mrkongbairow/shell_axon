@@ -73,7 +73,7 @@ execution primitives. Protected assets:
   - Bounded file size, line count and record count
 ───────────────────────────────── [ Boundary 7: Execution Boundary ]
 [ Operating System & Remote Target ]
-  - PTY channels; SFTP subsystem; local/dynamic/remote port forwards; gated remote exec
+  - PTY channels; SFTP subsystem; local/dynamic/remote port forwards; local serial console; gated remote exec
 ```
 
 ---

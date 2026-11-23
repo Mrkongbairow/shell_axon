@@ -113,6 +113,8 @@ pub struct SessionManager {
     session_cancel_tokens: Arc<std::sync::RwLock<HashMap<String, Arc<AtomicBool>>>>,
     session_generations: Arc<std::sync::RwLock<HashMap<String, u64>>>,
     pty_actors: Arc<std::sync::RwLock<HashMap<String, PtySessionHandle>>>,
+    serial_actors:
+        Arc<std::sync::RwLock<HashMap<String, crate::session::serial::SerialSessionHandle>>>,
     event_sink: Arc<std::sync::RwLock<Arc<dyn TerminalEventSink>>>,
     transport: Arc<SshTransportHandler>,
     known_hosts: KnownHostsStore,
@@ -144,6 +146,7 @@ impl Default for SessionManager {
             session_cancel_tokens: Arc::new(std::sync::RwLock::new(HashMap::new())),
             session_generations: Arc::new(std::sync::RwLock::new(HashMap::new())),
             pty_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            serial_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             event_sink: Arc::new(std::sync::RwLock::new(Arc::new(InMemoryEventSink::new()))),
             transport,
             known_hosts,
@@ -188,6 +191,7 @@ impl SessionManager {
             session_cancel_tokens: Arc::new(std::sync::RwLock::new(HashMap::new())),
             session_generations: Arc::new(std::sync::RwLock::new(HashMap::new())),
             pty_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            serial_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             event_sink: Arc::new(std::sync::RwLock::new(Arc::new(InMemoryEventSink::new()))),
             transport,
             known_hosts,
@@ -1517,6 +1521,238 @@ impl SessionManager {
         info
     }
 
+    /// Connects a serial host by opening its configured device.
+    ///
+    /// Serial has no network handshake: a successful native open *is* the
+    /// connection. Session id, generation, cancellation, and lifecycle events
+    /// follow the same bookkeeping as SSH sessions so the terminal UI can treat
+    /// them identically.
+    pub async fn connect_serial_host_detailed(
+        &self,
+        host: &HostProfile,
+        baud_rate: u32,
+        now_utc: i64,
+    ) -> (SessionInfo, bool) {
+        let (session_id, is_reconnect) = {
+            let mut sessions = self.sessions.write().expect("lock sessions");
+            if let Some(existing) = sessions.values_mut().find(|s| s.info.host_id == host.id) {
+                if existing.info.status == SessionStatus::Connected {
+                    existing.info.last_activity_utc = now_utc;
+                    return (existing.info.clone(), false);
+                }
+                (existing.info.session_id.clone(), true)
+            } else {
+                (format!("sess-{}", uuid::Uuid::new_v4()), false)
+            }
+        };
+
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        let generation = {
+            let mut gens = self.session_generations.write().expect("lock generations");
+            let next_gen = gens.get(&session_id).copied().unwrap_or(0) + 1;
+            gens.insert(session_id.clone(), next_gen);
+            next_gen
+        };
+
+        {
+            let mut tokens = self
+                .session_cancel_tokens
+                .write()
+                .expect("lock cancel tokens");
+            if let Some(old_token) = tokens.insert(session_id.clone(), cancel_token.clone()) {
+                old_token.store(true, Ordering::SeqCst);
+            }
+        }
+
+        self.invalidate_prior_challenges(&host.id, &session_id);
+
+        let sink = self.event_sink();
+        let manager = self.clone();
+        let actor_result = crate::session::serial::open_serial_session(
+            crate::session::serial::SerialSessionConfig {
+                session_id: session_id.clone(),
+                generation,
+                device: host.host.clone(),
+                baud_rate,
+                cancel_token,
+                sink: sink.clone(),
+                ring: self.pty_output.clone(),
+            },
+            move |sid, gen, reason| manager.handle_serial_actor_closed(sid, gen, reason),
+        );
+
+        let initial_lines = vec![
+            TerminalLine {
+                line_type: TerminalLineType::System,
+                content: format!(
+                    "已打开串口 {} @ {} baud (8N1, 无流控)",
+                    host.host, baud_rate
+                ),
+                timestamp_utc: now_utc,
+            },
+            TerminalLine {
+                line_type: TerminalLineType::System,
+                content: format!("主机: {} · 协议: Serial", host.name),
+                timestamp_utc: now_utc,
+            },
+        ];
+
+        match actor_result {
+            Ok(actor) => {
+                self.serial_actors
+                    .write()
+                    .expect("lock serial_actors")
+                    .insert(session_id.clone(), actor);
+
+                let info = SessionInfo {
+                    session_id: session_id.clone(),
+                    host_id: host.id.clone(),
+                    host_name: host.name.clone(),
+                    status: SessionStatus::Connected,
+                    connected_at_utc: Some(now_utc),
+                    last_activity_utc: now_utc,
+                    error_message: None,
+                    is_demo: false,
+                    pending_host_key_challenge: None,
+                    generation,
+                };
+
+                {
+                    let mut sessions = self.sessions.write().expect("lock sessions");
+                    if is_reconnect {
+                        if let Some(session) = sessions.get_mut(&session_id) {
+                            session.info = info.clone();
+                            session.lines.extend(initial_lines);
+                            if session.lines.len() > MAX_TERMINAL_BUFFER_LINES {
+                                let drain_count = session.lines.len() - MAX_TERMINAL_BUFFER_LINES;
+                                session.lines.drain(0..drain_count);
+                            }
+                        }
+                    } else {
+                        sessions.insert(
+                            session_id.clone(),
+                            TerminalSessionState {
+                                info: info.clone(),
+                                lines: initial_lines,
+                                host_name: host.name.clone(),
+                                username: host.username.clone(),
+                                cols: 80,
+                                rows: 24,
+                            },
+                        );
+                    }
+                }
+
+                let _ = sink.emit_state(&TerminalStateEvent {
+                    session_id,
+                    generation,
+                    sequence: 0,
+                    state: TerminalLifecycleState::Connected,
+                    exit_status: None,
+                    error_message: None,
+                    timestamp_utc: now_utc,
+                });
+
+                (info, true)
+            }
+            Err(error) => {
+                let message = crate::security::redaction::sanitize_error_message(&error);
+                let info = SessionInfo {
+                    session_id: session_id.clone(),
+                    host_id: host.id.clone(),
+                    host_name: host.name.clone(),
+                    status: SessionStatus::Error,
+                    connected_at_utc: None,
+                    last_activity_utc: now_utc,
+                    error_message: Some(message.clone()),
+                    is_demo: false,
+                    pending_host_key_challenge: None,
+                    generation,
+                };
+
+                {
+                    let mut sessions = self.sessions.write().expect("lock sessions");
+                    let lines = vec![TerminalLine {
+                        line_type: TerminalLineType::Error,
+                        content: message.clone(),
+                        timestamp_utc: now_utc,
+                    }];
+                    if let Some(session) = sessions.get_mut(&session_id) {
+                        session.info = info.clone();
+                        session.lines.extend(lines);
+                    } else {
+                        sessions.insert(
+                            session_id.clone(),
+                            TerminalSessionState {
+                                info: info.clone(),
+                                lines,
+                                host_name: host.name.clone(),
+                                username: host.username.clone(),
+                                cols: 80,
+                                rows: 24,
+                            },
+                        );
+                    }
+                }
+
+                let _ = sink.emit_state(&TerminalStateEvent {
+                    session_id,
+                    generation,
+                    sequence: 0,
+                    state: TerminalLifecycleState::Error,
+                    exit_status: None,
+                    error_message: Some(message),
+                    timestamp_utc: now_utc,
+                });
+
+                (info, false)
+            }
+        }
+    }
+
+    /// Marks a serial session closed after its actor exits.
+    ///
+    /// The reader thread emits the terminal Error event before calling this;
+    /// here we advance the generation, drop the actor handle, and record the
+    /// failure so a later reconnect cannot inherit the dead generation.
+    pub(crate) fn handle_serial_actor_closed(
+        &self,
+        session_id: &str,
+        generation: u64,
+        error: Option<&str>,
+    ) {
+        let mut sessions = match self.sessions.write() {
+            Ok(sessions) => sessions,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut generations = match self.session_generations.write() {
+            Ok(generations) => generations,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        if generations.get(session_id).copied() != Some(generation) {
+            return;
+        }
+
+        let next_generation = generation + 1;
+        generations.insert(session_id.to_string(), next_generation);
+        if let Ok(mut actors) = self.serial_actors.write() {
+            actors.remove(session_id);
+        }
+        if let Some(session) = sessions.get_mut(session_id) {
+            session.info.status = SessionStatus::Disconnected;
+            session.info.generation = next_generation;
+            if let Some(error) = error {
+                session.info.error_message = Some(error.to_string());
+                session.lines.push(TerminalLine {
+                    line_type: TerminalLineType::Error,
+                    content: error.to_string(),
+                    timestamp_utc: chrono::Utc::now().timestamp(),
+                });
+            }
+        }
+    }
+
     pub async fn disconnect_session(&self, session_id: &str, now_utc: i64) -> Result<bool, String> {
         #[cfg(test)]
         self.test_hooks.on_disconnect_attempt.call();
@@ -1555,6 +1791,14 @@ impl SessionManager {
             actors.remove(session_id)
         };
         if let Some(actor) = actor_opt {
+            let _ = actor.close();
+        }
+        let serial_actor = self
+            .serial_actors
+            .write()
+            .ok()
+            .and_then(|mut actors| actors.remove(session_id));
+        if let Some(actor) = serial_actor {
             let _ = actor.close();
         }
 
@@ -1723,6 +1967,14 @@ impl SessionManager {
             actors.remove(session_id)
         };
         if let Some(actor) = actor_opt {
+            let _ = actor.close();
+        }
+        let serial_actor = self
+            .serial_actors
+            .write()
+            .ok()
+            .and_then(|mut actors| actors.remove(session_id));
+        if let Some(actor) = serial_actor {
             let _ = actor.close();
         }
 
@@ -2025,6 +2277,25 @@ impl SessionManager {
                 .ok_or_else(|| "未找到指定会话".to_string())?;
             session.info.is_demo
         };
+
+        let serial_actor = self
+            .serial_actors
+            .read()
+            .ok()
+            .and_then(|actors| actors.get(session_id).cloned());
+        if let Some(actor) = serial_actor {
+            actor.send_input(raw_input.as_bytes().to_vec())?;
+            if let Ok(mut sessions) = self.sessions.write() {
+                if let Some(session) = sessions.get_mut(session_id) {
+                    session.info.last_activity_utc = now_utc;
+                }
+            }
+            return Ok(TerminalOutputChunk {
+                session_id: session_id.to_string(),
+                lines: Vec::new(),
+                active_prompt: String::new(),
+            });
+        }
 
         if !is_demo {
             // Production path: send raw bytes to dedicated SSH PTY actor
@@ -2488,6 +2759,50 @@ mod tests {
         assert_eq!(sessions[0].status, SessionStatus::Connected);
     }
 
+    /// A serial connect with an invalid device must create an honest Error
+    /// session, never a phantom connected terminal.
+    #[tokio::test]
+    async fn test_serial_invalid_device_records_error_session() {
+        let manager = SessionManager::default();
+        let host = HostProfile {
+            id: "serial-invalid".to_string(),
+            name: "serial-invalid".to_string(),
+            host: "/etc/passwd".to_string(),
+            port: 0,
+            protocol: HostProtocol::Serial,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Password,
+            key_path: None,
+            group: "test".to_string(),
+            os: "Serial".to_string(),
+            notes: String::new(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 0,
+            serial_baud_rate: 115_200,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        let (info, is_new) = manager
+            .connect_serial_host_detailed(&host, 115_200, 1_700_000_000)
+            .await;
+
+        assert!(!is_new);
+        assert_eq!(info.status, SessionStatus::Error);
+        assert!(
+            info.error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("串口设备"),
+            "unexpected error: {:?}",
+            info.error_message
+        );
+        let sessions = manager.list_sessions();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].status, SessionStatus::Error);
+    }
+
     #[test]
     fn test_sanitize_terminal_output() {
         let malicious = "\x1b[31mRedText\x1b[0m\x1b[2J\x1b[HHello\x00World\nNew line\r";
@@ -2509,6 +2824,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "生产".to_string(),
             os: "Ubuntu".to_string(),
@@ -2545,6 +2861,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "测试".to_string(),
             os: "Linux".to_string(),
@@ -2619,6 +2936,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "opsuser".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Real".to_string(),
             os: "Linux".to_string(),
@@ -2736,6 +3054,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "user_a".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "G1".to_string(),
             os: "Linux".to_string(),
@@ -2755,6 +3074,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "user_b".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "G2".to_string(),
             os: "Linux".to_string(),
@@ -2842,6 +3162,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -3318,6 +3639,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "tester".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -3501,6 +3823,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -3520,6 +3843,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -3752,6 +4076,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "root".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),

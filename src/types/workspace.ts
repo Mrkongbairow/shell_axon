@@ -17,6 +17,8 @@ export interface HostItem {
   username?: string;
   authMethod?: AuthMethod;
   keyPath?: string | null;
+  /** Serial console baud rate; ignored for non-Serial protocols. */
+  serialBaudRate?: number;
   isDemo?: boolean;
   notes?: string;
   lastConnectedAtUtc?: number | null;

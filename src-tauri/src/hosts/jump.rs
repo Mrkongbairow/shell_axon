@@ -132,6 +132,7 @@ mod tests {
             protocol,
             username: "root".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "未分组".to_string(),
             os: "Linux".to_string(),

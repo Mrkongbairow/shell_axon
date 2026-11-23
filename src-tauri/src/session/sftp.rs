@@ -4558,6 +4558,7 @@ mod native_revision_tests {
                     protocol: crate::hosts::model::HostProtocol::Ssh,
                     username: "fixture".into(),
                     auth_method: crate::hosts::model::AuthMethod::Password,
+                    serial_baud_rate: 115_200,
                     key_path: None,
                     group: String::new(),
                     os: "Linux".into(),

@@ -492,10 +492,67 @@ describe('ConnectionManager Host Lifecycle & Form Validation', () => {
     ) as HTMLSelectElement;
     expect(protoSelect).not.toBeNull();
 
-    // Unimplemented protocols are hidden rather than shown as permanently disabled
-    // entries, which would only invite the question of why they are listed.
+    // Only implemented protocols are offered; legacy RDP/TIL records remain visible
+    // when editing that specific record.
     const values = Array.from(protoSelect.options).map((o) => o.value);
-    expect(values).toEqual(['SSH']);
+    expect(values).toEqual(['SSH', 'Serial']);
+
+    unmount(component);
+  });
+
+  it('serial host form uses a device path and baud rate and hides SSH-only fields', async () => {
+    const onSaveHost = vi.fn();
+    const component = mount(ConnectionManager, {
+      target,
+      props: { hosts: mockHosts, onSaveHost },
+    });
+    await flushUi();
+
+    (target.querySelector('[data-testid="btn-add-host"]') as HTMLButtonElement).click();
+    await flushUi();
+
+    const protoSelect = target.querySelector(
+      '[data-testid="select-host-protocol"]'
+    ) as HTMLSelectElement;
+    protoSelect.value = 'Serial';
+    protoSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    expect(target.textContent).toContain('串口设备');
+    expect(target.querySelector('[data-testid="input-host-port"]')).toBeNull();
+    expect(target.querySelector('[data-testid="input-host-username"]')).toBeNull();
+    expect(target.querySelector('[data-testid="select-jump-host"]')).toBeNull();
+
+    const baudSelect = target.querySelector(
+      '[data-testid="select-serial-baud"]'
+    ) as HTMLSelectElement;
+    expect(baudSelect).not.toBeNull();
+    baudSelect.value = '9600';
+    baudSelect.dispatchEvent(new Event('change', { bubbles: true }));
+
+    const nameInput = target.querySelector('[data-testid="input-host-name"]') as HTMLInputElement;
+    nameInput.value = 'console-1';
+    nameInput.dispatchEvent(new Event('input'));
+
+    const deviceInput = target.querySelector(
+      '[data-testid="input-host-address"]'
+    ) as HTMLInputElement;
+    deviceInput.value = 'COM3';
+    deviceInput.dispatchEvent(new Event('input'));
+
+    (target.querySelector('.modal-form') as HTMLFormElement).dispatchEvent(new Event('submit'));
+    await flushUi();
+
+    expect(onSaveHost).toHaveBeenCalledTimes(1);
+    expect(onSaveHost).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'console-1',
+        host: 'COM3',
+        port: 0,
+        protocol: 'Serial',
+        serialBaudRate: 9600,
+      })
+    );
 
     unmount(component);
   });

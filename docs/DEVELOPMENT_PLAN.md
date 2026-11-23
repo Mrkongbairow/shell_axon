@@ -30,8 +30,8 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
   - Strict context secret redactor and byte bounding (`redaction.rs`).
 
 - **Host & Profile Management (`src-tauri/src/hosts/`, `src/components/ConnectionManager.svelte`)**:
-  - Full CRUD operations for host profiles; real transport is currently SSH-only. RDP, Serial, and TIL fail closed until dedicated transports are implemented.
-  - Validation for port bounds (1..65535), hostnames, protocols, and groups.
+  - Full CRUD operations for host profiles; real transports are SSH and local Serial. RDP and TIL fail closed until dedicated transports are implemented.
+  - Validation for port bounds, hostnames, serial device paths/baud rates, protocols, and groups.
   - Live filtering by search keyword, favorite status, group categorization, and truthful "最近" (recent) connection history.
   - Truthful recent host history store (`recent_hosts.json` via `StorageManager`, bounded to `MAX_RECENT_HOSTS = 2000`) recording qualifying events exclusively upon genuine native successful connection (`status == Connected`), ordered chronologically most-recent-first across groups with deterministic tie-breaks, deduplicated by host ID, and pruned of deleted or unknown hosts.
   - Read-only IPC query command `list_recent_hosts` exposing recent connection history without mutation IPC, with rollback on persistence failure preserving active sessions.
@@ -118,7 +118,7 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
 - External AI provider connectivity requires outbound internet access and valid user API keys.
 - Hardware-backed FIDO2/TouchID presence confirmations for critical production mutation grants.
 - A disposable real-server end-to-end campaign and the final security scan are required before production-server approval.
-- RDP/Serial/TIL transports remain future work. Dynamic (D) SOCKS5 and remote (R) forwarding are implemented under their documented loopback-only, host-bound scopes.
+- RDP/TIL transports remain future work. Dynamic (D) SOCKS5 and remote (R) forwarding are implemented under their documented loopback-only, host-bound scopes; Serial is implemented as a local, explicitly opened console transport.
 
 ## Functional regression pass — 2026-10-09
 
@@ -702,6 +702,14 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
 - **Persistence & UI**: saved definitions/runtime DTOs accept `remote`; reservations are rejected; `SavedPortForwardPanel` adds the type, loopback warning, remote-port label, local-target field, and disables reservation. No new IPC command was introduced.
 - **Verification**: `cargo fmt --check` exit 0; `cargo clippy --all-targets --locked -- -D warnings` exit 0; `cargo test --locked` **801 lib passed, 8 ignored; e2e_docker 29 passed**, including a real in-process `tcpip_forward` → `forwarded-tcpip` → local-target byte test; frontend **58 files / 1012 tests passed**, `svelte-check` 0 errors/0 warnings.
 - **Boundaries**: no real OpenSSH campaign, no packaged installer, no wildcard bind/Unix-socket/port-0 remote forwarding, and no automatic re-establishment after reconnect. A malicious server that ignores the loopback bind remains a documented residual risk. See `docs/REMOTE_FORWARD_PROGRESS.md`.
+
+### Serial Console Transport (serial-console-20261123-01) — 2026-11-23
+
+- **Transport**: `session/serial.rs` opens one explicitly configured local device (8N1, no flow control) and runs a bounded reader/writer actor into the same terminal event and output-ring path as SSH PTY sessions.
+- **Security**: device paths are allowlisted (`COM1..COM256`, `/dev/tty*`, `/dev/serial/*`), arbitrary files/raw devices are rejected before open, the isolated trial profile disables hardware access, and serial sessions have no SSH/SFTP/forwarding authority.
+- **Model & UI**: `serial_baud_rate` is a defaulted host field; `ConnectionManager` offers Serial, swaps the port field for a baud selector, and hides jump/username/auth fields. Existing host records without the field load with 115200.
+- **Lifecycle**: open failure creates an honest Error session; input is capped at 4096 bytes/queue 64; device read/write failure emits an Error terminal state and advances the generation; disconnect/reconnect drops the actor and port.
+- **Verification**: `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings` exit 0; `cargo test --locked` **807 lib passed, 8 ignored; e2e_docker 29 passed**; frontend **58 files / 1013 tests passed**, `svelte-check` 0/0. New tests cover device allowlists, actor byte flow/failure, manager error session, and the Serial form payload. No physical serial hardware was available, so hardware acceptance remains pending. See `docs/SERIAL_TRANSPORT_PROGRESS.md`.
 
 ## Quality gates
 
