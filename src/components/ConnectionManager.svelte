@@ -181,6 +181,11 @@
       } else if (formPort === 0) {
         formPort = next === 'RDP' ? 3389 : 22;
       }
+      if (next === 'RDP') {
+        if (formPort === 22) formPort = 3389;
+        formAuthMethod = 'password';
+        formIsDemo = false;
+      }
     }
   }
   let formUsername = $state('ops');
@@ -1061,13 +1066,13 @@
     formProtocol = host.protocol;
     formSerialBaudRate = host.serialBaudRate ?? 115200;
     formUsername = host.username ?? 'ops';
-    formAuthMethod = host.authMethod ?? 'key_file';
+    formAuthMethod = host.protocol === 'RDP' ? 'password' : (host.authMethod ?? 'key_file');
+    formIsDemo = host.protocol === 'RDP' ? false : Boolean(host.isDemo);
     formGroup = host.group;
     jumpLinkExplicitlyChanged = false;
     jumpLinkLoadedForModal = jumpLinksLoaded || confirmedJumpHosts.has(host.id);
     formJumpHostId = jumpLinkLoadedForModal ? (jumpLinks[host.id] ?? '') : '';
     formNotes = host.notes ?? '';
-    formIsDemo = Boolean(host.isDemo);
     formKeyPath = host.keyPath ?? '';
     formPassword = '';
     formPrivateKey = '';
@@ -1148,6 +1153,21 @@
       return;
     }
 
+    if (formProtocol === 'RDP') {
+      if (!username) {
+        formError = 'RDP 用户名不能为空';
+        return;
+      }
+      if (formIsDemo) {
+        formError = 'RDP 不支持演示模拟模式';
+        return;
+      }
+      if (!formPassword && !credentialStatus?.hasPassword) {
+        formError = '请输入 RDP 登录密码';
+        return;
+      }
+    }
+
     if (formProtocol === 'SSH' && !formIsDemo && formAuthMethod === 'agent') {
       if (!isRealAgentSupported) {
         formError = agentUnavailableReason;
@@ -1191,7 +1211,7 @@
       snapProtocol === 'Serial' || snapProtocol === 'TIL' ? 0 : Number(formPort);
     const snapSerialBaudRate = formSerialBaudRate;
     const snapUsername = username;
-    const snapAuthMethod = formAuthMethod;
+    const snapAuthMethod = snapProtocol === 'RDP' ? 'password' : formAuthMethod;
     const snapKeyPath = (snapAuthMethod === 'key_file' && formKeyPath.trim()) ? formKeyPath.trim() : '';
     const snapIsDemo = formIsDemo;
     const snapGroup = formGroup.trim() || '未分组';
@@ -2023,19 +2043,22 @@
             {/if}
             <p class="group-note" id="f-jump-help" data-testid="jump-route-help">直连由本电脑直接访问；跳板机可继续设置上级跳板，形成最多 8 级 SSH 链。每一级都会独立校验主机密钥。首次使用请先单独连接每台跳板机并确认指纹。</p>
           </div>
+          {/if}
 
+          {#if formProtocol === 'SSH' || formProtocol === 'RDP'}
           <div class="form-row">
             <label for="f-user">登录用户名 *</label>
             <input
               id="f-user"
               type="text"
               bind:value={formUsername}
-              placeholder="ops"
+              placeholder={formProtocol === 'RDP' ? 'CORP\\alice 或 alice' : 'ops'}
               autocomplete="username"
               data-testid="input-host-username"
             />
           </div>
 
+          {#if formProtocol === 'SSH'}
           <div class="form-row">
             <span class="field-label" id="auth-method-label">认证方式</span>
             <div class="auth-method-selector" role="radiogroup" aria-labelledby="auth-method-label" data-testid="auth-method-selector">
@@ -2078,8 +2101,18 @@
             </div>
           </div>
           {/if}
+          {/if}
 
-          {#if formProtocol === 'SSH' && !formIsDemo}
+          {#if formProtocol === 'RDP'}
+            <div class="section-title">
+              <span>RDP 远程桌面</span>
+            </div>
+            <p class="group-note" data-testid="rdp-auth-note">
+              使用密码 + NLA (CredSSP) 认证。首次连接会显示服务器证书 SHA-256 指纹，确认后才发送密码；证书变更会失败关闭。
+            </p>
+          {/if}
+
+          {#if (formProtocol === 'SSH' || formProtocol === 'RDP') && !formIsDemo}
             <div class="credential-section">
               {#if formAuthMethod === 'agent'}
                 <div class="section-title">
@@ -2355,14 +2388,9 @@
               <div class="form-row">
                 <label for="f-proto">连接协议</label>
                 <!--
-                  Only implemented protocols are offered.
-
-                  Listing RDP/Serial/TIL as disabled entries still fills the form with
-                  options the user can never pick, which invites the question of why they
-                  are there at all. They are hidden instead — except when an existing
-                  record already uses one, in which case the option is rendered so that
-                  record stays editable and visibly flagged rather than silently
-                  rewritten to SSH.
+                  Only implemented protocols are offered. RDP uses a pinned
+                  certificate plus NLA and is rendered as a desktop, not a
+                  terminal; Serial and TIL are local transports.
                 -->
                 <select
                   id="f-proto"
@@ -2371,11 +2399,9 @@
                   data-testid="select-host-protocol"
                 >
                   <option value="SSH">SSH</option>
+                  <option value="RDP">RDP（远程桌面）</option>
                   <option value="Serial">Serial（串口控制台）</option>
                   <option value="TIL">TIL（本地终端）</option>
-                  {#if formProtocol === 'RDP'}
-                    <option value="RDP">RDP（尚未接入，仅用于保留此现有配置）</option>
-                  {/if}
                 </select>
               </div>
 
@@ -2392,8 +2418,15 @@
 
               <div class="form-row checkbox-row">
                 <label class="checkbox-label">
-                  <input type="checkbox" bind:checked={formIsDemo} data-testid="checkbox-is-demo" />
-                  <span class="checkbox-text">演示模拟模式 (Demo 隔离环境，不发起真实网络连接)</span>
+                  <input
+                    type="checkbox"
+                    bind:checked={formIsDemo}
+                    disabled={formProtocol === 'RDP'}
+                    data-testid="checkbox-is-demo"
+                  />
+                  <span class="checkbox-text">
+                    演示模拟模式 (Demo 隔离环境，不发起真实网络连接{formProtocol === 'RDP' ? '；RDP 不支持演示' : ''})
+                  </span>
                 </label>
               </div>
             </div>

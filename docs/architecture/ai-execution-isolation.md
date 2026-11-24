@@ -87,6 +87,9 @@ exists today:
 - **Remote (R) forwarding**: the SSH server listens on its loopback and calls back to a
   local `127.0.0.1` target; the bind address is fixed natively and the target is
   loopback-validated. See `docs/security/remote-forward-threat-design.md`.
+- **Restricted RDP viewer** (`src-tauri/src/session/rdp*.rs`): direct NLA-only desktop
+  over a pinned certificate. It has no `OperationProposal` path, no terminal text input,
+  and is excluded from AI log context; clipboard/audio/drive redirection is not attached.
 - **Host-key pinning** (`src-tauri/src/session/known_hosts.rs`): first trust is an explicit
   user act; a changed key is refused by default.
 - **Credential vaulting** (`src-tauri/src/settings/secrets.rs`): the OS credential store

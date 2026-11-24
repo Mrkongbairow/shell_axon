@@ -9,6 +9,8 @@
     fetchAiProviderModels,
     listKnownHosts,
     removeKnownHost,
+    listRdpCertificates,
+    removeRdpCertificate,
     exportConfiguration,
     importConfiguration,
     type KnownHostEntry,
@@ -22,7 +24,7 @@
     previewContextRedaction,
   } from '../services/tauriClient';
   import type { SecurityPolicySummary, RedactionResult } from '../types/security';
-  import type { AiProviderConfig, AppSettings, AuditEventItem, ProviderStatus } from '../types/workspace';
+  import type { AiProviderConfig, AppSettings, AuditEventItem, ProviderStatus, RdpCertificateEntry } from '../types/workspace';
   import type { AiConfigMutationEvent } from '../services/aiConfigSync';
   import LocalDataStatusPanel from './LocalDataStatusPanel.svelte';
 
@@ -784,6 +786,34 @@
     return new Date(seconds * 1000).toISOString().replace('T', ' ').slice(0, 19);
   }
 
+  /** Pinned RDP server certificates, loaded on demand. */
+  let rdpCertificates = $state<RdpCertificateEntry[]>([]);
+  let rdpCertificatesError = $state<string | null>(null);
+  let rdpCertificatesLoading = $state(false);
+
+  async function reloadRdpCertificates() {
+    rdpCertificatesLoading = true;
+    rdpCertificatesError = null;
+    try {
+      rdpCertificates = await listRdpCertificates();
+    } catch (err) {
+      rdpCertificates = [];
+      rdpCertificatesError = err instanceof Error ? err.message : String(err);
+    } finally {
+      rdpCertificatesLoading = false;
+    }
+  }
+
+  async function handleRemoveRdpCertificate(entry: RdpCertificateEntry) {
+    rdpCertificatesError = null;
+    try {
+      await removeRdpCertificate(entry.host, entry.port);
+      await reloadRdpCertificates();
+    } catch (err) {
+      rdpCertificatesError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   async function handleVerifyAudit() {
     void reloadKnownHosts();
     auditVerifyResult = await verifyAuditLog();
@@ -1499,6 +1529,66 @@
               </div>
             {:else if !knownHostsLoading && !knownHostsError}
               <div class="form-hint">尚未固定任何主机密钥，或尚未读取。</div>
+            {/if}
+
+            <!-- Pinned RDP certificates. The fingerprint is the server identity;
+                 a changed certificate fails closed until the old pin is removed. -->
+            <div class="section-header-row">
+              <div>
+                <h3 class="subsection-title">已固定的 RDP 服务器证书</h3>
+                <p class="section-intro">
+                  RDP 服务器证书的 SHA-256 指纹。证书变更会拒绝连接；删除固定项后，
+                  下一次连接需重新确认指纹，删除操作会经过原生对话框。
+                </p>
+              </div>
+              <button
+                class="btn-verify-audit"
+                onclick={reloadRdpCertificates}
+                data-testid="btn-reload-rdp-certificates"
+              >
+                {rdpCertificatesLoading ? '读取中…' : '读取 RDP 证书'}
+              </button>
+            </div>
+
+            {#if rdpCertificatesError}
+              <div class="form-error" role="alert" data-testid="rdp-certificates-error">{rdpCertificatesError}</div>
+            {/if}
+
+            {#if rdpCertificates.length > 0}
+              <div class="audit-table-wrap" data-testid="rdp-certificates-table">
+                <table class="audit-table">
+                  <thead>
+                    <tr>
+                      <th>端点</th>
+                      <th>主题</th>
+                      <th>指纹 (SHA-256)</th>
+                      <th>首次固定</th>
+                      <th>最近验证</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {#each rdpCertificates as entry (`${entry.host}:${entry.port}`)}
+                      <tr>
+                        <td class="mono">{entry.host}:{entry.port}</td>
+                        <td class="mono">{entry.subject ?? '—'}</td>
+                        <td class="mono fingerprint-cell">{entry.fingerprintSha256}</td>
+                        <td class="mono">{formatUtc(entry.firstSeenUtc)}</td>
+                        <td class="mono">{formatUtc(entry.lastVerifiedUtc)}</td>
+                        <td>
+                          <button
+                            class="action-link danger"
+                            onclick={() => handleRemoveRdpCertificate(entry)}
+                            data-testid={`btn-remove-rdp-certificate-${entry.host}-${entry.port}`}
+                          >删除固定</button>
+                        </td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            {:else if !rdpCertificatesLoading && !rdpCertificatesError}
+              <div class="form-hint">尚未固定任何 RDP 证书，或尚未读取。</div>
             {/if}
 
             <!-- Configuration export / import. The export never contains a

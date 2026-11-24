@@ -309,6 +309,27 @@ export interface KnownHostRecord {
   trustedAtUtc: number;
 }
 
+/** Pinned RDP server certificate (SHA-256 of the DER certificate). */
+export interface RdpCertificateEntry {
+  host: string;
+  port: number;
+  fingerprintSha256: string;
+  subject: string | null;
+  notAfterUtc: number | null;
+  firstSeenUtc: number;
+  lastVerifiedUtc: number;
+}
+
+export type RdpPointerButton = 'left' | 'middle' | 'right' | 'x1' | 'x2';
+
+/** Input events accepted by the native RDP session. */
+export type RdpInputEvent =
+  | { kind: 'key'; code: string; pressed: boolean }
+  | { kind: 'pointerMove'; x: number; y: number }
+  | { kind: 'pointerButton'; button: RdpPointerButton; pressed: boolean }
+  | { kind: 'wheel'; vertical: boolean; units: number };
+
+
 export interface HostKeyVerificationResult {
   status: 'trusted' | 'first_trust_required' | 'host_key_changed';
   host: string;

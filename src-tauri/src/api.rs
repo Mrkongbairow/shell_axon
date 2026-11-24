@@ -161,11 +161,14 @@ impl AppState {
             HostStore::new(Some(storage_mgr.clone()))
         };
 
-        let sessions = if demo_fixtures {
+        let mut sessions = if demo_fixtures {
             SessionManager::try_new_with_demo_fixtures(known_hosts, secret_store.clone())?
         } else {
             SessionManager::try_new_with_staging(known_hosts, secret_store.clone(), staging_base)?
         };
+        sessions.set_rdp_certificates(crate::session::rdp_cert::RdpCertificateStore::new(Some(
+            storage_mgr.clone(),
+        )));
 
         let assistant = if demo_fixtures {
             DiagnosticEngine::new_with_demo_fixtures(Some(storage_mgr.clone()))
@@ -3477,6 +3480,25 @@ impl crate::session::sftp::SftpEventSink for TauriEventSink {
     }
 }
 
+/// Pushes encoded RDP damage frames to the renderer as raw bytes.
+pub struct TauriRdpFrameSink {
+    channel: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
+}
+
+impl TauriRdpFrameSink {
+    pub fn new(channel: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>) -> Self {
+        Self { channel }
+    }
+}
+
+impl crate::session::rdp::RdpFrameSink for TauriRdpFrameSink {
+    fn send_frame(&self, frame: &[u8]) -> Result<(), String> {
+        self.channel
+            .send(tauri::ipc::InvokeResponseBody::Raw(frame.to_vec()))
+            .map_err(|e| format!("RDP 帧发送失败: {}", e))
+    }
+}
+
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JumpLinkEntry {
@@ -3550,6 +3572,30 @@ pub async fn connect_session(
     state.sessions.set_event_sink(sink.clone());
     state.sessions.sftp().set_event_sink(sink);
     connect_session_impl(&state, host_id).await
+}
+
+/// Connects an RDP host and streams its damage frames over `frame_channel`.
+#[tauri::command]
+pub async fn connect_rdp_session(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+    frame_channel: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
+    desktop_width: u16,
+    desktop_height: u16,
+) -> Result<SessionInfo, String> {
+    let sink = Arc::new(TauriEventSink::new(app));
+    state.sessions.set_event_sink(sink.clone());
+    state.sessions.sftp().set_event_sink(sink);
+    let frame_sink: Arc<dyn crate::session::rdp::RdpFrameSink> =
+        Arc::new(TauriRdpFrameSink::new(frame_channel));
+    connect_session_impl_with_rdp(
+        &state,
+        host_id,
+        Some(frame_sink),
+        Some((desktop_width, desktop_height)),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -3724,6 +3770,20 @@ pub async fn connect_session_impl(
     state: &AppState,
     host_id: String,
 ) -> Result<SessionInfo, String> {
+    connect_session_impl_with_rdp(state, host_id, None, None).await
+}
+
+/// Connects a host, supplying the RDP renderer when the protocol needs one.
+///
+/// Non-RDP callers keep using [`connect_session_impl`]; an RDP connection
+/// without a frame channel is rejected instead of silently opening a session
+/// nobody can see.
+pub async fn connect_session_impl_with_rdp(
+    state: &AppState,
+    host_id: String,
+    rdp_frame_sink: Option<Arc<dyn crate::session::rdp::RdpFrameSink>>,
+    rdp_desktop: Option<(u16, u16)>,
+) -> Result<SessionInfo, String> {
     // A host mid-deletion must not accept a new connection: the session would be
     // created for a configuration that is about to be removed.
     if let Ok(guard) = state.hosts_being_deleted.lock() {
@@ -3793,6 +3853,24 @@ pub async fn connect_session_impl(
                 return Err("演示主机不支持 TIL 本地终端".to_string());
             }
             state.sessions.connect_til_host_detailed(&host, now).await
+        } else if host.protocol == crate::hosts::model::HostProtocol::Rdp {
+            if !jump_chain.is_empty() {
+                return Err("RDP 连接不支持跳板机".to_string());
+            }
+            if host.is_demo {
+                return Err("演示主机不支持 RDP 连接".to_string());
+            }
+            let frame_sink = rdp_frame_sink.ok_or_else(|| "RDP 连接缺少帧渲染通道".to_string())?;
+            let (width, height) = rdp_desktop.unwrap_or((1280, 800));
+            let password = state
+                .secret_store()
+                .get_secret(&host_password_key(&host.id))?
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "RDP 需要为该主机保存密码后才能连接".to_string())?;
+            state
+                .sessions
+                .connect_rdp_host_detailed(&host, width, height, password, frame_sink, now)
+                .await
         } else {
             state
                 .sessions
@@ -4078,9 +4156,21 @@ pub async fn confirm_host_key_trust_impl(
             return Err("主机配置地址或端口在确认期间发生变更，指纹信任挑战已失效".to_string());
         }
 
-        state
-            .sessions
-            .revalidate_and_persist_challenge(cid, fresh_host_profile, now_after)?;
+        if challenge.key_type == crate::session::rdp::RDP_CERTIFICATE_KEY_TYPE {
+            if fresh_host_profile.protocol != crate::hosts::model::HostProtocol::Rdp {
+                state.sessions.cancel_challenge(cid);
+                return Err("RDP 证书挑战与主机协议不匹配".to_string());
+            }
+            state.sessions.revalidate_and_persist_rdp_challenge(
+                cid,
+                fresh_host_profile,
+                now_after,
+            )?;
+        } else {
+            state
+                .sessions
+                .revalidate_and_persist_challenge(cid, fresh_host_profile, now_after)?;
+        }
     }
 
     Ok(true)
@@ -4122,6 +4212,93 @@ pub fn resize_terminal(
     rows: u16,
 ) -> Result<(), String> {
     state.sessions.resize_terminal(&session_id, cols, rows)
+}
+
+// ---------------------------------------------------------------------------
+// RDP Commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn send_rdp_input(
+    state: State<'_, AppState>,
+    session_id: String,
+    generation: u64,
+    events: Vec<crate::session::rdp::RdpInputEventDto>,
+) -> Result<(), String> {
+    let now = chrono::Utc::now().timestamp();
+    state
+        .sessions
+        .send_rdp_input(&session_id, generation, events, now)
+}
+
+/// Lists every pinned RDP server certificate.
+#[tauri::command]
+pub fn list_rdp_certificates(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::session::rdp_cert::RdpCertificateEntry>, String> {
+    Ok(state.sessions.rdp_certificates().list())
+}
+
+/// Removes a pinned RDP certificate after native confirmation.
+#[tauri::command]
+pub async fn remove_rdp_certificate(
+    state: State<'_, AppState>,
+    host: String,
+    port: u16,
+) -> Result<bool, String> {
+    remove_rdp_certificate_impl(&state, host, port).await
+}
+
+pub async fn remove_rdp_certificate_impl(
+    state: &AppState,
+    host: String,
+    port: u16,
+) -> Result<bool, String> {
+    let trimmed_host = host.trim().to_lowercase();
+    if trimmed_host.is_empty() || trimmed_host.len() > 255 {
+        return Err("主机地址无效".to_string());
+    }
+    if port == 0 {
+        return Err("端口无效".to_string());
+    }
+    if trimmed_host
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("主机地址不能包含控制字符或空白".to_string());
+    }
+
+    let record = state
+        .sessions
+        .rdp_certificates()
+        .get(&trimmed_host, port)?
+        .ok_or_else(|| "未找到该端点的已固定 RDP 证书".to_string())?;
+
+    let confirmation = crate::security::confirmation::HostKeyConfirmationRequest {
+        challenge_id: format!("unpin-rdp:{}:{}", trimmed_host, port),
+        host_id: String::new(),
+        host: trimmed_host.clone(),
+        port,
+        fingerprint: record.fingerprint_sha256.clone(),
+        // Reuses the generic native dialog; the label distinguishes the protocol.
+        key_type: crate::session::rdp::RDP_CERTIFICATE_KEY_TYPE.to_string(),
+    };
+
+    match state.confirmator().confirm_host_key(&confirmation).await {
+        Ok(true) => {}
+        Ok(false) => return Err("用户在原生对话框中取消了删除 RDP 证书固定项".to_string()),
+        Err(e) => return Err(format!("原生确认对话框失败: {}", e)),
+    }
+
+    let removed = state
+        .sessions
+        .rdp_certificates()
+        .remove(&trimmed_host, port);
+    if !removed {
+        return Err("RDP 证书固定项在确认期间已被移除".to_string());
+    }
+
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------

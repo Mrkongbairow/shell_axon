@@ -14,6 +14,8 @@ import type {
   DockerContainerItem,
   CronTaskItem,
   KnownHostRecord,
+  RdpCertificateEntry,
+  RdpInputEvent,
   HostCredentialStatus,
   SetHostCredentialPayload,
   TerminalOutputEvent,
@@ -1516,11 +1518,152 @@ export async function connectSession(hostId: string): Promise<SessionInfo> {
   return sess;
 }
 
+// ---------------------------------------------------------------------------
+// RDP desktop streaming
+// ---------------------------------------------------------------------------
+
+type RdpFrameListener = (frame: ArrayBuffer) => void;
+
+interface RdpFrameStream {
+  channel: import('@tauri-apps/api/core').Channel<ArrayBuffer>;
+  listeners: Set<RdpFrameListener>;
+  pending: ArrayBuffer[];
+}
+
+const MAX_PENDING_RDP_FRAMES = 4;
+const rdpFrameStreams = new Map<string, RdpFrameStream>();
+
+function normalizeRdpFrameMessage(message: unknown): ArrayBuffer | null {
+  if (message instanceof ArrayBuffer) return message;
+  if (message instanceof Uint8Array) {
+    const copy = new ArrayBuffer(message.byteLength);
+    new Uint8Array(copy).set(message);
+    return copy;
+  }
+  if (Array.isArray(message)) {
+    return new Uint8Array(message).buffer;
+  }
+  return null;
+}
+
+/** Subscribes to raw damage frames for one host. */
+export function subscribeRdpFrames(hostId: string, listener: RdpFrameListener): () => void {
+  const stream = rdpFrameStreams.get(hostId);
+  if (!stream) return () => {};
+  stream.listeners.add(listener);
+  const queued = stream.pending.splice(0);
+  for (const frame of queued) {
+    try {
+      listener(frame);
+    } catch (error) {
+      console.error('RDP frame listener failed', error);
+    }
+  }
+  return () => {
+    stream.listeners.delete(listener);
+  };
+}
+
+/** Drops the frame stream for a host (tab closed, host deleted, disconnect). */
+export function releaseRdpFrames(hostId: string): void {
+  rdpFrameStreams.delete(hostId);
+}
+
+/** Connects an RDP host and registers its raw frame channel. */
+export async function connectRdpSession(
+  hostId: string,
+  desktopWidth: number,
+  desktopHeight: number
+): Promise<SessionInfo> {
+  if (!isTauriEnvironment()) {
+    const host = browserHostsCache.find((h) => h.id === hostId);
+    const hostName = host ? host.name : hostId;
+    const existing = browserSessions.find((item) => item.hostId === hostId);
+    const generation = (existing?.generation ?? 0) + 1;
+    const sess: SessionInfo = {
+      sessionId: existing?.sessionId ?? `sess-${Date.now()}`,
+      hostId,
+      hostName,
+      status: 'error',
+      connectedAtUtc: null,
+      lastActivityUtc: Math.floor(Date.now() / 1000),
+      errorMessage: 'RDP 远程桌面需要桌面应用与真实网络连接，浏览器预览不提供模拟画面。',
+      isDemo: false,
+      generation,
+    };
+    browserSessions = [...browserSessions.filter((item) => item.hostId !== hostId), sess];
+    return sess;
+  }
+
+  const { invoke, Channel } = await import('@tauri-apps/api/core');
+  const stream: RdpFrameStream = {
+    channel: new Channel<ArrayBuffer>(),
+    listeners: new Set(),
+    pending: [],
+  };
+  stream.channel.onmessage = (message) => {
+    const frame = normalizeRdpFrameMessage(message);
+    if (!frame) return;
+    if (stream.listeners.size === 0) {
+      // A renderer mounts immediately after connect; keep only the newest frames
+      // so a slow mount cannot accumulate unbounded desktop images.
+      stream.pending.push(frame);
+      if (stream.pending.length > MAX_PENDING_RDP_FRAMES) stream.pending.shift();
+      return;
+    }
+    for (const listener of stream.listeners) {
+      try {
+        listener(frame);
+      } catch (error) {
+        console.error('RDP frame listener failed', error);
+      }
+    }
+  };
+  rdpFrameStreams.set(hostId, stream);
+
+  try {
+    const raw = await invoke<any>('connect_rdp_session', {
+      hostId,
+      frameChannel: stream.channel,
+      desktopWidth,
+      desktopHeight,
+    });
+    return normalizeSessionInfo(raw);
+  } catch (error) {
+    rdpFrameStreams.delete(hostId);
+    throw error;
+  }
+}
+
+/** Sends a generation-bound batch of keyboard/mouse events. */
+export async function sendRdpInput(
+  sessionId: string,
+  generation: number,
+  events: RdpInputEvent[]
+): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('send_rdp_input', { sessionId, generation, events });
+}
+
+/** Lists pinned RDP server certificates (read-only). */
+export async function listRdpCertificates(): Promise<RdpCertificateEntry[]> {
+  if (!isTauriEnvironment()) return [];
+  const { invoke } = await import('@tauri-apps/api/core');
+  return await invoke<RdpCertificateEntry[]>('list_rdp_certificates');
+}
+
+/** Removes a pinned RDP certificate after native confirmation. */
+export async function removeRdpCertificate(host: string, port: number): Promise<boolean> {
+  if (!isTauriEnvironment()) return false;
+  const { invoke } = await import('@tauri-apps/api/core');
+  return await invoke<boolean>('remove_rdp_certificate', { host, port });
+}
+
 export async function disconnectSession(sessionId: string): Promise<boolean> {
   if (isTauriEnvironment()) {
     const { invoke } = await import('@tauri-apps/api/core');
-    return await invoke<boolean>('disconnect_session', { sessionId });
-  }
+    return await invoke<boolean>('disconnect_session', { sessionId });  }
 
   const s = browserSessions.find((item) => item.sessionId === sessionId);
   if (s) {

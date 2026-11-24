@@ -31,6 +31,7 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
     │     ├── OpenSSH Agent auth (`session/agent.rs`)
     │     ├── Local serial console (`session/serial.rs`)
     │     ├── TIL local terminal (`session/til.rs`)
+    │     ├── Direct RDP viewer + certificate pins (`session/rdp*.rs`)
     │     ├── Real SFTP + transfer tickets (`session/sftp.rs`)
     │     ├── Revision-bound atomic SFTP save (`session/sftp_atomic*`)
     │     ├── Local / dynamic / remote port forwarding (`session/port_forward.rs`)
@@ -45,7 +46,7 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
 
 ---
 
-## Current Implementation Status (2026-11-20)
+## Current Implementation Status (2026-11-24)
 
 | Area | Status | Notes |
 | --- | --- | --- |
@@ -66,7 +67,7 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
 | Remote (R) port forwarding | Implemented (restricted) | Server loopback listener → local `127.0.0.1` target only; host-bound, no reservation; see threat design |
 | Serial console | Implemented | Local `COM*`/`/dev/tty*` device, 8N1, explicit open; disabled in isolated trial |
 | TIL local terminal | Implemented | Allowlisted local shell in a native PTY (ConPTY/openpty); disabled in isolated trial |
-| RDP transport | Not implemented | Visible as a future protocol choice; fails closed when an existing record uses it |
+| RDP transport | Implemented (restricted) | Direct NLA-only viewer with SHA-256 certificate pinning; no clipboard/audio/drives, no gateway, no dynamic resize |
 
 ---
 
@@ -96,6 +97,13 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
 - Host profile protocol `TIL` launches an allowlisted local shell in a native PTY (ConPTY on Windows, openpty on Unix).
 - Shell selectors are limited to the platform defaults plus PowerShell/pwsh/cmd (Windows) or bash/zsh/sh (Unix); a host record cannot launch an arbitrary executable.
 - Terminal input/output uses the same bounded event and output-ring path as SSH. Resize propagates to the PTY; closing the tab kills the child shell. The isolated trial profile disables local shell access.
+
+### RDP remote desktop
+
+- Host profile protocol `RDP` opens one direct desktop (default port 3389) with mandatory NLA (CredSSP/NTLM) over TLS.
+- Server identity is a per-`host:port` SHA-256 pin of the DER certificate. First use shows the full fingerprint and sends no password; a changed certificate fails closed until the old pin is explicitly removed in Settings.
+- The requested desktop is bounded to 800×600…1920×1200. Damage rectangles are pushed to a canvas as RGBA frames; keyboard scan codes and mouse/wheel events are generation-checked batches.
+- Clipboard, audio, drive/printer/smart-card redirection, RDP gateway, UDP transport, Kerberos, dynamic resize, and RemoteApp are not implemented. RDP sessions are not exposed to AI context or terminal text input.
 
 ### Security Broker and guarded operations
 
@@ -144,18 +152,18 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
 
 ## Trial Boundary
 
-The application is suitable for the built-in Demo workflow, supervised trials against a disposable SSH test host, local serial-console sessions against a device the operator explicitly selects, and local-shell sessions in an explicitly opened TIL terminal. Real SSH terminal, host-key trust, SSH Agent, jump routing, read-only SFTP, guarded SFTP mutations/transfers, atomic text save on compatible OpenSSH servers, AI configuration/chat, process/Docker/Cron inspection, remote log follow, local (L) and dynamic SOCKS5 forwarding, restricted remote (R) forwarding, Serial console, and TIL local terminal are wired to the native backend.
+The application is suitable for the built-in Demo workflow, supervised trials against a disposable SSH test host, local serial-console sessions against a device the operator explicitly selects, local-shell sessions in an explicitly opened TIL terminal, and an operator-initiated RDP desktop against a host whose certificate fingerprint was confirmed. Real SSH terminal, host-key trust, SSH Agent, jump routing, read-only SFTP, guarded SFTP mutations/transfers, atomic text save on compatible OpenSSH servers, AI configuration/chat, process/Docker/Cron inspection, remote log follow, local (L) and dynamic SOCKS5 forwarding, restricted remote (R) forwarding, Serial console, TIL local terminal, and the restricted RDP viewer are wired to the native backend.
 
-It is **not** approved for an irreplaceable production server. Acceptance against an operator-owned, non-disposable server, the final security scan, and signing/installer acceptance remain outstanding. RDP is not available. Dynamic SOCKS5 and remote (R) forwarding are available only in their documented restricted scopes and require a live, host-key-verified SSH session; Serial and TIL are local-only and disabled in isolated trials.
+It is **not** approved for an irreplaceable production server. Acceptance against an operator-owned, non-disposable server, real Windows RDP interoperability, the final security scan, and signing/installer acceptance remain outstanding. RDP is NLA-only and pinned-certificate-only: it has no clipboard, audio, drive redirection, gateway, or dynamic resize, and its certificate pin is independent of SSH host keys. Dynamic SOCKS5 and remote (R) forwarding are available only in their documented restricted scopes and require a live, host-key-verified SSH session; Serial and TIL are local-only and disabled in isolated trials.
 
 ---
 
 ## Testing & Quality Gates
 
-Fresh verification on 2026-11-20:
+Fresh verification on 2026-11-24:
 
-- Frontend: **58 test files / 1014 tests passed**; `svelte-check` **0 errors, 0 warnings**.
-- Rust: **813 library tests passed, 8 ignored**; `tests/e2e_docker.rs` **29 passed**. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are clean. Dynamic SOCKS5 and remote (R) forwarding are covered by in-process SSH fixture end-to-end tests (real `direct-tcpip` / `forwarded-tcpip` channels, byte counters, teardown); Serial by device-allowlist/actor/error tests; TIL by shell-allowlist, real PTY roundtrip, and error-session tests; jump chains by a two-hop real SSH fixture with exec and cascading teardown.
+- Frontend: **58 test files / 1015 tests passed**; `svelte-check` **0 errors, 0 warnings**.
+- Rust: **830 library tests passed, 8 ignored**; `tests/e2e_docker.rs` **29 passed**. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are clean. Dynamic SOCKS5 and remote (R) forwarding are covered by in-process SSH fixture end-to-end tests (real `direct-tcpip` / `forwarded-tcpip` channels, byte counters, teardown); Serial by device-allowlist/actor/error tests; TIL by shell-allowlist, real PTY roundtrip, and error-session tests; jump chains by a two-hop real SSH fixture with exec and cascading teardown; RDP by an in-process IronRDP server with a self-signed certificate, TOFU/changed-pin rejection, NLA, RGBA frame pixels, and keyboard/mouse delivery.
 - The JSDOM canvas diagnostic printed by Vitest is nonfatal and does not affect test outcomes.
 - Frontend JSDOM/component tests do not represent a packaged desktop acceptance or a live SSH connection.
 - The live Docker-backed end-to-end suite (`tests/e2e/run.sh`, including real SFTP atomic-save containers) is a separate, explicitly invoked suite and was **not** run in this verification pass.
@@ -246,6 +254,7 @@ shell_axon/
 - [Development plan](docs/DEVELOPMENT_PLAN.md)
 - [Threat model](docs/security/threat-model.md)
 - [Remote-forward threat design](docs/security/remote-forward-threat-design.md)
+- [RDP threat design](docs/security/rdp-threat-design.md)
 - [AI execution isolation](docs/architecture/ai-execution-isolation.md)
 - [Technical debt and IPC split plan](docs/tech-debt.md)
 - [SOCKS5 dynamic-forward progress](docs/SOCKS5_DYNAMIC_FORWARD_PROGRESS.md)
@@ -253,6 +262,7 @@ shell_axon/
 - [Serial console progress](docs/SERIAL_TRANSPORT_PROGRESS.md)
 - [TIL local terminal progress](docs/TIL_LOCAL_TERMINAL_PROGRESS.md)
 - [SSH jump-chain progress](docs/JUMP_CHAIN_PROGRESS.md)
+- [RDP transport progress](docs/RDP_PROGRESS.md)
 - [SFTP atomic text-save progress](docs/SFTP_ATOMIC_TEXT_SAVE_PROGRESS.md)
 - [Port-forward persistence progress](docs/PORT_FORWARD_PERSISTENCE_PROGRESS.md)
 - [Port-forward edit progress](docs/PORT_FORWARD_EDIT_PROGRESS.md)

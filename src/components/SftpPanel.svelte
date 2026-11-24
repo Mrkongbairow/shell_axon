@@ -2983,8 +2983,9 @@
     <!-- Port Forwarding Tab -->
     <div class="tab-inner-container">
       <div class="tool-status-box warning">
-        仅支持本地 (Local) 转发且只监听 127.0.0.1。远程 (Remote) 与动态 (SOCKS) 转发尚未实现。
-        连接真实主机后创建的规则会经 SSH 建立数据通道；未连接时规则仅占用本地端口，不会转发任何流量。
+        转发规则均绑定到当前 SSH 会话：本地 (Local) 与动态 (SOCKS5) 只监听 127.0.0.1；
+        远程 (Remote) 由服务器监听其 127.0.0.1 并回连本机 127.0.0.1 目标。未连接时保存的规则
+        不会转发任何流量，也不会自动启动监听。
       </div>
 
       <!-- Primary Saved Persistent Port Forwarding Section -->

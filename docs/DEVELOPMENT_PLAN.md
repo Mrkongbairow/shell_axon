@@ -30,8 +30,8 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
   - Strict context secret redactor and byte bounding (`redaction.rs`).
 
 - **Host & Profile Management (`src-tauri/src/hosts/`, `src/components/ConnectionManager.svelte`)**:
-  - Full CRUD operations for host profiles; real transports are SSH, local Serial, and TIL local terminal. RDP fails closed until a dedicated transport is implemented.
-  - Validation for port bounds, hostnames, serial device paths/baud rates, TIL shell selectors, protocols, and groups.
+  - Full CRUD operations for host profiles; real transports are SSH, local Serial, TIL local terminal, and a restricted direct RDP viewer (pinned certificate + NLA; no clipboard/audio/drives/gateway/resize).
+  - Validation for port bounds, hostnames, serial device paths/baud rates, TIL shell selectors, RDP username/password/desktop bounds, protocols, and groups.
   - Live filtering by search keyword, favorite status, group categorization, and truthful "最近" (recent) connection history.
   - Truthful recent host history store (`recent_hosts.json` via `StorageManager`, bounded to `MAX_RECENT_HOSTS = 2000`) recording qualifying events exclusively upon genuine native successful connection (`status == Connected`), ordered chronologically most-recent-first across groups with deterministic tie-breaks, deduplicated by host ID, and pruned of deleted or unknown hosts.
   - Read-only IPC query command `list_recent_hosts` exposing recent connection history without mutation IPC, with rollback on persistence failure preserving active sessions.
@@ -64,7 +64,7 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
 - **Auxiliary Tools (`src/components/SftpPanel.svelte`)**:
   - Native SFTP explorer with bounded navigation, preview, guarded mutations, upload/download tickets, and transfer progress.
   - Local (L) port forwarding: a loopback listener relays each accepted connection over an SSH `direct-tcpip` channel.
-  - Dynamic (D) SOCKS5 forwarding: a loopback-only RFC 1928 CONNECT/no-auth proxy. Each client chooses its target; the rule is host-bound, requires a live session, and has no offline reservation mode. Remote (R) forwarding remains intentionally unimplemented.
+  - Dynamic (D) SOCKS5 forwarding: a loopback-only RFC 1928 CONNECT/no-auth proxy. Each client chooses its target; the rule is host-bound, requires a live session, and has no offline reservation mode. Remote (R) forwarding is implemented in its restricted form (server loopback listener to a local `127.0.0.1` target; see `docs/security/remote-forward-threat-design.md`).
   - Frontend port forwarding owner-session preservation: snake_case/camelCase row mapping preserves owning session ID, distinguishing deliberate empty reservations from missing/unknown owner data; prevents silent owner upgrades or active-session fallbacks; enforces matching connected session context before SSH resume; explicitly non-atomic two-phase delete-plus-start restart lifecycle with origin re-validation between delete and start steps; truthful error reporting with recreation guidance; monotonic view revision and A → B → A context/tab invalidation; authoritative native-settlement current-view reconciliation without reviving stale writes or clearing newer action errors; snapshot ordering protection; unconfirmed snapshot and sync failure reactive feedback with explicit non-destructive user retry and handler/DOM action gating (PF08); authoritative coalescing of same-origin interleaved restarts and out-of-order stale/new mutations (PF09); test teardown without blanket promise rejection suppression (PF10); operation lifetime single-flight locks; and truthful browser simulation traffic flag (`isTunnel: false`).
   - Process inspector with live search, monotonic view revision invalidation on tab departure, truthful pending proposal preparation wording, independent origin/target proposal locks, and security review termination triggers.
   - Docker container monitoring with monotonic view revisions, container restart proposal locks, safe log inspection with replacement container identity, and restart review triggers.
@@ -99,7 +99,7 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
   - Path canonicalization with strict traversal prevention.
   - Safe read-only directory listing and file content reading.
   - Mutating remote file operations (`create_file`, `delete_file`, `rename_file`) strictly require an approved, unexpired `ApprovalGrant` with matching capability from the security broker; direct execution without grant fails closed.
-  - Production text overwrite remains disabled until atomic replacement and rollback can be proven for the target server.
+  - Production text overwrite uses the revision-bound atomic save path (`sftp_atomic*`): temporary file, server-side fsync, and OpenSSH `posix-rename@openssh.com` replacement. It fails closed when the server does not advertise those extensions.
 
 - **Port Forwarding Lifecycle (`src-tauri/src/session/port_forward.rs`)**:
   - Local (L) forwarding over a real SSH `direct-tcpip` channel, bound to loopback only; dynamic (D) SOCKS5 and restricted remote (R) forwarding are implemented (see the SOCKS5 and remote-forward threat-design documents).
@@ -118,7 +118,7 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
 - External AI provider connectivity requires outbound internet access and valid user API keys.
 - Hardware-backed FIDO2/TouchID presence confirmations for critical production mutation grants.
 - A disposable real-server end-to-end campaign and the final security scan are required before production-server approval.
-- RDP remains future work. Dynamic (D) SOCKS5 and remote (R) forwarding are implemented under their documented loopback-only, host-bound scopes; Serial and TIL are implemented as local, explicitly opened transports.
+- RDP is implemented as a restricted direct viewer: pinned SHA-256 certificate, mandatory NLA, bounded desktop, and keyboard/mouse input. Clipboard/audio/drive redirection, RDP gateway, UDP transport, Kerberos, dynamic resize, and real Windows interoperability acceptance remain future work. Dynamic (D) SOCKS5 and remote (R) forwarding are implemented under their documented loopback-only, host-bound scopes; Serial and TIL are implemented as local, explicitly opened transports.
 
 ## Functional regression pass — 2026-10-09
 
@@ -725,6 +725,15 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
 - **Safety**: `JumpLinkStore::set` rejects cycles at write time; `chain_ids_for` rejects cycles and over-deep chains at connection time; duplicate hop hosts are rejected; failures tear down every upstream session; disconnecting the target recursively disconnects all hops.
 - **UI**: the jump-link editor no longer rejects multi-level chains; the help text describes the 8-hop limit and per-hop trust requirement. Existing single-hop behavior is preserved.
 - **Verification**: jump-store chain/cycle/depth tests plus `test_multi_hop_chain_routes_and_tears_down`, which drives a target through two real in-process SSH jump fixtures, executes a command through the chain, and verifies cascading teardown. Full gates: **813 lib passed, 8 ignored; e2e_docker 29 passed**; frontend **58 files / 1014 tests**, `svelte-check` 0/0; `cargo fmt`/`clippy -D warnings` clean. See `docs/JUMP_CHAIN_PROGRESS.md`.
+
+### Direct RDP Viewer (rdp-viewer-20261124-01) — 2026-11-24
+
+- **Identity**: a custom `rustls` verifier pins the SHA-256 of the DER server certificate per `host:port` (`rdp_certificates.json`). First use aborts before credentials and returns the fingerprint for explicit confirmation; a changed certificate fails closed until the pin is removed in Settings.
+- **Authentication**: direct TCP, mandatory NLA/CredSSP using the host password from the OS credential store. The client never negotiates legacy TLS or Standard RDP Security, and does not leak the username in the pre-TLS NEGO cookie.
+- **Transport**: one desktop bounded to 800×600…1920×1200; IronRDP connection/session state runs on a dedicated single-threaded runtime (the state is not `Send`). Damage rectangles are coalesced into a 20-byte header + RGBA rows and pushed as raw bytes to `RdpViewer.svelte`; input is a generation-checked scan-code/mouse batch.
+- **Boundaries**: no clipboard, audio, drive/printer/smart-card redirection, gateway, RDCleanPath, UDP transport, Kerberos, dynamic resize, multi-monitor, or RemoteApp. RDP sessions reject terminal text input/resize and are excluded from AI context.
+- **UI**: RDP is offered in the host form with password auth, demo mode disabled, and no jump routing; Settings lists and un-pins RDP certificates through native confirmation.
+- **Verification**: `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings` exit 0; `cargo test --locked` **830 lib passed, 8 ignored; e2e_docker 29 passed**; frontend **58 files / 1015 tests passed**, `svelte-check` 0/0. The in-process IronRDP fixture proves first-use fingerprint, changed-pin rejection, NLA, exact RGBA pixels, keyboard/mouse delivery, and disconnect. Real Windows RDP interoperability and packaged desktop acceptance remain pending. See `docs/RDP_PROGRESS.md` and `docs/security/rdp-threat-design.md`.
 
 ## Quality gates
 

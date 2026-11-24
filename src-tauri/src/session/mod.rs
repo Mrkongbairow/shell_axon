@@ -8,6 +8,8 @@ pub mod output_ring;
 pub mod port_forward;
 pub(crate) mod port_forward_store;
 pub mod pty;
+pub mod rdp;
+pub mod rdp_cert;
 pub mod serial;
 pub mod sftp;
 pub(crate) mod sftp_atomic;

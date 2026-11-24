@@ -492,10 +492,10 @@ describe('ConnectionManager Host Lifecycle & Form Validation', () => {
     ) as HTMLSelectElement;
     expect(protoSelect).not.toBeNull();
 
-    // Only implemented protocols are offered; legacy RDP/TIL records remain visible
-    // when editing that specific record.
+    // Only implemented protocols are offered; RDP uses a pinned certificate plus
+    // NLA, Serial and TIL are local transports.
     const values = Array.from(protoSelect.options).map((o) => o.value);
-    expect(values).toEqual(['SSH', 'Serial', 'TIL']);
+    expect(values).toEqual(['SSH', 'RDP', 'Serial', 'TIL']);
 
     unmount(component);
   });
@@ -551,6 +551,76 @@ describe('ConnectionManager Host Lifecycle & Form Validation', () => {
         port: 0,
         protocol: 'Serial',
         serialBaudRate: 9600,
+      })
+    );
+
+    unmount(component);
+  });
+
+  it('RDP host form uses password auth and disables the demo mode', async () => {
+    const onSaveHost = vi.fn();
+    const component = mount(ConnectionManager, {
+      target,
+      props: { hosts: mockHosts, onSaveHost },
+    });
+    await flushUi();
+
+    (target.querySelector('[data-testid="btn-add-host"]') as HTMLButtonElement).click();
+    await flushUi();
+
+    const protoSelect = target.querySelector(
+      '[data-testid="select-host-protocol"]'
+    ) as HTMLSelectElement;
+    protoSelect.value = 'RDP';
+    protoSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    expect(target.querySelector('[data-testid="rdp-auth-note"]')).not.toBeNull();
+    expect(target.querySelector('[data-testid="select-jump-host"]')).toBeNull();
+    expect(target.querySelector('[data-testid="auth-method-selector"]')).toBeNull();
+    expect(target.querySelector('[data-testid="input-host-username"]')).not.toBeNull();
+    expect(target.querySelector('[data-testid="input-host-password"]')).not.toBeNull();
+
+    const demoCheckbox = target.querySelector(
+      '[data-testid="checkbox-is-demo"]'
+    ) as HTMLInputElement;
+    expect(demoCheckbox.disabled).toBe(true);
+
+    const nameInput = target.querySelector('[data-testid="input-host-name"]') as HTMLInputElement;
+    nameInput.value = 'win-rdp-1';
+    nameInput.dispatchEvent(new Event('input'));
+
+    const addressInput = target.querySelector(
+      '[data-testid="input-host-address"]'
+    ) as HTMLInputElement;
+    addressInput.value = '10.0.0.20';
+    addressInput.dispatchEvent(new Event('input'));
+
+    const usernameInput = target.querySelector(
+      '[data-testid="input-host-username"]'
+    ) as HTMLInputElement;
+    usernameInput.value = 'CORP\\alice';
+    usernameInput.dispatchEvent(new Event('input'));
+
+    const passwordInput = target.querySelector(
+      '[data-testid="input-host-password"]'
+    ) as HTMLInputElement;
+    passwordInput.value = 'secret';
+    passwordInput.dispatchEvent(new Event('input'));
+
+    (target.querySelector('.modal-form') as HTMLFormElement).dispatchEvent(new Event('submit'));
+    await flushUi();
+
+    expect(onSaveHost).toHaveBeenCalledTimes(1);
+    expect(onSaveHost).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'win-rdp-1',
+        host: '10.0.0.20',
+        port: 3389,
+        protocol: 'RDP',
+        username: 'CORP\\alice',
+        authMethod: 'password',
+        isDemo: false,
       })
     );
 

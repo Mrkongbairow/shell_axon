@@ -58,6 +58,8 @@
     deleteHost,
     toggleFavoriteHost,
     connectSession,
+    connectRdpSession,
+    releaseRdpFrames,
     closeSession,
     listActiveSessions,
     listenTerminalState,
@@ -1299,6 +1301,7 @@
 
   /** Closes the live session for a host, if any, and re-syncs from the backend. */
   async function closeHostSession(hostId: string): Promise<void> {
+    releaseRdpFrames(hostId);
     if (hostLifecycles[hostId]) {
       const nextLifecycles = { ...hostLifecycles };
       delete nextLifecycles[hostId];
@@ -1327,6 +1330,17 @@
     }
 
     await refreshSessions();
+  }
+
+  /** Requests a bounded RDP desktop that roughly matches the workspace area. */
+  function resolveRdpDesktopWidth(): number {
+    const available = typeof window === 'undefined' ? 1280 : window.innerWidth - 420;
+    return Math.min(1920, Math.max(800, Math.floor(available)));
+  }
+
+  function resolveRdpDesktopHeight(): number {
+    const available = typeof window === 'undefined' ? 800 : window.innerHeight - 200;
+    return Math.min(1200, Math.max(600, Math.floor(available)));
   }
 
   /** Explicit user-initiated connect. Tears down any prior session first. */
@@ -1362,7 +1376,14 @@
 
     pendingHosts = { ...pendingHosts, [host.id]: 'connecting' };
     try {
-      const session = await connectSession(host.id);
+      const session =
+        host.protocol === 'RDP'
+          ? await connectRdpSession(
+              host.id,
+              resolveRdpDesktopWidth(),
+              resolveRdpDesktopHeight()
+            )
+          : await connectSession(host.id);
       sessions = { ...sessions, [host.id]: session };
       if (session.status === 'connected') {
         const connectedSummary: HostLifecycleSummary = {

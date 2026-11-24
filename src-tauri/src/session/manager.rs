@@ -116,6 +116,8 @@ pub struct SessionManager {
     serial_actors:
         Arc<std::sync::RwLock<HashMap<String, crate::session::serial::SerialSessionHandle>>>,
     til_actors: Arc<std::sync::RwLock<HashMap<String, crate::session::til::TilSessionHandle>>>,
+    rdp_actors: Arc<std::sync::RwLock<HashMap<String, crate::session::rdp::RdpSessionHandle>>>,
+    rdp_certificates: crate::session::rdp_cert::RdpCertificateStore,
     event_sink: Arc<std::sync::RwLock<Arc<dyn TerminalEventSink>>>,
     transport: Arc<SshTransportHandler>,
     known_hosts: KnownHostsStore,
@@ -149,6 +151,8 @@ impl Default for SessionManager {
             pty_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             serial_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             til_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            rdp_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            rdp_certificates: crate::session::rdp_cert::RdpCertificateStore::new(None),
             event_sink: Arc::new(std::sync::RwLock::new(Arc::new(InMemoryEventSink::new()))),
             transport,
             known_hosts,
@@ -195,6 +199,8 @@ impl SessionManager {
             pty_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             serial_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             til_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            rdp_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            rdp_certificates: crate::session::rdp_cert::RdpCertificateStore::new(None),
             event_sink: Arc::new(std::sync::RwLock::new(Arc::new(InMemoryEventSink::new()))),
             transport,
             known_hosts,
@@ -235,6 +241,18 @@ impl SessionManager {
 
     pub fn known_hosts(&self) -> &KnownHostsStore {
         &self.known_hosts
+    }
+
+    pub fn rdp_certificates(&self) -> &crate::session::rdp_cert::RdpCertificateStore {
+        &self.rdp_certificates
+    }
+
+    /// Attaches the durable RDP certificate pin store.
+    ///
+    /// Constructors keep an in-memory store so tests and headless callers need no
+    /// filesystem; the application state installs the persistent one here.
+    pub fn set_rdp_certificates(&mut self, store: crate::session::rdp_cert::RdpCertificateStore) {
+        self.rdp_certificates = store;
     }
 
     pub fn sftp(&self) -> Arc<SftpManager> {
@@ -1729,6 +1747,440 @@ impl SessionManager {
         }
     }
 
+    /// Connects an RDP host through a pinned TLS certificate and NLA.
+    ///
+    /// The returned session is only `Connected` after the TLS pin and CredSSP
+    /// completed. A first-use certificate produces an error session with a
+    /// pending fingerprint challenge, using the same explicit trust flow as SSH.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_rdp_host_detailed(
+        &self,
+        host: &HostProfile,
+        desktop_width: u16,
+        desktop_height: u16,
+        password: String,
+        frame_sink: Arc<dyn crate::session::rdp::RdpFrameSink>,
+        now_utc: i64,
+    ) -> (SessionInfo, bool) {
+        let (session_id, is_reconnect) = {
+            let mut sessions = self.sessions.write().expect("lock sessions");
+            if let Some(existing) = sessions.values_mut().find(|s| s.info.host_id == host.id) {
+                if existing.info.status == SessionStatus::Connected {
+                    existing.info.last_activity_utc = now_utc;
+                    return (existing.info.clone(), false);
+                }
+                (existing.info.session_id.clone(), true)
+            } else {
+                (format!("sess-{}", uuid::Uuid::new_v4()), false)
+            }
+        };
+
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        let generation = {
+            let mut gens = self.session_generations.write().expect("lock generations");
+            let next_gen = gens.get(&session_id).copied().unwrap_or(0) + 1;
+            gens.insert(session_id.clone(), next_gen);
+            next_gen
+        };
+
+        {
+            let mut tokens = self
+                .session_cancel_tokens
+                .write()
+                .expect("lock cancel tokens");
+            if let Some(old_token) = tokens.insert(session_id.clone(), cancel_token.clone()) {
+                old_token.store(true, Ordering::SeqCst);
+            }
+        }
+
+        self.invalidate_prior_challenges(&host.id, &session_id);
+
+        let event_sink = self.event_sink();
+        let manager = self.clone();
+        let closed_session_id = session_id.clone();
+        let on_closed: Arc<dyn Fn(Option<String>) + Send + Sync> = Arc::new(move |reason| {
+            manager.handle_rdp_actor_closed(&closed_session_id, generation, reason.as_deref());
+        });
+
+        let outcome =
+            crate::session::rdp::open_rdp_session(crate::session::rdp::RdpSessionConfig {
+                session_id: session_id.clone(),
+                generation,
+                host: host.host.clone(),
+                port: host.port,
+                username: host.username.clone(),
+                password,
+                desktop_width,
+                desktop_height,
+                cert_store: self.rdp_certificates.clone(),
+                frame_sink,
+                event_sink: event_sink.clone(),
+                on_closed,
+                cancel_token: cancel_token.clone(),
+            })
+            .await;
+
+        // A newer attempt (or an explicit disconnect) owns the session ID now.
+        let is_current = {
+            let gens = self.session_generations.read().expect("lock generations");
+            gens.get(&session_id).copied() == Some(generation)
+        };
+        if !is_current {
+            if let Ok(handle) = outcome {
+                handle.close();
+            }
+            let sessions = self.sessions.read().expect("lock sessions");
+            if let Some(session) = sessions.get(&session_id) {
+                return (session.info.clone(), false);
+            }
+            return (
+                SessionInfo {
+                    session_id,
+                    host_id: host.id.clone(),
+                    host_name: host.name.clone(),
+                    status: SessionStatus::Disconnected,
+                    connected_at_utc: None,
+                    last_activity_utc: now_utc,
+                    error_message: Some("连接尝试已被更新的会话代次覆盖".to_string()),
+                    is_demo: false,
+                    pending_host_key_challenge: None,
+                    generation,
+                },
+                false,
+            );
+        }
+
+        let (status, error_message, initial_lines, pending_challenge, connected) = match outcome {
+            Ok(handle) => {
+                self.rdp_actors
+                    .write()
+                    .expect("lock rdp_actors")
+                    .insert(session_id.clone(), handle);
+                let lines = vec![
+                    TerminalLine {
+                        line_type: TerminalLineType::System,
+                        content: format!(
+                            "已连接 RDP 桌面 {}:{} ({}×{})",
+                            host.host, host.port, desktop_width, desktop_height
+                        ),
+                        timestamp_utc: now_utc,
+                    },
+                    TerminalLine {
+                        line_type: TerminalLineType::System,
+                        content: format!("主机: {} · 协议: RDP · NLA + 证书固定", host.name),
+                        timestamp_utc: now_utc,
+                    },
+                ];
+                (SessionStatus::Connected, None, lines, None, true)
+            }
+            Err(crate::session::rdp::RdpStartError::CertificateTrustRequired {
+                host: challenge_host,
+                port: challenge_port,
+                fingerprint,
+                ..
+            }) => {
+                let (lines, pending_summary, err_msg) = match self.create_host_key_challenge(
+                    &host.id,
+                    &challenge_host,
+                    challenge_port,
+                    &fingerprint,
+                    crate::session::rdp::RDP_CERTIFICATE_KEY_TYPE,
+                    &session_id,
+                    generation,
+                    now_utc,
+                ) {
+                    Ok(challenge) => {
+                        let summary = HostKeyChallengeSummary {
+                            challenge_id: challenge.challenge_id.clone(),
+                            host_id: host.id.clone(),
+                            host: challenge_host.clone(),
+                            port: challenge_port,
+                            fingerprint: fingerprint.clone(),
+                            key_type: crate::session::rdp::RDP_CERTIFICATE_KEY_TYPE.to_string(),
+                            expires_at_utc: challenge.expires_at_utc,
+                        };
+                        let msg = format!(
+                            "首次连接到该 RDP 桌面，需确认服务器证书指纹 [{}] (SHA-256)。确认前不会发送密码。",
+                            fingerprint
+                        );
+                        (
+                            vec![TerminalLine {
+                                line_type: TerminalLineType::Error,
+                                content: msg.clone(),
+                                timestamp_utc: now_utc,
+                            }],
+                            Some(summary),
+                            Some(msg),
+                        )
+                    }
+                    Err(_) => {
+                        let msg = "安全连接初始化失败：无法生成安全的证书信任凭据".to_string();
+                        (
+                            vec![TerminalLine {
+                                line_type: TerminalLineType::Error,
+                                content: msg.clone(),
+                                timestamp_utc: now_utc,
+                            }],
+                            None,
+                            Some(msg),
+                        )
+                    }
+                };
+                (SessionStatus::Error, err_msg, lines, pending_summary, false)
+            }
+            Err(crate::session::rdp::RdpStartError::CertificateChanged {
+                expected_fingerprint,
+                actual_fingerprint,
+                ..
+            }) => {
+                let msg = format!(
+                    "RDP 服务器证书已变更（固定 {}，实际 {}）。已拒绝连接；如确认服务器证书轮换，请在设置中删除旧固定项后重试。",
+                    expected_fingerprint, actual_fingerprint
+                );
+                (
+                    SessionStatus::Error,
+                    Some(msg.clone()),
+                    vec![TerminalLine {
+                        line_type: TerminalLineType::Error,
+                        content: msg,
+                        timestamp_utc: now_utc,
+                    }],
+                    None,
+                    false,
+                )
+            }
+            Err(crate::session::rdp::RdpStartError::Failed(error)) => {
+                let sanitized =
+                    crate::security::redaction::sanitize_error_message(&error.to_string());
+                (
+                    SessionStatus::Error,
+                    Some(sanitized.clone()),
+                    vec![TerminalLine {
+                        line_type: TerminalLineType::Error,
+                        content: format!("RDP 连接失败: {sanitized}"),
+                        timestamp_utc: now_utc,
+                    }],
+                    None,
+                    false,
+                )
+            }
+        };
+
+        let info = SessionInfo {
+            session_id: session_id.clone(),
+            host_id: host.id.clone(),
+            host_name: host.name.clone(),
+            status,
+            connected_at_utc: connected.then_some(now_utc),
+            last_activity_utc: now_utc,
+            error_message: error_message.clone(),
+            is_demo: false,
+            pending_host_key_challenge: pending_challenge,
+            generation,
+        };
+
+        {
+            let mut sessions = self.sessions.write().expect("lock sessions");
+            if is_reconnect {
+                if let Some(session) = sessions.get_mut(&session_id) {
+                    session.info = info.clone();
+                    session.lines.extend(initial_lines);
+                    if session.lines.len() > MAX_TERMINAL_BUFFER_LINES {
+                        let drain_count = session.lines.len() - MAX_TERMINAL_BUFFER_LINES;
+                        session.lines.drain(0..drain_count);
+                    }
+                }
+            } else {
+                sessions.insert(
+                    session_id.clone(),
+                    TerminalSessionState {
+                        info: info.clone(),
+                        lines: initial_lines,
+                        host_name: host.name.clone(),
+                        username: host.username.clone(),
+                        cols: 80,
+                        rows: 24,
+                    },
+                );
+            }
+        }
+
+        let _ = event_sink.emit_state(&TerminalStateEvent {
+            session_id,
+            generation,
+            sequence: 0,
+            state: if connected {
+                TerminalLifecycleState::Connected
+            } else {
+                TerminalLifecycleState::Error
+            },
+            exit_status: None,
+            error_message,
+            timestamp_utc: now_utc,
+        });
+
+        (info, connected)
+    }
+
+    /// Marks an RDP session closed after its session loop exits.
+    pub(crate) fn handle_rdp_actor_closed(
+        &self,
+        session_id: &str,
+        generation: u64,
+        error: Option<&str>,
+    ) {
+        let mut sessions = match self.sessions.write() {
+            Ok(sessions) => sessions,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut generations = match self.session_generations.write() {
+            Ok(generations) => generations,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        if generations.get(session_id).copied() != Some(generation) {
+            return;
+        }
+
+        let next_generation = generation + 1;
+        generations.insert(session_id.to_string(), next_generation);
+        if let Ok(mut actors) = self.rdp_actors.write() {
+            actors.remove(session_id);
+        }
+        if let Some(session) = sessions.get_mut(session_id) {
+            session.info.status = SessionStatus::Disconnected;
+            session.info.generation = next_generation;
+            if let Some(error) = error {
+                session.info.error_message = Some(error.to_string());
+                session.lines.push(TerminalLine {
+                    line_type: TerminalLineType::Error,
+                    content: error.to_string(),
+                    timestamp_utc: chrono::Utc::now().timestamp(),
+                });
+            }
+        }
+    }
+
+    /// Sends a batch of RDP input events to a live, generation-matched session.
+    pub fn send_rdp_input(
+        &self,
+        session_id: &str,
+        generation: u64,
+        events: Vec<crate::session::rdp::RdpInputEventDto>,
+        now_utc: i64,
+    ) -> Result<(), String> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        if events.len() > 64 {
+            return Err("RDP 输入事件批次过大".to_string());
+        }
+
+        {
+            let sessions = self
+                .sessions
+                .read()
+                .map_err(|_| "failed to acquire sessions lock".to_string())?;
+            let session = sessions
+                .get(session_id)
+                .ok_or_else(|| "未找到指定 RDP 会话".to_string())?;
+            if session.info.status != SessionStatus::Connected {
+                return Err("RDP 会话未处于已连接状态".to_string());
+            }
+            if session.info.generation != generation {
+                return Err("RDP 会话代次已失效".to_string());
+            }
+        }
+
+        let actors = self
+            .rdp_actors
+            .read()
+            .map_err(|_| "failed to acquire RDP actor lock".to_string())?;
+        let actor = actors
+            .get(session_id)
+            .ok_or_else(|| "RDP 会话已断开".to_string())?;
+        if actor.generation != generation {
+            return Err("RDP 会话代次已失效".to_string());
+        }
+        for event in events {
+            actor.send_input(event.into())?;
+        }
+        drop(actors);
+
+        if let Ok(mut sessions) = self.sessions.write() {
+            if let Some(session) = sessions.get_mut(session_id) {
+                session.info.last_activity_utc = now_utc;
+            }
+        }
+        Ok(())
+    }
+
+    /// Persists an RDP certificate pin after the native confirmation dialog.
+    pub fn revalidate_and_persist_rdp_challenge(
+        &self,
+        challenge_id: &str,
+        host_profile: &HostProfile,
+        now_utc: i64,
+    ) -> Result<(), String> {
+        if host_profile.protocol != crate::hosts::model::HostProtocol::Rdp {
+            return Err("该指纹挑战不属于 RDP 证书流程".to_string());
+        }
+
+        let mut challenges = self
+            .pending_host_key_challenges
+            .write()
+            .expect("lock challenges");
+        challenges.retain(|_, c| now_utc < c.expires_at_utc);
+
+        let challenge = challenges
+            .get_mut(challenge_id)
+            .ok_or_else(|| "未找到有效的指纹挑战或挑战已过期".to_string())?;
+
+        if challenge.state != HostKeyChallengeState::Prompting {
+            return Err("指纹挑战状态异常，无法完成信任持久化".to_string());
+        }
+        if challenge.key_type != crate::session::rdp::RDP_CERTIFICATE_KEY_TYPE {
+            return Err("该指纹挑战不是 RDP 证书挑战".to_string());
+        }
+
+        if host_profile.id != challenge.host_profile_id
+            || host_profile.host != challenge.host
+            || host_profile.port != challenge.port
+        {
+            challenge.state = HostKeyChallengeState::Rejected;
+            return Err("主机配置地址或端口发生变更，指纹信任挑战已失效".to_string());
+        }
+
+        let mut sessions = self.sessions.write().expect("lock sessions");
+        let gens = self.session_generations.read().expect("lock generations");
+
+        let current_gen = gens.get(&challenge.session_id).copied().unwrap_or(0);
+        if current_gen == 0 || current_gen != challenge.session_generation {
+            challenge.state = HostKeyChallengeState::Rejected;
+            return Err("会话代次已失效，指纹信任挑战已失效".to_string());
+        }
+
+        self.rdp_certificates
+            .trust(
+                &challenge.host,
+                challenge.port,
+                &challenge.fingerprint,
+                None,
+                None,
+                now_utc,
+            )
+            .inspect_err(|_| {
+                challenge.state = HostKeyChallengeState::Rejected;
+            })?;
+
+        challenge.state = HostKeyChallengeState::Accepted;
+        if let Some(session) = sessions.get_mut(&challenge.session_id) {
+            session.info.pending_host_key_challenge = None;
+        }
+
+        Ok(())
+    }
+
     /// Connects a TIL host by spawning its allowlisted local shell in a PTY.
     ///
     /// Like Serial, a successful PTY/process spawn is the connection. The
@@ -2111,6 +2563,14 @@ impl SessionManager {
         if let Some(actor) = til_actor {
             let _ = actor.close();
         }
+        let rdp_actor = self
+            .rdp_actors
+            .write()
+            .ok()
+            .and_then(|mut actors| actors.remove(session_id));
+        if let Some(actor) = rdp_actor {
+            actor.close();
+        }
 
         let _ = self.transport.disconnect_session(session_id).await;
         self.sftp
@@ -2294,6 +2754,14 @@ impl SessionManager {
             .and_then(|mut actors| actors.remove(session_id));
         if let Some(actor) = til_actor {
             let _ = actor.close();
+        }
+        let rdp_actor = self
+            .rdp_actors
+            .write()
+            .ok()
+            .and_then(|mut actors| actors.remove(session_id));
+        if let Some(actor) = rdp_actor {
+            actor.close();
         }
 
         Ok(self.connect_host(host, now_utc).await)
@@ -2554,6 +3022,14 @@ impl SessionManager {
     }
 
     pub fn resize_terminal(&self, session_id: &str, cols: u16, rows: u16) -> Result<(), String> {
+        if self
+            .rdp_actors
+            .read()
+            .map(|actors| actors.contains_key(session_id))
+            .unwrap_or(false)
+        {
+            return Err("RDP 会话不支持终端行列调整".to_string());
+        }
         if !(MIN_TERMINAL_COLS..=MAX_TERMINAL_COLS).contains(&cols)
             || !(MIN_TERMINAL_ROWS..=MAX_TERMINAL_ROWS).contains(&rows)
         {
@@ -2597,6 +3073,14 @@ impl SessionManager {
         raw_input: &str,
         now_utc: i64,
     ) -> Result<TerminalOutputChunk, String> {
+        if self
+            .rdp_actors
+            .read()
+            .map(|actors| actors.contains_key(session_id))
+            .unwrap_or(false)
+        {
+            return Err("RDP 会话不接受终端文本输入，请使用远程桌面输入".to_string());
+        }
         let is_demo = {
             let sessions = self.sessions.read().expect("lock sessions");
             let session = sessions
@@ -3147,6 +3631,112 @@ mod tests {
         let sessions = manager.list_sessions();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].status, SessionStatus::Error);
+    }
+
+    /// An RDP first-use confirmation must pin the certificate in the RDP store,
+    /// not the SSH known-hosts store, and clear the pending challenge.
+    #[test]
+    fn test_rdp_certificate_challenge_pins_the_rdp_store() {
+        let manager = SessionManager::default();
+        let session_id = "sess-rdp-cert-test";
+        let now = 1_700_000_000;
+        let fingerprint = "ab".repeat(32);
+
+        {
+            let mut sessions = manager.sessions.write().unwrap();
+            sessions.insert(
+                session_id.to_string(),
+                TerminalSessionState {
+                    info: SessionInfo {
+                        session_id: session_id.to_string(),
+                        host_id: "rdp-cert-host".to_string(),
+                        host_name: "rdp-cert-host".to_string(),
+                        status: SessionStatus::Error,
+                        connected_at_utc: None,
+                        last_activity_utc: now,
+                        error_message: Some("trust required".to_string()),
+                        is_demo: false,
+                        pending_host_key_challenge: None,
+                        generation: 3,
+                    },
+                    lines: Vec::new(),
+                    host_name: "rdp-cert-host".to_string(),
+                    username: "alice".to_string(),
+                    cols: 80,
+                    rows: 24,
+                },
+            );
+            manager
+                .session_generations
+                .write()
+                .unwrap()
+                .insert(session_id.to_string(), 3);
+        }
+
+        let challenge = manager
+            .create_host_key_challenge(
+                "rdp-cert-host",
+                "127.0.0.1",
+                3389,
+                &fingerprint,
+                crate::session::rdp::RDP_CERTIFICATE_KEY_TYPE,
+                session_id,
+                3,
+                now,
+            )
+            .expect("create RDP certificate challenge");
+
+        let host = HostProfile {
+            id: "rdp-cert-host".to_string(),
+            name: "rdp-cert-host".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 3389,
+            protocol: HostProtocol::Rdp,
+            username: "alice".to_string(),
+            auth_method: AuthMethod::Password,
+            key_path: None,
+            group: "test".to_string(),
+            os: "Windows".to_string(),
+            notes: String::new(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 0,
+            serial_baud_rate: 0,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        manager
+            .mark_challenge_prompting(&challenge.challenge_id, now)
+            .expect("mark challenge prompting");
+        manager
+            .revalidate_and_persist_rdp_challenge(&challenge.challenge_id, &host, now)
+            .expect("persist RDP certificate pin");
+
+        let record = manager
+            .rdp_certificates()
+            .get("127.0.0.1", 3389)
+            .unwrap()
+            .expect("pinned RDP certificate");
+        assert_eq!(record.fingerprint_sha256, fingerprint);
+        assert!(
+            manager
+                .known_hosts()
+                .get_host_record("127.0.0.1", 3389)
+                .unwrap()
+                .is_none(),
+            "the RDP pin must not leak into the SSH known-hosts store"
+        );
+
+        let sessions = manager.list_sessions();
+        assert!(sessions[0].pending_host_key_challenge.is_none());
+
+        // A non-RDP host cannot consume an RDP certificate challenge.
+        let mut ssh_host = host.clone();
+        ssh_host.protocol = HostProtocol::Ssh;
+        assert!(manager
+            .revalidate_and_persist_rdp_challenge(&challenge.challenge_id, &ssh_host, now)
+            .is_err());
     }
 
     /// A TIL host with a non-allowlisted shell must fail before spawning.

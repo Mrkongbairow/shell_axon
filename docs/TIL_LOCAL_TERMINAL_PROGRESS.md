@@ -55,7 +55,8 @@ Dependency: `portable-pty` 0.9 (MIT).
 ## 5. Not covered
 
 - Per-host shell arguments, environment profiles, or working-directory choice.
-- Serial/RDP/VNC integration; RDP remains unimplemented.
+- Serial/RDP/VNC integration in this transport. Serial and the restricted RDP viewer
+  are separate transports; VNC remains unimplemented.
 - Elevated shells or shells outside the allowlist.
 - Automatic shell restart after exit (reconnect is an explicit user action).
 - Packaged installer, signing, and real-device acceptance.
