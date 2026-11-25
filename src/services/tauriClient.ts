@@ -1624,12 +1624,12 @@ export function releaseRdpFrames(hostId: string): void {
   }
 }
 
-/** Cancels a native RDP handshake that has not produced a session yet. */
-export async function cancelRdpConnect(hostId: string): Promise<void> {
+/** Cancels an RDP handshake owned by `attempt` (or an older one). */
+export async function cancelRdpConnect(hostId: string, attempt: number): Promise<void> {
   if (!isTauriEnvironment()) return;
   try {
     const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('cancel_rdp_connect', { hostId });
+    await invoke('cancel_rdp_connect', { hostId, attempt });
   } catch {
     // Closing a tab must never be blocked by a cancellation failure; the
     // attempt guard in App.svelte still ignores any late result.
@@ -1640,7 +1640,8 @@ export async function cancelRdpConnect(hostId: string): Promise<void> {
 export async function connectRdpSession(
   hostId: string,
   desktopWidth: number,
-  desktopHeight: number
+  desktopHeight: number,
+  attempt: number
 ): Promise<SessionInfo> {
   if (!isTauriEnvironment()) {
     const host = browserHostsCache.find((h) => h.id === hostId);
@@ -1684,12 +1685,16 @@ export async function connectRdpSession(
       frameChannel: channel,
       desktopWidth,
       desktopHeight,
+      attempt,
     });
     const session = normalizeSessionInfo(raw);
     if (rdpFrameStreams.get(hostId) !== stream) {
-      // The tab was closed while the native handshake was still running. The
-      // native side may have completed just before cancellation; never surface
-      // that late session as connected.
+      // The tab was closed while the native handshake was still running. If it
+      // completed just before the close became visible, close that session
+      // explicitly instead of discarding a live connection.
+      if (session.status === 'connected' && session.sessionId) {
+        await closeSession(session.sessionId).catch(() => {});
+      }
       throw new Error('RDP 连接已取消');
     }
     if (session.status !== 'connected') {

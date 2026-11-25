@@ -29,21 +29,17 @@ async function flushUi(rounds = 8) {
   }
 }
 
-it('lets the panel cancel a start that is still waiting for SSH', async () => {
-  let rejectStart!: (error: Error) => void;
-  const startPromise = new Promise<never>((_resolve, reject) => {
-    rejectStart = reject;
-  });
-  const snapshot: SavedPortForwardsSnapshot = {
+function snapshotFor(id: string, port: number): SavedPortForwardsSnapshot {
+  return {
     rules: [
       {
         definition: {
-          id: 'pf-starting',
+          id,
           owner: { kind: 'reservation' },
           forwardType: 'local',
-          localPort: 34567,
+          localPort: port,
           remoteTarget: '127.0.0.1:3000',
-          description: 'starting rule',
+          description: 'synthetic rule',
         },
         runtime: null,
         ownerAvailable: true,
@@ -54,6 +50,14 @@ it('lets the panel cancel a start that is still waiting for SSH', async () => {
     loadError: null,
     lastUpdatedAtUtc: 1_700_000_000,
   };
+}
+
+it('lets the panel cancel a start that is still waiting for SSH', async () => {
+  let rejectStart!: (error: Error) => void;
+  const startPromise = new Promise<never>((_resolve, reject) => {
+    rejectStart = reject;
+  });
+  const snapshot = snapshotFor('pf-starting', 34567);
   service.list.mockResolvedValue(snapshot);
   service.reload.mockResolvedValue(snapshot);
   service.start.mockReturnValue(startPromise);
@@ -89,6 +93,60 @@ it('lets the panel cancel a start that is still waiting for SSH', async () => {
     rejectStart(new Error('start cancelled'));
     await flushUi(2);
     expect(target.textContent ?? '').not.toContain('启动规则');
+  } finally {
+    await unmount(component);
+    target.remove();
+    vi.clearAllMocks();
+  }
+});
+
+it('stops the rule again when a cancelled start publishes after the first stop', async () => {
+  let resolveStart!: (value: unknown) => void;
+  const startPromise = new Promise((resolve) => {
+    resolveStart = resolve;
+  });
+  const snapshot = snapshotFor('pf-late-start', 34568);
+  service.list.mockResolvedValue(snapshot);
+  service.reload.mockResolvedValue(snapshot);
+  service.start.mockReturnValue(startPromise);
+  // The click can land before the native manager registers the rule, so the
+  // first stop has nothing to remove.
+  service.stop.mockResolvedValueOnce(false).mockResolvedValue(true);
+
+  const target = document.createElement('div');
+  document.body.appendChild(target);
+  const component = mount(SavedPortForwardPanel, { target, props: {} });
+  try {
+    await flushUi();
+    target.querySelector<HTMLButtonElement>('.saved-action-start')!.click();
+    await flushUi(2);
+
+    const cancelButton = target.querySelector<HTMLButtonElement>(
+      '[data-testid="saved-pf-cancel-start-pf-late-start"]'
+    );
+    expect(cancelButton).not.toBeNull();
+    cancelButton!.click();
+    await flushUi(2);
+    expect(service.stop).toHaveBeenCalledTimes(1);
+    expect(service.stop).toHaveBeenLastCalledWith('pf-late-start');
+
+    resolveStart({
+      id: 'pf-late-start',
+      forwardType: 'local',
+      localPort: 34568,
+      remoteTarget: '127.0.0.1:3000',
+      description: 'synthetic rule',
+      status: 'active',
+      isTunnel: false,
+      sessionId: '',
+      sessionGeneration: 0,
+    });
+    await flushUi(3);
+
+    expect(service.stop).toHaveBeenCalledTimes(2);
+    expect(service.stop).toHaveBeenLastCalledWith('pf-late-start');
+    expect(target.textContent ?? '').not.toContain('启动规则');
+    expect(target.textContent ?? '').not.toContain('取消规则');
   } finally {
     await unmount(component);
     target.remove();

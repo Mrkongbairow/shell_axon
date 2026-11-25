@@ -1088,8 +1088,21 @@
     closeGroupCreator();
     isModalOpen = true;
 
+    const credentialGeneration = hostModalGeneration;
+    const credentialHostId = host.id;
     getHostCredentialStatus(host.id)
       .then((st) => {
+        // A response for a closed editor (or a previous host) must never fill
+        // the form that is now open: the key path becomes part of this host's
+        // saved configuration on submit.
+        if (
+          !isMounted ||
+          !isModalOpen ||
+          hostModalGeneration !== credentialGeneration ||
+          editingHostId !== credentialHostId
+        ) {
+          return;
+        }
         credentialStatus = st;
         if (st.keyPath && !formKeyPath) {
           formKeyPath = st.keyPath;
@@ -1097,7 +1110,14 @@
       })
       .catch(() => {})
       .finally(() => {
-        isLoadingCreds = false;
+        if (
+          isMounted &&
+          isModalOpen &&
+          hostModalGeneration === credentialGeneration &&
+          editingHostId === credentialHostId
+        ) {
+          isLoadingCreds = false;
+        }
       });
   }
 

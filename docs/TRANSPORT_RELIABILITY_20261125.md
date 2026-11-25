@@ -87,22 +87,58 @@ Four review findings are addressed without widening any transport's authority.
   row itself, renders `取消启动` before a runtime row exists, and lets that
   action call the native stop path without waiting for the start to return.
 
+## Follow-up review fixes (round 3)
+
+- **RDP close before the native task starts (P1)**: every connect carries a
+  per-host sequence (seeded from wall-clock milliseconds, so it stays increasing
+  across a webview reload). `cancel_rdp_connect` records the cancelled sequence
+  even when no pending token exists; a connect whose task Tauri had not polled
+  yet observes the watermark and returns before opening a socket. The pending
+  record is now removed by a scope guard on every return path, so later
+  cancellations cannot miss it.
+- **RDP publication gap (P1)**: cancellation is re-checked after the handshake
+  and again after the actor is created but before the session is published. If
+  the close still loses the race at the very end, the frontend awaits
+  `close_session` for the late connected result instead of discarding it. A
+  closed tab can therefore no longer leave a background RDP connection.
+- **Input across RDP viewer rebuilds (P2)**: input owners and send chains moved
+  to a shared coordinator. A replacement viewer inherits keys the previous
+  owner still held, re-presses them, and releases keys that were pressed but
+  already lifted. Native batches are serialised per desktop, so an old viewer's
+  late release cannot overtake the new viewer's press; if a newer owner exists,
+  the old release is suppressed because the state was handed over.
+- **Cancel a remote start that loses the registration race (P2)**: if the
+  panel's stop returns false because the native rule was not registered yet,
+  the cancel intent is retained and the start path stops the rule again once
+  `start_saved_port_forward` returns. Only the panel-owned start keeps the
+  cancelling state; an orphan `starting` runtime reports that the cancel is not
+  yet confirmed instead of pretending it succeeded.
+- **Late credential responses (P2)**: `openEditModal` captures the modal
+  generation and host id; a credential status response for a closed editor or a
+  different host is dropped, and its completion no longer clears the current
+  modal's loading state. A key path from host A can no longer appear in host B's
+  form and be saved into B's configuration.
+
 ## Verification
 
 - `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`: exit 0.
-- `cargo test --locked`: **834 lib passed, 8 ignored; e2e_docker 29 passed**.
+- `cargo test --locked`: **836 lib passed, 8 ignored; e2e_docker 29 passed**.
 - New Rust tests: stalled initial RDP negotiation timeout/socket close; RDP pin
   storage failure keeps the last persisted record; pending RDP handshake
-  cancellation publishes no session; SSH EOF removes the session's forwarding
-  rules and releases the port; remote start stays listable and stoppable while
-  the SSH client lock is held; native credential rejection for Serial/TIL and
-  mixed RDP requests.
-- Frontend: **63 files / 1028 tests passed**; `svelte-check` 0 errors/0 warnings.
-  New tests cover frame delivery before connect, accumulated-damage replay on tab
-  reopen, queued/dispatched key ownership across desktop switches, a rapid
-  same-desktop switch with a stale release, late-connect cancellation,
-  protocol/auth-method-scoped credential submission, and cancelling a waiting
-  remote start from the panel.
+  cancellation publishes no session; a close that arrives before the task is
+  polled prevents the socket dial and the connect watermark only covers its own
+  attempt; SSH EOF removes the session's forwarding rules and releases the port;
+  remote start stays listable and stoppable while the SSH client lock is held;
+  native credential rejection for Serial/TIL and mixed RDP requests.
+- Frontend: **64 files / 1031 tests passed**; `svelte-check` 0 errors/0 warnings;
+  production build succeeds. New tests cover frame delivery before connect,
+  accumulated-damage replay on tab reopen, queued/dispatched key ownership
+  across desktop switches, a rapid same-desktop switch with a stale release, a
+  rebuilt viewer re-pressing a still-held key, a late connected RDP result being
+  closed explicitly, protocol/auth-method-scoped credential submission,
+  cancelling a waiting remote start (including a stop that arrives before native
+  registration), and a late credential response not filling another host's
+  form.
 
 ## Boundaries
 

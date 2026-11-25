@@ -538,10 +538,26 @@
 
     let startFailed = false;
     let startErrorMessage = '';
+    let cancelFailed = false;
+    let cancelErrorMessage = '';
 
     try {
       await startSavedPortForward(req, row.definition);
       confirmedMutationRevision = Math.max(confirmedMutationRevision, thisMutationRev);
+
+      // The stop clicked while this start was still in flight can arrive
+      // before the native rule is registered (stop then returns false). Once
+      // the start resolves the rule exists, so fulfil the cancellation now.
+      if (canceledStartIds.delete(ruleId)) {
+        const cancelRev = ++mutationRevision;
+        try {
+          await stopSavedPortForward(ruleId);
+          confirmedMutationRevision = Math.max(confirmedMutationRevision, cancelRev);
+        } catch (err) {
+          cancelFailed = true;
+          cancelErrorMessage = err instanceof Error ? err.message : String(err);
+        }
+      }
     } catch (err) {
       confirmedMutationRevision = Math.max(confirmedMutationRevision, thisMutationRev);
       startFailed = true;
@@ -556,6 +572,9 @@
         const nextStarting = { ...startingIds };
         delete nextStarting[ruleId];
         startingIds = nextStarting;
+        const nextCanceling = { ...cancelingStartIds };
+        delete nextCanceling[ruleId];
+        cancelingStartIds = nextCanceling;
         const nextLocks = { ...rowLocks };
         delete nextLocks[ruleId];
         rowLocks = nextLocks;
@@ -563,6 +582,10 @@
         if (startFailed && !wasCanceled) {
           if (contextEpoch === capturedEpoch) {
             actionError = `启动规则 '${row.definition.description || ruleId}' 失败: ${startErrorMessage}`;
+          }
+        } else if (cancelFailed) {
+          if (contextEpoch === capturedEpoch) {
+            actionError = `取消规则 '${row.definition.description || ruleId}' 失败: ${cancelErrorMessage}`;
           }
         }
         await loadSnapshot();
@@ -598,15 +621,15 @@
 
     let stopFailed = false;
     let stopErrorMessage = '';
+    let stopped = false;
 
     try {
-      await stopSavedPortForward(ruleId);
+      stopped = await stopSavedPortForward(ruleId);
       confirmedMutationRevision = Math.max(confirmedMutationRevision, thisMutationRev);
     } catch (err) {
       confirmedMutationRevision = Math.max(confirmedMutationRevision, thisMutationRev);
       stopFailed = true;
       stopErrorMessage = err instanceof Error ? err.message : String(err);
-      if (isStarting) canceledStartIds.delete(ruleId);
     } finally {
       try {
         capturedParentSettled?.();
@@ -614,9 +637,14 @@
 
       if (!isDestroyed) {
         if (isStarting) {
-          const nextCanceling = { ...cancelingStartIds };
-          delete nextCanceling[ruleId];
-          cancelingStartIds = nextCanceling;
+          // Before native registers the rule, stop returns false. If this
+          // panel owns the start, keep the cancelling state and let the start
+          // path stop the published rule; otherwise surface the uncertainty.
+          if (stopFailed || stopped || !startingIds[ruleId]) {
+            const nextCanceling = { ...cancelingStartIds };
+            delete nextCanceling[ruleId];
+            cancelingStartIds = nextCanceling;
+          }
         } else {
           const nextLocks = { ...rowLocks };
           delete nextLocks[ruleId];
@@ -626,6 +654,10 @@
         if (stopFailed) {
           if (contextEpoch === capturedEpoch) {
             actionError = `停止规则 '${row.definition.description || ruleId}' 失败: ${stopErrorMessage}`;
+          }
+        } else if (!stopped && isStarting && !startingIds[ruleId]) {
+          if (contextEpoch === capturedEpoch) {
+            actionError = '规则仍在启动，取消尚未生效，请稍后重试';
           }
         }
         await loadSnapshot();

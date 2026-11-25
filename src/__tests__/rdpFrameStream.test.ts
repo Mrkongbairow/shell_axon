@@ -64,7 +64,7 @@ function sendSampleFrame(x = 0, pixel = [20, 100, 200, 255]) {
 }
 
 it('paints a frame if the stream exists when the viewer mounts', async () => {
-  const session = await connectRdpSession(host.id, 800, 600);
+  const session = await connectRdpSession(host.id, 800, 600, 1);
   viewer = mount(RdpViewer, { target, props: { activeHost: host, activeSession: session } });
   await tick();
   sendSampleFrame();
@@ -75,7 +75,7 @@ it('paints a frame when the viewer mounts before the native connection returns',
   viewer = mount(RdpViewer, { target, props: { activeHost: host, activeSession: null } });
   await tick();
   expect(target.querySelector('[data-testid="rdp-waiting"]')).not.toBeNull();
-  const session = await connectRdpSession(host.id, 800, 600);
+  const session = await connectRdpSession(host.id, 800, 600, 1);
   expect(session.status).toBe('connected');
   sendSampleFrame();
   await tick();
@@ -83,7 +83,7 @@ it('paints a frame when the viewer mounts before the native connection returns',
 });
 
 it('replays all accumulated damage when the desktop tab is reopened', async () => {
-  const session = await connectRdpSession(host.id, 800, 600);
+  const session = await connectRdpSession(host.id, 800, 600, 1);
   sendSampleFrame(0, [20, 100, 200, 255]);
   sendSampleFrame(1, [40, 120, 220, 255]);
   viewer = mount(RdpViewer, { target, props: { activeHost: host, activeSession: session } });

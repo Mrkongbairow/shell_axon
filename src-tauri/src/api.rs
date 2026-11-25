@@ -3581,13 +3581,19 @@ pub async fn connect_session(
     connect_session_impl(&state, host_id).await
 }
 
-/// Cancels an RDP handshake that has not produced a session yet.
+/// Cancels the RDP handshake belonging to `attempt` (or any older attempt).
 #[tauri::command]
-pub fn cancel_rdp_connect(state: State<'_, AppState>, host_id: String) -> Result<bool, String> {
+pub fn cancel_rdp_connect(
+    state: State<'_, AppState>,
+    host_id: String,
+    attempt: u64,
+) -> Result<bool, String> {
     if host_id.trim().is_empty() || host_id.len() > 128 {
         return Err("主机标识无效".to_string());
     }
-    Ok(state.sessions.cancel_pending_rdp_connect(host_id.trim()))
+    Ok(state
+        .sessions
+        .cancel_pending_rdp_connect(host_id.trim(), attempt))
 }
 
 /// Connects an RDP host and streams its damage frames over `frame_channel`.
@@ -3599,6 +3605,7 @@ pub async fn connect_rdp_session(
     frame_channel: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
     desktop_width: u16,
     desktop_height: u16,
+    attempt: u64,
 ) -> Result<SessionInfo, String> {
     let sink = Arc::new(TauriEventSink::new(app));
     state.sessions.set_event_sink(sink.clone());
@@ -3610,6 +3617,7 @@ pub async fn connect_rdp_session(
         host_id,
         Some(frame_sink),
         Some((desktop_width, desktop_height)),
+        Some(attempt),
     )
     .await
 }
@@ -3786,19 +3794,21 @@ pub async fn connect_session_impl(
     state: &AppState,
     host_id: String,
 ) -> Result<SessionInfo, String> {
-    connect_session_impl_with_rdp(state, host_id, None, None).await
+    connect_session_impl_with_rdp(state, host_id, None, None, None).await
 }
 
 /// Connects a host, supplying the RDP renderer when the protocol needs one.
 ///
 /// Non-RDP callers keep using [`connect_session_impl`]; an RDP connection
 /// without a frame channel is rejected instead of silently opening a session
-/// nobody can see.
+/// nobody can see. `rdp_attempt` is the frontend connect sequence used to
+/// cancel a handshake whose task Tauri may not have polled yet.
 pub async fn connect_session_impl_with_rdp(
     state: &AppState,
     host_id: String,
     rdp_frame_sink: Option<Arc<dyn crate::session::rdp::RdpFrameSink>>,
     rdp_desktop: Option<(u16, u16)>,
+    rdp_attempt: Option<u64>,
 ) -> Result<SessionInfo, String> {
     // A host mid-deletion must not accept a new connection: the session would be
     // created for a configuration that is about to be removed.
@@ -3885,7 +3895,15 @@ pub async fn connect_session_impl_with_rdp(
                 .ok_or_else(|| "RDP 需要为该主机保存密码后才能连接".to_string())?;
             state
                 .sessions
-                .connect_rdp_host_detailed(&host, width, height, password, frame_sink, now)
+                .connect_rdp_host_detailed(
+                    &host,
+                    width,
+                    height,
+                    password,
+                    frame_sink,
+                    rdp_attempt.unwrap_or(0),
+                    now,
+                )
                 .await
         } else {
             state

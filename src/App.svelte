@@ -132,6 +132,21 @@
    * late native result or error cannot republish a session the user closed.
    */
   const connectAttempts = new Map<string, number>();
+
+  /**
+   * Monotonic connect sequence for one host.
+   *
+   * Seeding with `Date.now() * 1000` keeps the sequence increasing across a
+   * webview reload, when this map is empty but the native manager still holds
+   * the previous session's cancellation watermark. Both values stay below
+   * `Number.MAX_SAFE_INTEGER`.
+   */
+  function nextConnectAttempt(hostId: string): number {
+    const previous = connectAttempts.get(hostId) ?? Date.now() * 1000;
+    const next = previous + 1;
+    connectAttempts.set(hostId, next);
+    return next;
+  }
   /** Surfaced when the authoritative session read fails, instead of silently lying. */
   let sessionSyncError = $state<string | null>(null);
 
@@ -1308,9 +1323,11 @@
   /** Closes the live session for a host, if any, and re-syncs from the backend. */
   async function closeHostSession(hostId: string): Promise<void> {
     // Invalidate any in-flight connect before it can publish a session, and
-    // cancel a first RDP handshake that has no session record yet.
-    connectAttempts.set(hostId, (connectAttempts.get(hostId) ?? 0) + 1);
-    await cancelRdpConnect(hostId);
+    // cancel a first RDP handshake that has no session record yet. The attempt
+    // number travels with the cancel so a native task that has not started yet
+    // still observes the close before dialling.
+    const attempt = nextConnectAttempt(hostId);
+    await cancelRdpConnect(hostId, attempt);
     releaseRdpFrames(hostId);
     if (hostLifecycles[hostId]) {
       const nextLifecycles = { ...hostLifecycles };
@@ -1385,8 +1402,7 @@
     // Always start from a clean generation so a reconnect cannot inherit the
     // previous attempt's PTY, transfers or approvals.
     await closeHostSession(host.id);
-    const attempt = (connectAttempts.get(host.id) ?? 0) + 1;
-    connectAttempts.set(host.id, attempt);
+    const attempt = nextConnectAttempt(host.id);
 
     // Reset lifecycle summary on explicit connect/reconnect
     const initialConnectingSummary: HostLifecycleSummary = {
@@ -1412,14 +1428,15 @@
           ? await connectRdpSession(
               host.id,
               resolveRdpDesktopWidth(),
-              resolveRdpDesktopHeight()
+              resolveRdpDesktopHeight(),
+              attempt
             )
           : await connectSession(host.id);
       if (connectAttempts.get(host.id) !== attempt) {
         // The tab was closed while the native connect was in flight. Never
         // publish that late session; close it if it actually connected.
         if (session.status === 'connected' && session.sessionId) {
-          void closeSession(session.sessionId).catch(() => {});
+          await closeSession(session.sessionId).catch(() => {});
         }
         return closedDuringConnectSession(host);
       }

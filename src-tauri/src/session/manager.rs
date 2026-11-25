@@ -109,6 +109,35 @@ impl TestLockHooks {
     }
 }
 
+/// An RDP handshake that has not published a session record yet.
+#[derive(Clone)]
+struct PendingRdpConnect {
+    token: Arc<AtomicBool>,
+    /// Frontend connect sequence this handshake belongs to.
+    attempt: u64,
+}
+
+/// Removes the host's pending record on every return path, including early
+/// cancellation, so a subsequent connect can register its own token.
+struct PendingRdpConnectGuard {
+    pending: Arc<std::sync::RwLock<HashMap<String, PendingRdpConnect>>>,
+    host_id: String,
+    token: Arc<AtomicBool>,
+}
+
+impl Drop for PendingRdpConnectGuard {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.write() {
+            if pending
+                .get(&self.host_id)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.token, &self.token))
+            {
+                pending.remove(&self.host_id);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionManager {
     sessions: Arc<std::sync::RwLock<HashMap<String, TerminalSessionState>>>,
@@ -120,7 +149,13 @@ pub struct SessionManager {
     til_actors: Arc<std::sync::RwLock<HashMap<String, crate::session::til::TilSessionHandle>>>,
     rdp_actors: Arc<std::sync::RwLock<HashMap<String, crate::session::rdp::RdpSessionHandle>>>,
     /// Cancellation tokens for RDP handshakes that have no session record yet.
-    pending_rdp_connects: Arc<std::sync::RwLock<HashMap<String, Arc<AtomicBool>>>>,
+    pending_rdp_connects: Arc<std::sync::RwLock<HashMap<String, PendingRdpConnect>>>,
+    /// Highest frontend connect sequence cancelled per host.
+    ///
+    /// A cancellation can arrive before the native task has registered its
+    /// pending token, or after it was removed but before publication. Recording
+    /// the sequence lets a connect that has not started yet observe the close.
+    rdp_connect_cancellations: Arc<std::sync::RwLock<HashMap<String, u64>>>,
     rdp_certificates: crate::session::rdp_cert::RdpCertificateStore,
     event_sink: Arc<std::sync::RwLock<Arc<dyn TerminalEventSink>>>,
     transport: Arc<SshTransportHandler>,
@@ -157,6 +192,7 @@ impl Default for SessionManager {
             til_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             rdp_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             pending_rdp_connects: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            rdp_connect_cancellations: Arc::new(std::sync::RwLock::new(HashMap::new())),
             rdp_certificates: crate::session::rdp_cert::RdpCertificateStore::new(None),
             event_sink: Arc::new(std::sync::RwLock::new(Arc::new(InMemoryEventSink::new()))),
             transport,
@@ -206,6 +242,7 @@ impl SessionManager {
             til_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             rdp_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             pending_rdp_connects: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            rdp_connect_cancellations: Arc::new(std::sync::RwLock::new(HashMap::new())),
             rdp_certificates: crate::session::rdp_cert::RdpCertificateStore::new(None),
             event_sink: Arc::new(std::sync::RwLock::new(Arc::new(InMemoryEventSink::new()))),
             transport,
@@ -253,22 +290,50 @@ impl SessionManager {
         &self.rdp_certificates
     }
 
-    /// Cancels an RDP handshake that has not yet produced a session record.
+    /// Cancels the RDP handshake belonging to `attempt` (or any older one).
     ///
-    /// Returns true when a pending handshake existed. Safe to call after the
-    /// handshake finished (no-op).
-    pub fn cancel_pending_rdp_connect(&self, host_id: &str) -> bool {
+    /// The cancellation is recorded even when no pending token exists, so a
+    /// connect task that Tauri has not polled yet still observes the closed tab
+    /// before it dials. Returns true when a live pending handshake was marked.
+    pub fn cancel_pending_rdp_connect(&self, host_id: &str, attempt: u64) -> bool {
+        if let Ok(mut cancellations) = self.rdp_connect_cancellations.write() {
+            let entry = cancellations.entry(host_id.to_string()).or_insert(0);
+            *entry = (*entry).max(attempt);
+        } else {
+            return false;
+        }
+
         let pending = match self.pending_rdp_connects.read() {
             Ok(pending) => pending,
             Err(_) => return false,
         };
         match pending.get(host_id) {
-            Some(token) => {
-                token.store(true, Ordering::SeqCst);
+            Some(entry) if entry.attempt <= attempt => {
+                entry.token.store(true, Ordering::SeqCst);
                 true
             }
-            None => false,
+            _ => false,
         }
+    }
+
+    /// True when the host's connect sequence was cancelled at or after `attempt`.
+    fn rdp_connect_cancelled(&self, host_id: &str, attempt: u64) -> bool {
+        self.rdp_connect_cancellations
+            .read()
+            .map(|cancellations| {
+                cancellations
+                    .get(host_id)
+                    .is_some_and(|cancelled_through| attempt <= *cancelled_through)
+            })
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_rdp_connect_registered(&self, host_id: &str) -> bool {
+        self.pending_rdp_connects
+            .read()
+            .map(|pending| pending.contains_key(host_id))
+            .unwrap_or(false)
     }
 
     /// Attaches the durable RDP certificate pin store.
@@ -1784,6 +1849,7 @@ impl SessionManager {
         desktop_height: u16,
         password: String,
         frame_sink: Arc<dyn crate::session::rdp::RdpFrameSink>,
+        attempt: u64,
         now_utc: i64,
     ) -> (SessionInfo, bool) {
         let (session_id, is_reconnect) = {
@@ -1824,9 +1890,45 @@ impl SessionManager {
                 .pending_rdp_connects
                 .write()
                 .expect("lock pending RDP connects");
-            if let Some(old_token) = pending.insert(host.id.clone(), cancel_token.clone()) {
-                old_token.store(true, Ordering::SeqCst);
+            if let Some(old) = pending.insert(
+                host.id.clone(),
+                PendingRdpConnect {
+                    token: cancel_token.clone(),
+                    attempt,
+                },
+            ) {
+                old.token.store(true, Ordering::SeqCst);
             }
+        }
+        // Removes this attempt's host-scoped record on every return path,
+        // including cancellation before the handshake begins.
+        let _pending_guard = PendingRdpConnectGuard {
+            pending: self.pending_rdp_connects.clone(),
+            host_id: host.id.clone(),
+            token: cancel_token.clone(),
+        };
+
+        // The tab may have closed after the frontend sent this connect but
+        // before Tauri polled the command. Do not even open a socket then.
+        if self.rdp_connect_cancelled(&host.id, attempt) {
+            cancel_token.store(true, Ordering::SeqCst);
+        }
+        if cancel_token.load(Ordering::SeqCst) {
+            return (
+                SessionInfo {
+                    session_id,
+                    host_id: host.id.clone(),
+                    host_name: host.name.clone(),
+                    status: SessionStatus::Disconnected,
+                    connected_at_utc: None,
+                    last_activity_utc: now_utc,
+                    error_message: Some("RDP 连接已取消".to_string()),
+                    is_demo: false,
+                    pending_host_key_challenge: None,
+                    generation,
+                },
+                false,
+            );
         }
 
         self.invalidate_prior_challenges(&host.id, &session_id);
@@ -1856,26 +1958,15 @@ impl SessionManager {
             })
             .await;
 
-        {
-            let mut pending = self
-                .pending_rdp_connects
-                .write()
-                .expect("lock pending RDP connects");
-            if pending
-                .get(&host.id)
-                .is_some_and(|token| Arc::ptr_eq(token, &cancel_token))
-            {
-                pending.remove(&host.id);
-            }
-        }
-
         // A newer attempt (or an explicit disconnect/closed tab) owns the
         // session ID now, or the pending handshake was cancelled.
         let is_current = {
             let gens = self.session_generations.read().expect("lock generations");
             gens.get(&session_id).copied() == Some(generation)
         };
-        if !is_current || cancel_token.load(Ordering::SeqCst) {
+        let cancelled =
+            cancel_token.load(Ordering::SeqCst) || self.rdp_connect_cancelled(&host.id, attempt);
+        if !is_current || cancelled {
             if let Ok(handle) = outcome {
                 handle.close();
             }
@@ -1883,7 +1974,7 @@ impl SessionManager {
             if let Some(session) = sessions.get(&session_id) {
                 return (session.info.clone(), false);
             }
-            let message = if cancel_token.load(Ordering::SeqCst) {
+            let message = if cancelled {
                 "RDP 连接已取消"
             } else {
                 "连接尝试已被更新的会话代次覆盖"
@@ -2020,6 +2111,37 @@ impl SessionManager {
                 )
             }
         };
+
+        // Close the publication gap: the tab can be closed after the handshake
+        // returns but before the session becomes visible. Re-check here so a
+        // late cancellation never leaves a connected actor behind.
+        if cancel_token.load(Ordering::SeqCst) || self.rdp_connect_cancelled(&host.id, attempt) {
+            if connected {
+                if let Some(handle) = self
+                    .rdp_actors
+                    .write()
+                    .expect("lock rdp_actors")
+                    .remove(&session_id)
+                {
+                    handle.close();
+                }
+            }
+            return (
+                SessionInfo {
+                    session_id,
+                    host_id: host.id.clone(),
+                    host_name: host.name.clone(),
+                    status: SessionStatus::Disconnected,
+                    connected_at_utc: None,
+                    last_activity_utc: now_utc,
+                    error_message: Some("RDP 连接已取消".to_string()),
+                    is_demo: false,
+                    pending_host_key_challenge: None,
+                    generation,
+                },
+                false,
+            );
+        }
 
         let info = SessionInfo {
             session_id: session_id.clone(),
@@ -3917,21 +4039,26 @@ mod tests {
                         600,
                         "synthetic-password".to_string(),
                         Arc::new(NoopFrameSink),
+                        7,
                         1_700_000_000,
                     )
                     .await
             })
         };
 
-        let mut canceled = false;
+        let mut registered = false;
         for _ in 0..100 {
-            if manager.cancel_pending_rdp_connect(&host.id) {
-                canceled = true;
+            if manager.pending_rdp_connect_registered(&host.id) {
+                registered = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(canceled, "the pending handshake must be registered");
+        assert!(registered, "the pending handshake must be registered");
+        assert!(
+            manager.cancel_pending_rdp_connect(&host.id, 7),
+            "an in-flight handshake must be marked cancelled"
+        );
 
         let (info, connected) = tokio::time::timeout(Duration::from_secs(3), connect)
             .await
@@ -3949,6 +4076,89 @@ mod tests {
             "a cancelled handshake must not publish a session"
         );
         drop(listener);
+    }
+
+    /// A tab closed after the frontend sent connect but before Tauri polled the
+    /// command must be observed before any socket is opened.
+    #[tokio::test]
+    async fn test_rdp_cancel_before_connect_task_starts_skips_dial() {
+        struct NoopFrameSink;
+        impl crate::session::rdp::RdpFrameSink for NoopFrameSink {
+            fn send_frame(&self, _frame: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("stalled RDP listener");
+        let port = listener.local_addr().unwrap().port();
+        let manager = SessionManager::default();
+        let host = HostProfile {
+            id: "rdp-pre-cancel-host".to_string(),
+            name: "rdp-pre-cancel-host".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Rdp,
+            username: "alice".to_string(),
+            auth_method: AuthMethod::Password,
+            key_path: None,
+            group: "test".to_string(),
+            os: "Windows".to_string(),
+            notes: String::new(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 0,
+            serial_baud_rate: 0,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        assert!(
+            !manager.cancel_pending_rdp_connect(&host.id, 11),
+            "no native task has registered a pending token yet"
+        );
+        let (info, connected) = tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.connect_rdp_host_detailed(
+                &host,
+                800,
+                600,
+                uuid::Uuid::new_v4().to_string(),
+                Arc::new(NoopFrameSink),
+                11,
+                1_700_000_000,
+            ),
+        )
+        .await
+        .expect("pre-cancelled connect must return promptly");
+        assert!(!connected);
+        assert_eq!(info.status, SessionStatus::Disconnected);
+        assert!(info
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("取消"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), listener.accept())
+                .await
+                .is_err(),
+            "a pre-cancelled attempt must not dial the host"
+        );
+        assert!(manager.list_sessions().is_empty());
+        drop(listener);
+    }
+
+    #[test]
+    fn test_rdp_cancel_only_covers_its_attempt_and_older() {
+        let manager = SessionManager::default();
+        assert!(!manager.cancel_pending_rdp_connect("rdp-attempt-host", 4));
+        assert!(manager.rdp_connect_cancelled("rdp-attempt-host", 3));
+        assert!(manager.rdp_connect_cancelled("rdp-attempt-host", 4));
+        assert!(
+            !manager.rdp_connect_cancelled("rdp-attempt-host", 5),
+            "a reconnect after the closed tab must be allowed to dial"
+        );
     }
 
     /// A TIL host with a non-allowlisted shell must fail before spawning.

@@ -10,8 +10,17 @@
  */
 <script lang="ts">
   import type { HostItem, RdpInputEvent, SessionInfo } from '../types/workspace';
-  import { sendRdpInput, subscribeRdpFrames } from '../services/tauriClient';
+  import { subscribeRdpFrames } from '../services/tauriClient';
   import type { RdpFrame } from '../services/tauriClient';
+  import {
+    RDP_INPUT_BATCH_SIZE,
+    adoptRdpInputOwner,
+    enqueueRdpInput,
+    pressedRdpInputId,
+    registerRdpInputOwner,
+    releaseRdpInputOwner,
+  } from '../services/rdpInputCoordinator';
+  import type { RdpInputOwner } from '../services/rdpInputCoordinator';
 
   interface Props {
     activeHost?: HostItem | null;
@@ -20,40 +29,16 @@
 
   let { activeHost, activeSession }: Props = $props();
 
-  const MAX_INPUT_BATCH = 64;
-
   let canvasEl = $state<HTMLCanvasElement | null>(null);
   let hasFrame = $state(false);
   let errorMessage = $state<string | null>(null);
   let aspectRatio = $state('4 / 3');
 
-  type PressedInput = Extract<RdpInputEvent, { kind: 'key' | 'pointerButton' }>;
-  interface InputOwner {
-    sessionId: string;
-    generation: number;
-    pending: RdpInputEvent[];
-    held: Map<string, PressedInput>;
-    dispatched: Map<string, PressedInput>;
-    animationFrame: number;
-    sending: Promise<void> | null;
-  }
-
   const connectedSession = $derived(activeSession?.status === 'connected' && activeSession.hostId === activeHost?.id
     ? activeSession : null);
   const sessionId = $derived(connectedSession?.sessionId);
   const generation = $derived(connectedSession?.generation);
-  let input: InputOwner | null = null;
-  /** Latest owner per desktop identity, used to suppress stale releases. */
-  const activeInputOwners = new Map<string, InputOwner>();
-
-  function inputKey(owner: Pick<InputOwner, 'sessionId' | 'generation'>): string {
-    return `${owner.sessionId}:${owner.generation}`;
-  }
-
-  function hasNewerInputOwner(owner: InputOwner): boolean {
-    const current = activeInputOwners.get(inputKey(owner));
-    return current !== undefined && current !== owner;
-  }
+  let input: RdpInputOwner | null = null;
 
   function handleFrame(canvas: HTMLCanvasElement, frame: RdpFrame | null): void {
     if (!frame) {
@@ -88,7 +73,7 @@
     const epoch = generation;
     errorMessage = null;
     if (!id || !epoch) return;
-    const owner: InputOwner = {
+    const owner: RdpInputOwner = {
       sessionId: id,
       generation: epoch,
       pending: [],
@@ -98,43 +83,44 @@
       sending: null,
     };
     input = owner;
-    activeInputOwners.set(inputKey(owner), owner);
+    // Hand over the pressed state of a viewer that was switched away a moment
+    // ago. Registering first suppresses that viewer's now-stale releases.
+    const previous = registerRdpInputOwner(owner);
+    if (previous && previous !== owner) {
+      const adopted = adoptRdpInputOwner(previous, owner);
+      void adopted.then(
+        () => {
+          if (owner.sending === adopted) owner.sending = null;
+          if (isCurrent(owner)) scheduleInput(owner);
+        },
+        (error) => {
+          if (owner.sending === adopted) owner.sending = null;
+          if (isCurrent(owner)) {
+            errorMessage = error instanceof Error ? error.message : String(error);
+            scheduleInput(owner);
+          }
+        }
+      );
+    }
     return () => {
       input = null;
-      if (activeInputOwners.get(inputKey(owner)) === owner) {
-        activeInputOwners.delete(inputKey(owner));
-      }
       if (owner.animationFrame) cancelAnimationFrame(owner.animationFrame);
       owner.pending.length = 0;
-      // Release input already dispatched to this desktop after its final batch.
-      if (owner.dispatched.size > 0) {
-        void (owner.sending ?? Promise.resolve()).catch(() => {}).then(async () => {
-          // Switching away and immediately back to the same desktop replaces
-          // the owner; a late release must not break the new input stream.
-          if (hasNewerInputOwner(owner)) return;
-          const releases = Array.from(owner.dispatched.values(), (event) => ({ ...event, pressed: false }));
-          for (let i = 0; i < releases.length; i += MAX_INPUT_BATCH) {
-            if (hasNewerInputOwner(owner)) return;
-            await sendRdpInput(owner.sessionId, owner.generation, releases.slice(i, i + MAX_INPUT_BATCH));
-          }
-        }).catch(() => {});
-      }
+      // If a replacement owner exists it adopted the held keys instead; the
+      // coordinator suppresses this release so it cannot break new input.
+      void releaseRdpInputOwner(owner).catch(() => {});
     };
   });
 
-  function isCurrent(owner: InputOwner): boolean {
+  function isCurrent(owner: RdpInputOwner): boolean {
     return input === owner && owner.sessionId === sessionId && owner.generation === generation;
-  }
-
-  function pressedInputId(event: PressedInput): string {
-    return event.kind === 'key' ? `key:${event.code}` : `button:${event.button}`;
   }
 
   function queueEvent(event: RdpInputEvent): void {
     const owner = input;
     if (!owner || !isCurrent(owner)) return;
     if (event.kind === 'key' || event.kind === 'pointerButton') {
-      const id = pressedInputId(event);
+      const id = pressedRdpInputId(event);
       if (event.pressed) owner.held.set(id, event);
       else if (!owner.held.delete(id)) return;
     }
@@ -150,7 +136,7 @@
     scheduleInput(owner);
   }
 
-  function scheduleInput(owner: InputOwner): void {
+  function scheduleInput(owner: RdpInputOwner): void {
     if (!isCurrent(owner) || owner.animationFrame || owner.sending || !owner.pending.length) return;
     owner.animationFrame = requestAnimationFrame(() => {
       owner.animationFrame = 0;
@@ -158,13 +144,13 @@
     });
   }
 
-  async function flushInput(owner: InputOwner): Promise<void> {
+  async function flushInput(owner: RdpInputOwner): Promise<void> {
     if (!isCurrent(owner)) return;
-    const events = owner.pending.splice(0, MAX_INPUT_BATCH);
+    const events = owner.pending.splice(0, RDP_INPUT_BATCH_SIZE);
     const delivered = new Map(owner.dispatched);
     for (const event of events) {
       if (event.kind === 'key' || event.kind === 'pointerButton') {
-        const id = pressedInputId(event);
+        const id = pressedRdpInputId(event);
         if (event.pressed) {
           owner.dispatched.set(id, event);
           delivered.set(id, event);
@@ -173,7 +159,7 @@
         }
       }
     }
-    owner.sending = sendRdpInput(owner.sessionId, owner.generation, events);
+    owner.sending = enqueueRdpInput(owner, events);
     try {
       await owner.sending;
       owner.dispatched = delivered;

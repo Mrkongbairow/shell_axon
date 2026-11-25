@@ -52,7 +52,10 @@ keyboard/mouse input. The security design is in
     never the SSH known-hosts store.
   - `send_rdp_input` checks session status + generation and the actor generation.
   - Terminal text input and terminal resize reject RDP sessions.
-  - Disconnect, tab close, and reconnect cleanup cancel the RDP actor.
+  - Disconnect, tab close, and reconnect cleanup cancel the RDP actor. A
+    handshake carries a frontend connect sequence; cancellation records a
+    per-host watermark so a task Tauri has not polled yet never dials, and a
+    late connected result is explicitly closed instead of orphaned.
 - API / frontend
   - `connect_rdp_session` accepts a raw `Channel` and bounded desktop size;
     `send_rdp_input`, `list_rdp_certificates`, `remove_rdp_certificate` are
@@ -62,7 +65,9 @@ keyboard/mouse input. The security design is in
     displayed canvas back to the desktop.
   - Input is bound to the owning `(sessionId, generation)`: switching desktops
     drops queued events, and keys already dispatched receive their release event
-    on the original session only.
+    on the original session only. Input ownership and send ordering are shared
+    across viewer instances, so a rebuilt viewer re-presses keys that are still
+    held and a late release cannot overtake new input.
   - The frontend keeps an RGBA desktop snapshot per host. Listeners may register
     before the native connect returns, and reopening a tab replays the
     accumulated desktop instead of waiting for the next damage rectangle.
@@ -81,7 +86,7 @@ keyboard/mouse input. The security design is in
 
 - `cargo fmt --check`: exit 0.
 - `cargo clippy --all-targets --locked -- -D warnings`: exit 0.
-- `cargo test --locked`: **832 lib passed, 8 ignored; e2e_docker 29 passed**.
+- `cargo test --locked`: **836 lib passed, 8 ignored; e2e_docker 29 passed**.
 - In-process RDP fixture (`ironrdp-server 0.7`, self-signed rcgen certificate,
   hybrid/NLA, exact-match credentials) proves:
   - first use returns the exact certificate SHA-256 and sends no input;
@@ -92,7 +97,7 @@ keyboard/mouse input. The security design is in
     disconnected state;
   - a stalled negotiation times out and the client socket is closed;
   - a blocked certificate write leaves the last persisted pin intact.
-- Frontend: **61 files / 1023 tests passed**; `svelte-check` 0 errors/0 warnings;
+- Frontend: **64 files / 1031 tests passed**; `svelte-check` 0 errors/0 warnings;
   `npm run build` succeeded. New tests cover pre-connect frame delivery,
   accumulated-damage replay on reopen, queued/dispatched input ownership across
   desktop switches, and certificate/forwarding reliability.
