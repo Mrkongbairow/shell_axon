@@ -29,14 +29,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::session::socks5::{encode_connect_response, ProtocolError, ReplyCode};
 use crate::session::socks5_io::{negotiate_socks5_stream, NegotiationError};
-use crate::session::transport::{SshSessionHandle, TransportError};
+use crate::session::transport::SshSessionHandle;
 
 /// Maximum number of port-forward rules.
 ///
@@ -77,6 +76,7 @@ impl PortForwardType {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ForwardStatus {
+    Starting,
     Active,
     Paused,
     Error,
@@ -189,6 +189,7 @@ pub(crate) struct RemoteForwardRoute {
     pub(crate) target_port: u16,
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) stats: Arc<TunnelStats>,
+    ready: Arc<AtomicBool>,
 }
 
 /// Routes for `forwarded-tcpip` channels opened by the SSH server.
@@ -205,30 +206,126 @@ impl RemoteForwardTable {
         Self::default()
     }
 
-    pub(crate) fn insert(&self, port: u16, route: RemoteForwardRoute) -> Result<(), String> {
+    fn insert(&self, port: u16, route: RemoteForwardRoute) -> Result<(), String> {
         let mut routes = self
             .routes
             .lock()
             .map_err(|_| "远程转发路由表不可用".to_string())?;
         if routes.contains_key(&port) {
-            return Err(format!("远程监听端口 {} 已有转发规则", port));
+            return Err(format!("远程监听端口 {} 已有转发规则或正在停止", port));
+        }
+        if routes.len() >= MAX_PORT_FORWARDS {
+            return Err(format!(
+                "远程端口转发规则数量已达上限 ({MAX_PORT_FORWARDS})"
+            ));
         }
         routes.insert(port, route);
         Ok(())
     }
 
-    pub(crate) fn remove(&self, port: u16) -> Option<RemoteForwardRoute> {
-        self.routes.lock().ok()?.remove(&port)
+    fn remove(&self, port: u16, cancel: &Arc<AtomicBool>) {
+        if let Ok(mut routes) = self.routes.lock() {
+            if routes
+                .get(&port)
+                .is_some_and(|route| Arc::ptr_eq(&route.cancel, cancel))
+            {
+                routes.remove(&port);
+            }
+        }
     }
 
     pub(crate) fn get(&self, port: u16) -> Option<RemoteForwardRoute> {
-        self.routes.lock().ok()?.get(&port).cloned()
+        self.routes
+            .lock()
+            .ok()?
+            .get(&port)
+            .filter(|route| {
+                route.ready.load(Ordering::SeqCst) && !route.cancel.load(Ordering::SeqCst)
+            })
+            .cloned()
     }
 }
 
 #[derive(Debug, Default)]
 pub struct PortForwardManager {
     tunnels: Mutex<HashMap<String, ActiveTunnel>>,
+}
+
+/// Reserves one rule while the SSH round trip runs outside the operation gate.
+pub(crate) struct PendingRemoteForward<'a> {
+    manager: &'a PortForwardManager,
+    handle: Arc<SshSessionHandle>,
+    rule_id: String,
+    port: u16,
+    cancel: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    acknowledged: bool,
+}
+
+impl PendingRemoteForward<'_> {
+    pub(crate) async fn start(mut self) -> Result<PortForwardRule, String> {
+        self.handle
+            .request_remote_forward(self.port, &self.cancel)
+            .await
+            .map_err(|error| error.to_string())?;
+
+        // After the acknowledgement only this watcher is allowed to give up
+        // the route reservation, even if stop/delete won before publication.
+        let handle = self.handle.clone();
+        let cancel = self.cancel.clone();
+        let port = self.port;
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = wait_for_cancel(&cancel) => {}
+                _ = wait_for_cancel(&handle.cancel_token) => {}
+            }
+            cancel.store(true, Ordering::SeqCst);
+            let _ = handle.cancel_remote_forward(port).await;
+            handle.remote_forwards.remove(port, &cancel);
+        });
+        self.acknowledged = true;
+
+        let mut tunnels = self
+            .manager
+            .tunnels
+            .lock()
+            .map_err(|_| "端口规则状态不可用".to_string())?;
+        let tunnel = tunnels
+            .get_mut(&self.rule_id)
+            .filter(|tunnel| Arc::ptr_eq(&tunnel.cancel, &self.cancel))
+            .filter(|tunnel| tunnel.rule.status == ForwardStatus::Starting)
+            .ok_or_else(|| "远程端口转发在建立期间已停止".to_string())?;
+        if self.cancel.load(Ordering::SeqCst)
+            || self.handle.is_disconnected()
+            || self.handle.cancel_token.load(Ordering::SeqCst)
+        {
+            return Err("SSH 会话或转发规则在建立期间已停止".to_string());
+        }
+        tunnel.rule.status = ForwardStatus::Active;
+        tunnel.rule.is_tunnel = true;
+        self.ready.store(true, Ordering::SeqCst);
+        Ok(tunnel.rule.clone())
+    }
+}
+
+impl Drop for PendingRemoteForward<'_> {
+    fn drop(&mut self) {
+        if self.ready.load(Ordering::SeqCst) {
+            return;
+        }
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Ok(mut tunnels) = self.manager.tunnels.lock() {
+            if tunnels.get(&self.rule_id).is_some_and(|tunnel| {
+                Arc::ptr_eq(&tunnel.cancel, &self.cancel)
+                    && tunnel.rule.status == ForwardStatus::Starting
+            }) {
+                tunnels.remove(&self.rule_id);
+            }
+        }
+        if !self.acknowledged {
+            self.handle.remote_forwards.remove(self.port, &self.cancel);
+        }
+    }
 }
 
 impl PortForwardManager {
@@ -351,22 +448,17 @@ impl PortForwardManager {
         handle: Option<Arc<SshSessionHandle>>,
     ) -> Result<PortForwardRule, String> {
         if rule.forward_type == PortForwardType::Remote {
-            return self.start_remote_forward(rule, handle).await;
+            return self.prepare_remote_forward(rule, handle)?.start().await;
         }
         self.start_forward_sync(rule, handle)
     }
 
-    /// Requests a server-side listener and registers the route used by
-    /// `forwarded-tcpip` channels.
-    ///
-    /// The remote bind address is fixed at `127.0.0.1`; the local target is
-    /// restricted to `127.0.0.1` by `validate_rule`. A rule is published only
-    /// after the server accepts the forwarding request.
-    async fn start_remote_forward(
+    /// Reserves a rule and its server-side port without doing network I/O.
+    pub(crate) fn prepare_remote_forward(
         &self,
         mut rule: PortForwardRule,
         handle: Option<Arc<SshSessionHandle>>,
-    ) -> Result<PortForwardRule, String> {
+    ) -> Result<PendingRemoteForward<'_>, String> {
         let target = Self::validate_rule(&rule)?;
         let ForwardTarget::Remote {
             host: target_host,
@@ -391,18 +483,15 @@ impl PortForwardManager {
             return Err("SSH 会话已断开或已取消".to_string());
         }
 
-        // Pre-flight checks; the lock is released before the network round-trip.
-        {
-            let tunnels = self
-                .tunnels
-                .lock()
-                .map_err(|_| "端口规则状态不可用".to_string())?;
-            if !rule.id.is_empty() && tunnels.contains_key(&rule.id) {
-                return Err("端口规则 ID 已存在".to_string());
-            }
-            if tunnels.len() >= MAX_PORT_FORWARDS {
-                return Err(format!("端口转发规则数量已达上限 ({})", MAX_PORT_FORWARDS));
-            }
+        let mut tunnels = self
+            .tunnels
+            .lock()
+            .map_err(|_| "端口规则状态不可用".to_string())?;
+        if !rule.id.is_empty() && tunnels.contains_key(&rule.id) {
+            return Err("端口规则 ID 已存在".to_string());
+        }
+        if tunnels.len() >= MAX_PORT_FORWARDS {
+            return Err(format!("端口转发规则数量已达上限 ({MAX_PORT_FORWARDS})"));
         }
 
         let id = if rule.id.is_empty() {
@@ -411,95 +500,43 @@ impl PortForwardManager {
             rule.id.clone()
         };
         rule.id = id.clone();
-        rule.status = ForwardStatus::Active;
+        rule.status = ForwardStatus::Starting;
         rule.error_message = None;
-        rule.is_tunnel = true;
+        rule.is_tunnel = false;
 
         let cancel = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(TunnelStats::default());
+        let port = rule.local_port;
         handle.remote_forwards.insert(
-            rule.local_port,
+            port,
             RemoteForwardRoute {
                 target_host,
                 target_port,
                 cancel: cancel.clone(),
                 stats: stats.clone(),
+                ready: ready.clone(),
             },
         )?;
 
-        if let Err(error) = handle.request_remote_forward(rule.local_port).await {
-            handle.remote_forwards.remove(rule.local_port);
-            return Err(format!("请求远程端口转发失败: {}", error));
-        }
-
-        // Publish after the server accepted, re-checking bounds that could have
-        // changed while the lock was released for the network round-trip. The
-        // guard is confined to this scope so the async function stays `Send`.
-        #[derive(Clone, Copy)]
-        enum PublishOutcome {
-            Published,
-            Conflict,
-            Unavailable,
-        }
-        let publish = match self.tunnels.lock() {
-            Ok(mut tunnels) => {
-                if (!rule.id.is_empty() && tunnels.contains_key(&rule.id))
-                    || tunnels.len() >= MAX_PORT_FORWARDS
-                {
-                    PublishOutcome::Conflict
-                } else {
-                    tunnels.insert(
-                        id.clone(),
-                        ActiveTunnel {
-                            rule: rule.clone(),
-                            cancel: cancel.clone(),
-                            stats,
-                            listener: None,
-                        },
-                    );
-                    PublishOutcome::Published
-                }
-            }
-            Err(_) => PublishOutcome::Unavailable,
-        };
-
-        match publish {
-            PublishOutcome::Published => {}
-            PublishOutcome::Conflict | PublishOutcome::Unavailable => {
-                handle.remote_forwards.remove(rule.local_port);
-                let _ = handle.cancel_remote_forward(rule.local_port).await;
-                return Err(if matches!(publish, PublishOutcome::Conflict) {
-                    "端口转发规则在建立期间发生冲突或已达上限".to_string()
-                } else {
-                    "端口规则状态不可用".to_string()
-                });
-            }
-        }
-
-        // Stop/delete/disconnect only flips the cancel flag; this watcher owns
-        // the asynchronous remote cancel and removes the route immediately so
-        // new forwarded channels are refused.
-        let watcher_handle = handle.clone();
-        let watcher_cancel = cancel.clone();
-        let remote_port = rule.local_port;
-        tokio::spawn(async move {
-            wait_for_cancel(&watcher_cancel).await;
-            watcher_handle.remote_forwards.remove(remote_port);
-            let _ = watcher_handle.cancel_remote_forward(remote_port).await;
-        });
-
-        // A disconnect can race the request/publication window. Fail closed and
-        // tear down the rule rather than exposing a dead active entry.
-        if handle.is_disconnected()
-            || handle.cancel_token.load(Ordering::SeqCst)
-            || handle.generation != rule.session_generation
-        {
-            cancel.store(true, Ordering::SeqCst);
-            let _ = self.delete_forward(&id);
-            return Err("SSH 会话在远程转发建立期间断开或代次已变更".to_string());
-        }
-
-        Ok(rule)
+        tunnels.insert(
+            id.clone(),
+            ActiveTunnel {
+                rule,
+                cancel: cancel.clone(),
+                stats,
+                listener: None,
+            },
+        );
+        Ok(PendingRemoteForward {
+            manager: self,
+            handle,
+            rule_id: id,
+            port,
+            cancel,
+            ready,
+            acknowledged: false,
+        })
     }
 
     /// Synchronously binds a loopback listener and publishes the active tunnel or reservation.
@@ -861,7 +898,11 @@ async fn handle_socks5_connection(
                 // Greeting failures (bad version / no methods) are terminal without
                 // a CONNECT reply; request-stage failures get their RFC mapping.
                 if is_request_stage_protocol_error(&error) {
-                    let _ = write_socks5_reply(&mut local, error.to_reply_code()).await;
+                    let _ = tokio::time::timeout_at(
+                        deadline,
+                        write_socks5_reply(&mut local, error.to_reply_code()),
+                    )
+                    .await;
                 }
                 return;
             }
@@ -883,33 +924,26 @@ async fn handle_socks5_connection(
     let originator_host = peer.ip().to_string();
     let originator_port = u32::from(peer.port());
 
-    // Keep the open future owned so a late SSH confirmation can be closed
-    // explicitly if the client goes away or the absolute budget expires.
-    let mut open = Box::pin(handle.open_direct_tcpip_owned(
-        target_host,
-        target_port,
-        originator_host,
-        originator_port,
-    ));
-
-    let opened = tokio::select! {
-        biased;
-        _ = wait_for_cancel(&cancel) => None,
-        _ = tokio::time::sleep_until(deadline) => None,
-        result = open.as_mut() => Some(result),
-    };
-
-    let channel = match opened {
-        Some(Ok(channel)) => channel,
-        Some(Err(_)) => {
-            let _ = write_socks5_reply(&mut local, ReplyCode::GeneralFailure).await;
-            return;
-        }
-        None => {
+    let channel = match handle
+        .open_direct_tcpip_until(
+            &target_host,
+            target_port,
+            &originator_host,
+            originator_port,
+            deadline,
+            &cancel,
+        )
+        .await
+    {
+        Ok(channel) => channel,
+        Err(_) => {
             if !cancel.load(Ordering::SeqCst) {
-                let _ = write_socks5_reply(&mut local, ReplyCode::GeneralFailure).await;
+                let _ = tokio::time::timeout_at(
+                    deadline,
+                    write_socks5_reply(&mut local, ReplyCode::GeneralFailure),
+                )
+                .await;
             }
-            spawn_late_channel_cleanup(open);
             return;
         }
     };
@@ -917,34 +951,23 @@ async fn handle_socks5_connection(
     if cancel.load(Ordering::SeqCst)
         || handle.is_disconnected()
         || handle.generation != expected_generation
+        || tokio::time::Instant::now() >= deadline
+        || !matches!(
+            tokio::time::timeout_at(deadline, write_socks5_reply(&mut local, ReplyCode::Success))
+                .await,
+            Ok(Ok(()))
+        )
     {
-        let _ = channel.close().await;
-        return;
-    }
-
-    if write_socks5_reply(&mut local, ReplyCode::Success)
-        .await
-        .is_err()
-    {
-        let _ = channel.close().await;
+        if tokio::time::timeout(Duration::from_secs(1), channel.close())
+            .await
+            .is_err()
+        {
+            handle.abort_transport();
+        }
         return;
     }
 
     relay_streams(local, channel.into_stream(), cancel, stats).await;
-}
-
-/// Closes an SSH channel that arrives after its SOCKS5 client is gone.
-fn spawn_late_channel_cleanup<F>(open: Pin<Box<F>>)
-where
-    F: std::future::Future<Output = Result<russh::Channel<russh::client::Msg>, TransportError>>
-        + Send
-        + 'static,
-{
-    tokio::spawn(async move {
-        if let Ok(channel) = open.await {
-            let _ = channel.close().await;
-        }
-    });
 }
 
 /// True for errors raised while parsing the CONNECT request (not the greeting).
@@ -1015,16 +1038,18 @@ pub(crate) async fn relay_remote_forward_channel(
         return;
     }
 
-    let active = route.stats.active_connections.load(Ordering::SeqCst);
-    if active >= MAX_ACTIVE_CONNECTIONS {
+    if route
+        .stats
+        .active_connections
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
+            (active < MAX_ACTIVE_CONNECTIONS).then_some(active + 1)
+        })
+        .is_err()
+    {
         let _ = channel.close().await;
         return;
     }
 
-    route
-        .stats
-        .active_connections
-        .fetch_add(1, Ordering::SeqCst);
     route.stats.total_connections.fetch_add(1, Ordering::SeqCst);
 
     let target = format!("{}:{}", route.target_host, route.target_port);

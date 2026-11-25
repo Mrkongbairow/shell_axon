@@ -1007,6 +1007,8 @@
                     <span class="saved-status-tag" data-testid={`saved-pf-state-${row.definition.id}`}>
                       端口已预留（未转发）
                     </span>
+                  {:else if row.runtime.status === 'starting'}
+                    <span class="saved-status-tag" data-testid={`saved-pf-state-${row.definition.id}`}>正在启动</span>
                   {:else if row.runtime.status === 'paused'}
                     <span class="saved-status-tag" data-testid={`saved-pf-state-${row.definition.id}`}>已暂停</span>
                   {:else if row.runtime.status === 'error' || row.runtime.errorMessage}

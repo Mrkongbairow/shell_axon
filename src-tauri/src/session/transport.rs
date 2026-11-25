@@ -14,14 +14,21 @@ use crate::hosts::model::{AuthMethod, HostProfile, HostProtocol};
 use crate::settings::secrets::{
     host_passphrase_key, host_password_key, host_private_key_key, SecretStore,
 };
+use futures_util::future::{AbortHandle, AbortRegistration, Abortable};
 use russh::keys::PublicKey;
 use russh::keys::PublicKeyBase64;
 use std::collections::{HashMap, HashSet};
+use std::future::{pending, poll_fn, Future, Pending};
+use std::io;
 use std::net::SocketAddr;
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
+use tokio::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct TransportConfig {
@@ -168,7 +175,7 @@ impl russh::client::Handler for SshClientHandler {
         connected_port: u32,
         _originator_address: &str,
         _originator_port: u32,
-        _session: &mut russh::client::Session,
+        session: &mut russh::client::Session,
     ) -> Result<(), Self::Error> {
         if connected_address == "127.0.0.1" {
             if let Ok(port) = u16::try_from(connected_port) {
@@ -183,8 +190,7 @@ impl russh::client::Handler for SshClientHandler {
 
         // No matching route, wrong bind address, or cancelled rule: close the
         // channel without dialling any local service.
-        let _ = channel.close().await;
-        Ok(())
+        session.close(channel.id())
     }
 
     async fn disconnected(
@@ -318,6 +324,63 @@ impl AtomicSftpGate {
 }
 
 /// Active authenticated SSH session holding a live protocol handle.
+/// russh does not expose cancellation of an unconfirmed channel or forwarding
+/// request. Wake its I/O and close the old connection when the outcome is unknown.
+struct AbortableSshIo<S> {
+    stream: Option<S>,
+    closed: Abortable<Pending<()>>,
+}
+
+impl<S: Unpin> AbortableSshIo<S> {
+    fn new(stream: S, registration: AbortRegistration) -> Self {
+        Self {
+            stream: Some(stream),
+            closed: Abortable::new(pending(), registration),
+        }
+    }
+
+    fn stream(&mut self, cx: &mut Context<'_>) -> io::Result<Pin<&mut S>> {
+        if Pin::new(&mut self.closed).poll(cx).is_ready() {
+            self.stream.take();
+        }
+        self.stream
+            .as_mut()
+            .map(Pin::new)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionAborted))
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for AbortableSshIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.stream(cx)?.poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for AbortableSshIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.stream(cx)?.poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.stream(cx)?.poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.stream(cx)?.poll_shutdown(cx)
+    }
+}
+
+const FORWARD_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const SSH_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+
 #[derive(Clone)]
 pub struct SshSessionHandle {
     pub session_id: String,
@@ -329,10 +392,24 @@ pub struct SshSessionHandle {
     pub generation: u64,
     pub connected_at_utc: i64,
     pub disconnected: Arc<AtomicBool>,
+    abort_io: AbortHandle,
     pub(crate) atomic_sftp_gate: Arc<AtomicSftpGate>,
     pub(crate) keepalive_timeout_signalled: Arc<AtomicBool>,
     /// Shared with the client handler; maps server-side listen ports to loopback targets.
     pub(crate) remote_forwards: Arc<RemoteForwardTable>,
+}
+
+struct PendingForwardRequest<'a> {
+    session: &'a SshSessionHandle,
+    polled: bool,
+}
+
+impl Drop for PendingForwardRequest<'_> {
+    fn drop(&mut self) {
+        if self.polled {
+            self.session.abort_transport();
+        }
+    }
 }
 
 impl SshSessionHandle {
@@ -410,34 +487,29 @@ impl SshSessionHandle {
             .map_err(|e| TransportError::ProtocolError(format!("打开端口转发通道失败: {}", e)))
     }
 
-    /// Opens a direct-tcpip channel as a `'static` future.
-    ///
-    /// The dynamic-forward runtime needs to keep waiting for a channel that was
-    /// requested just before its handshake deadline or cancellation. Dropping the
-    /// borrowed [`Self::open_direct_tcpip`] future cannot guarantee that a late
-    /// server confirmation is cleaned up, so this variant owns the client handle
-    /// and can be moved into a cleanup task that closes a late channel.
-    pub(crate) fn open_direct_tcpip_owned(
+    /// Opens a channel within a shared deadline, including waiting for the handle.
+    pub(crate) async fn open_direct_tcpip_until(
         &self,
-        target_host: String,
+        target_host: &str,
         target_port: u32,
-        originator_host: String,
+        originator_host: &str,
         originator_port: u32,
-    ) -> impl std::future::Future<Output = Result<russh::Channel<russh::client::Msg>, TransportError>>
-           + 'static {
-        let client = self.client_handle.clone();
-        async move {
-            let client = client.lock().await;
-            client
-                .channel_open_direct_tcpip(
-                    target_host,
-                    target_port,
-                    originator_host,
-                    originator_port,
-                )
-                .await
-                .map_err(|e| TransportError::ProtocolError(format!("打开端口转发通道失败: {}", e)))
-        }
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> Result<russh::Channel<russh::client::Msg>, TransportError> {
+        let client = self.lock_forward_client(deadline, stop).await?;
+        self.await_forward_reply(
+            deadline,
+            stop,
+            "打开端口转发通道",
+            client.channel_open_direct_tcpip(
+                target_host,
+                target_port,
+                originator_host,
+                originator_port,
+            ),
+        )
+        .await
     }
 
     /// Asks the SSH server to listen on its loopback and forward back to us.
@@ -445,36 +517,149 @@ impl SshSessionHandle {
     /// The bind address is fixed at `127.0.0.1`; callers cannot choose a wider
     /// bind. A server denial is returned as an error and no route is published
     /// by the caller.
-    pub(crate) async fn request_remote_forward(&self, port: u16) -> Result<(), TransportError> {
-        let client = self.client_handle.lock().await;
-        client
-            .tcpip_forward("127.0.0.1", u32::from(port))
-            .await
-            .map(|_| ())
-            .map_err(|e| TransportError::ProtocolError(format!("请求远程端口转发失败: {}", e)))
+    pub(crate) async fn request_remote_forward(
+        &self,
+        port: u16,
+        stop: &AtomicBool,
+    ) -> Result<(), TransportError> {
+        let deadline = Instant::now() + FORWARD_REQUEST_TIMEOUT;
+        let client = self.lock_forward_client(deadline, stop).await?;
+        self.await_forward_reply(
+            deadline,
+            stop,
+            "请求远程端口转发",
+            client.tcpip_forward("127.0.0.1", u32::from(port)),
+        )
+        .await
+        .map(|_| ())
     }
 
-    /// Best-effort removal of a server-side remote-forward listener.
+    /// Removes a confirmed remote listener. Close the session if it cannot
+    /// confirm removal, so a subsequent rule cannot inherit the old listener.
     pub(crate) async fn cancel_remote_forward(&self, port: u16) -> Result<(), TransportError> {
-        let client = self.client_handle.lock().await;
-        client
-            .cancel_tcpip_forward("127.0.0.1", u32::from(port))
+        let result = async {
+            let deadline = Instant::now() + FORWARD_REQUEST_TIMEOUT;
+            let client = self
+                .lock_forward_client(deadline, &self.cancel_token)
+                .await?;
+            self.await_forward_reply(
+                deadline,
+                &self.cancel_token,
+                "取消远程端口转发",
+                client.cancel_tcpip_forward("127.0.0.1", u32::from(port)),
+            )
             .await
-            .map_err(|e| TransportError::ProtocolError(format!("取消远程端口转发失败: {}", e)))
+        }
+        .await;
+        if result.is_err() {
+            self.abort_transport();
+        }
+        result
+    }
+
+    fn forward_stopped(&self, stop: &AtomicBool) -> bool {
+        stop.load(Ordering::SeqCst)
+            || self.cancel_token.load(Ordering::SeqCst)
+            || self.is_disconnected()
+    }
+
+    async fn wait_for_forward_stop(&self, stop: &AtomicBool) {
+        while !self.forward_stopped(stop) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    fn check_forward_request(
+        &self,
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> Result<(), TransportError> {
+        if self.forward_stopped(stop) {
+            return Err(TransportError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(TransportError::ConnectionTimeout(
+                self.host.clone(),
+                self.port,
+            ));
+        }
+        Ok(())
+    }
+
+    async fn lock_forward_client(
+        &self,
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> Result<AsyncMutexGuard<'_, russh::client::Handle<SshClientHandler>>, TransportError> {
+        self.check_forward_request(deadline, stop)?;
+        tokio::select! {
+            biased;
+            _ = self.wait_for_forward_stop(stop) => Err(TransportError::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(TransportError::ConnectionTimeout(self.host.clone(), self.port)),
+            client = self.lock_client() => Ok(client),
+        }
+    }
+
+    async fn await_forward_reply<T>(
+        &self,
+        deadline: Instant,
+        stop: &AtomicBool,
+        action: &str,
+        request: impl Future<Output = Result<T, russh::Error>>,
+    ) -> Result<T, TransportError> {
+        let mut pending_request = PendingForwardRequest {
+            session: self,
+            polled: false,
+        };
+        let mut request = pin!(request);
+        let result = tokio::select! {
+            biased;
+            _ = self.wait_for_forward_stop(stop) => Err(TransportError::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(TransportError::ConnectionTimeout(self.host.clone(), self.port)),
+            result = poll_fn(|cx| {
+                self.check_forward_request(deadline, stop)?;
+                pending_request.polled = true;
+                request.as_mut().poll(cx).map(Ok)
+            }) => result,
+        };
+        match result {
+            Ok(reply) => {
+                pending_request.polled = false;
+                reply.map_err(|error| {
+                    TransportError::ProtocolError(format!("{action}失败: {error}"))
+                })
+            }
+            Err(error) if pending_request.polled => Err(TransportError::ProtocolError(format!(
+                "{action}的结果无法确认 ({error})，SSH 会话已关闭，请重新连接"
+            ))),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn abort_transport(&self) {
+        self.disconnected.store(true, Ordering::SeqCst);
+        self.cancel_token.store(true, Ordering::SeqCst);
+        self.abort_io.abort();
     }
 
     /// Explicitly disconnects and closes the SSH transport once.
     pub async fn disconnect(&self) -> Result<(), TransportError> {
         self.cancel_token.store(true, Ordering::SeqCst);
         if !self.disconnected.swap(true, Ordering::SeqCst) {
-            let client = self.client_handle.lock().await;
-            let _ = client
-                .disconnect(
-                    russh::Disconnect::ByApplication,
-                    "Disconnected by user",
-                    "en",
-                )
-                .await;
+            let result = tokio::time::timeout(SSH_DISCONNECT_TIMEOUT, async {
+                let client = self.lock_client().await;
+                client
+                    .disconnect(
+                        russh::Disconnect::ByApplication,
+                        "Disconnected by user",
+                        "en",
+                    )
+                    .await
+            })
+            .await;
+            if !matches!(result, Ok(Ok(()))) {
+                self.abort_transport();
+            }
         }
         Ok(())
     }
@@ -895,7 +1080,14 @@ impl SshTransportHandler {
 
             let outcome = if let Some(parent) = &upstream_handle {
                 let channel = match parent
-                    .open_direct_tcpip(hop.host.trim(), u32::from(hop.port), "127.0.0.1", 0)
+                    .open_direct_tcpip_until(
+                        hop.host.trim(),
+                        u32::from(hop.port),
+                        "127.0.0.1",
+                        0,
+                        Instant::now() + self.config.timeout,
+                        cancel_token,
+                    )
                     .await
                 {
                     Ok(channel) => channel,
@@ -986,7 +1178,14 @@ impl SshTransportHandler {
             };
         };
         let channel = match parent
-            .open_direct_tcpip(host.host.trim(), u32::from(host.port), "127.0.0.1", 0)
+            .open_direct_tcpip_until(
+                host.host.trim(),
+                u32::from(host.port),
+                "127.0.0.1",
+                0,
+                Instant::now() + self.config.timeout,
+                cancel_token,
+            )
             .await
         {
             Ok(channel) => channel,
@@ -1316,14 +1515,25 @@ impl SshTransportHandler {
         };
 
         let client_config = Arc::new(build_russh_client_config());
+        let (abort_io, registration) = AbortHandle::new_pair();
 
         let connect_result = tokio::time::timeout(self.config.timeout, async move {
             match dialed {
                 SshDial::Tcp(stream) => {
-                    russh::client::connect_stream(client_config, stream, handler).await
+                    russh::client::connect_stream(
+                        client_config,
+                        AbortableSshIo::new(stream, registration),
+                        handler,
+                    )
+                    .await
                 }
                 SshDial::Jump(stream) => {
-                    russh::client::connect_stream(client_config, stream, handler).await
+                    russh::client::connect_stream(
+                        client_config,
+                        AbortableSshIo::new(stream, registration),
+                        handler,
+                    )
+                    .await
                 }
             }
         })
@@ -1853,6 +2063,7 @@ impl SshTransportHandler {
             generation,
             connected_at_utc: now_utc,
             disconnected,
+            abort_io,
             atomic_sftp_gate: Arc::new(AtomicSftpGate::new()),
             keepalive_timeout_signalled,
             remote_forwards,
@@ -2053,6 +2264,7 @@ impl SshSessionHandle {
             generation,
             connected_at_utc,
             disconnected,
+            abort_io: AbortHandle::new_pair().0,
             atomic_sftp_gate: Arc::new(AtomicSftpGate::new()),
             keepalive_timeout_signalled: Arc::new(AtomicBool::new(false)),
             remote_forwards: Arc::new(RemoteForwardTable::new()),
@@ -2081,6 +2293,7 @@ impl SshSessionHandle {
             generation,
             connected_at_utc,
             disconnected,
+            abort_io: AbortHandle::new_pair().0,
             atomic_sftp_gate: Arc::new(AtomicSftpGate::new()),
             keepalive_timeout_signalled,
             remote_forwards: Arc::new(RemoteForwardTable::new()),
@@ -3319,6 +3532,65 @@ pub mod tests {
         // Repeated disconnect is a safe, idempotent no-op
         assert!(handle.disconnect().await.is_ok());
         assert!(cloned_handle.disconnect().await.is_ok());
+
+        let next_cancel = Arc::new(AtomicBool::new(false));
+        assert!(matches!(
+            handler
+                .connect(&host, "sess-shared-01", &next_cancel, 1700000020)
+                .await,
+            ConnectionAttemptOutcome::Connected { .. }
+        ));
+        let next = handler.get_session_handle("sess-shared-01").await.unwrap();
+        let stop = AtomicBool::new(false);
+        let budget = Duration::from_millis(100);
+        let target = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        {
+            let client = next.lock_client().await;
+            let result = next
+                .open_direct_tcpip_until(
+                    "127.0.0.1",
+                    u32::from(target.local_addr().unwrap().port()),
+                    "127.0.0.1",
+                    0,
+                    Instant::now() + budget,
+                    &stop,
+                )
+                .await;
+            assert!(matches!(result, Err(TransportError::ConnectionTimeout(..))));
+            assert!(!next.is_disconnected(), "no request was dispatched");
+            drop(client);
+        }
+
+        // Model an unanswered RPC after its first poll and verify that the real
+        // SSH I/O driver closes, even with the client's mutex still held.
+        let client = next.lock_client().await;
+        let mut polled = false;
+        let result = next
+            .await_forward_reply::<()>(
+                Instant::now() + budget,
+                &stop,
+                "test forwarding request",
+                poll_fn(|_| {
+                    polled = true;
+                    Poll::Pending
+                }),
+            )
+            .await;
+        assert!(polled);
+        assert!(
+            matches!(result, Err(TransportError::ProtocolError(reason)) if reason.contains("重新连接"))
+        );
+        assert!(next.is_disconnected());
+        assert!(next_cancel.load(Ordering::SeqCst));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !client.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the old SSH transport must actually close");
     }
 
     #[tokio::test]

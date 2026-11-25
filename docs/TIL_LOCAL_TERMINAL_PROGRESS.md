@@ -54,6 +54,9 @@ Dependency: `portable-pty` 0.9 (MIT).
 
 ## 5. Not covered
 
+- 2026-11-25: the host form no longer submits hidden SSH credential drafts when
+  switching to TIL, and `set_host_credentials` rejects TIL host records outright.
+  See `docs/TRANSPORT_RELIABILITY_20261125.md`.
 - Per-host shell arguments, environment profiles, or working-directory choice.
 - Serial/RDP/VNC integration in this transport. Serial and the restricted RDP viewer
   are separate transports; VNC remains unimplemented.

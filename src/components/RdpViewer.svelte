@@ -9,10 +9,9 @@
  * rectangle. Pixels are treated as untrusted data, not as text or markup.
  */
 <script lang="ts">
-  import { onDestroy } from 'svelte';
-  import type { HostItem, SessionInfo } from '../types/workspace';
+  import type { HostItem, RdpInputEvent, SessionInfo } from '../types/workspace';
   import { sendRdpInput, subscribeRdpFrames } from '../services/tauriClient';
-  import type { RdpInputEvent } from '../types/workspace';
+  import type { RdpFrame } from '../services/tauriClient';
 
   interface Props {
     activeHost?: HostItem | null;
@@ -21,7 +20,6 @@
 
   let { activeHost, activeSession }: Props = $props();
 
-  const FRAME_HEADER_BYTES = 20;
   const MAX_INPUT_BATCH = 64;
 
   let canvasEl = $state<HTMLCanvasElement | null>(null);
@@ -29,35 +27,31 @@
   let errorMessage = $state<string | null>(null);
   let aspectRatio = $state('4 / 3');
 
-  let pendingEvents: RdpInputEvent[] = [];
-  let animationFrame = 0;
-  const pressedCodes = new Set<string>();
+  type PressedInput = Extract<RdpInputEvent, { kind: 'key' | 'pointerButton' }>;
+  interface InputOwner {
+    sessionId: string;
+    generation: number;
+    pending: RdpInputEvent[];
+    held: Map<string, PressedInput>;
+    dispatched: Map<string, PressedInput>;
+    animationFrame: number;
+    sending: Promise<void> | null;
+  }
 
-  function handleFrame(buffer: ArrayBuffer): void {
-    if (buffer.byteLength < FRAME_HEADER_BYTES) return;
-    const view = new DataView(buffer);
-    const x = view.getUint16(4, true);
-    const y = view.getUint16(6, true);
-    const width = view.getUint16(8, true);
-    const height = view.getUint16(10, true);
-    const desktopWidth = view.getUint16(12, true);
-    const desktopHeight = view.getUint16(14, true);
+  const connectedSession = $derived(activeSession?.status === 'connected' && activeSession.hostId === activeHost?.id
+    ? activeSession : null);
+  const sessionId = $derived(connectedSession?.sessionId);
+  const generation = $derived(connectedSession?.generation);
+  let input: InputOwner | null = null;
 
-    if (
-      width === 0 ||
-      height === 0 ||
-      desktopWidth === 0 ||
-      desktopHeight === 0 ||
-      x + width > desktopWidth ||
-      y + height > desktopHeight
-    ) {
+  function handleFrame(canvas: HTMLCanvasElement, frame: RdpFrame | null): void {
+    if (!frame) {
+      canvas.width = 0;
+      canvas.height = 0;
+      hasFrame = false;
       return;
     }
-    const expectedBytes = width * height * 4;
-    if (buffer.byteLength !== FRAME_HEADER_BYTES + expectedBytes) return;
-
-    const canvas = canvasEl;
-    if (!canvas) return;
+    const { x, y, width, height, desktopWidth, desktopHeight, pixels } = frame;
     if (canvas.width !== desktopWidth || canvas.height !== desktopHeight) {
       canvas.width = desktopWidth;
       canvas.height = desktopHeight;
@@ -66,64 +60,110 @@
     const context = canvas.getContext('2d');
     if (!context) return;
 
-    const pixels = new Uint8ClampedArray(buffer, FRAME_HEADER_BYTES, expectedBytes);
     context.putImageData(new ImageData(pixels, width, height), x, y);
     hasFrame = true;
   }
 
   $effect(() => {
     const hostId = activeHost?.id;
-    if (!hostId) return;
-    hasFrame = false;
+    const canvas = canvasEl;
+    if (!hostId || !canvas) return;
+    handleFrame(canvas, null);
+    return subscribeRdpFrames(hostId, (frame) => handleFrame(canvas, frame));
+  });
+
+  $effect(() => {
+    const id = sessionId;
+    const epoch = generation;
     errorMessage = null;
-    return subscribeRdpFrames(hostId, handleFrame);
+    if (!id || !epoch) return;
+    const owner: InputOwner = {
+      sessionId: id,
+      generation: epoch,
+      pending: [],
+      held: new Map(),
+      dispatched: new Map(),
+      animationFrame: 0,
+      sending: null,
+    };
+    input = owner;
+    return () => {
+      input = null;
+      if (owner.animationFrame) cancelAnimationFrame(owner.animationFrame);
+      owner.pending.length = 0;
+      // Release input already dispatched to this desktop after its final batch.
+      if (owner.dispatched.size > 0) {
+        void (owner.sending ?? Promise.resolve()).catch(() => {}).then(async () => {
+          const releases = Array.from(owner.dispatched.values(), (event) => ({ ...event, pressed: false }));
+          for (let i = 0; i < releases.length; i += MAX_INPUT_BATCH) {
+            await sendRdpInput(owner.sessionId, owner.generation, releases.slice(i, i + MAX_INPUT_BATCH));
+          }
+        }).catch(() => {});
+      }
+    };
   });
 
-  onDestroy(() => {
-    if (animationFrame) {
-      cancelAnimationFrame(animationFrame);
-      animationFrame = 0;
-    }
-    pendingEvents = [];
-  });
-
-  function queueEvent(event: RdpInputEvent): void {
-    if (
-      event.kind === 'pointerMove' &&
-      pendingEvents.length > 0 &&
-      pendingEvents[pendingEvents.length - 1]?.kind === 'pointerMove'
-    ) {
-      pendingEvents[pendingEvents.length - 1] = event;
-    } else {
-      pendingEvents.push(event);
-    }
-    if (!animationFrame) {
-      animationFrame = requestAnimationFrame(() => {
-        animationFrame = 0;
-        void flushInput();
-      });
-    }
+  function isCurrent(owner: InputOwner): boolean {
+    return input === owner && owner.sessionId === sessionId && owner.generation === generation;
   }
 
-  async function flushInput(): Promise<void> {
-    const session = activeSession;
-    if (!session || session.status !== 'connected') {
-      pendingEvents = [];
-      return;
+  function pressedInputId(event: PressedInput): string {
+    return event.kind === 'key' ? `key:${event.code}` : `button:${event.button}`;
+  }
+
+  function queueEvent(event: RdpInputEvent): void {
+    const owner = input;
+    if (!owner || !isCurrent(owner)) return;
+    if (event.kind === 'key' || event.kind === 'pointerButton') {
+      const id = pressedInputId(event);
+      if (event.pressed) owner.held.set(id, event);
+      else if (!owner.held.delete(id)) return;
     }
-    const events = pendingEvents.splice(0, MAX_INPUT_BATCH);
-    if (events.length === 0) return;
+    const pending = owner.pending;
+    if (
+      event.kind === 'pointerMove' &&
+      pending[pending.length - 1]?.kind === 'pointerMove'
+    ) {
+      pending[pending.length - 1] = event;
+    } else {
+      pending.push(event);
+    }
+    scheduleInput(owner);
+  }
+
+  function scheduleInput(owner: InputOwner): void {
+    if (!isCurrent(owner) || owner.animationFrame || owner.sending || !owner.pending.length) return;
+    owner.animationFrame = requestAnimationFrame(() => {
+      owner.animationFrame = 0;
+      void flushInput(owner);
+    });
+  }
+
+  async function flushInput(owner: InputOwner): Promise<void> {
+    if (!isCurrent(owner)) return;
+    const events = owner.pending.splice(0, MAX_INPUT_BATCH);
+    const delivered = new Map(owner.dispatched);
+    for (const event of events) {
+      if (event.kind === 'key' || event.kind === 'pointerButton') {
+        const id = pressedInputId(event);
+        if (event.pressed) {
+          owner.dispatched.set(id, event);
+          delivered.set(id, event);
+        } else {
+          delivered.delete(id);
+        }
+      }
+    }
+    owner.sending = sendRdpInput(owner.sessionId, owner.generation, events);
     try {
-      await sendRdpInput(session.sessionId, session.generation, events);
-      errorMessage = null;
+      await owner.sending;
+      owner.dispatched = delivered;
+      if (isCurrent(owner)) errorMessage = null;
     } catch (error) {
-      errorMessage = error instanceof Error ? error.message : String(error);
-    }
-    if (pendingEvents.length > 0 && !animationFrame) {
-      animationFrame = requestAnimationFrame(() => {
-        animationFrame = 0;
-        void flushInput();
-      });
+      if (isCurrent(owner)) errorMessage = error instanceof Error ? error.message : String(error);
+    } finally {
+      owner.sending = null;
+      scheduleInput(owner);
     }
   }
 
@@ -195,25 +235,18 @@
     }
     event.preventDefault();
     if (event.repeat) return;
-    pressedCodes.add(event.code);
     queueEvent({ kind: 'key', code: event.code, pressed: true });
   }
 
   function handleKeyUp(event: KeyboardEvent): void {
     event.preventDefault();
-    if (!pressedCodes.delete(event.code)) return;
     queueEvent({ kind: 'key', code: event.code, pressed: false });
   }
 
-  function releasePressedKeys(): void {
-    for (const code of pressedCodes) {
-      queueEvent({ kind: 'key', code, pressed: false });
-    }
-    pressedCodes.clear();
-  }
-
   function handleBlur(): void {
-    releasePressedKeys();
+    for (const event of input?.held.values() ?? []) {
+      queueEvent({ ...event, pressed: false });
+    }
   }
 </script>
 

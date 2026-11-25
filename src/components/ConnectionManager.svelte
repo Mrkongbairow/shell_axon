@@ -1212,7 +1212,9 @@
     const snapSerialBaudRate = formSerialBaudRate;
     const snapUsername = username;
     const snapAuthMethod = snapProtocol === 'RDP' ? 'password' : formAuthMethod;
-    const snapKeyPath = (snapAuthMethod === 'key_file' && formKeyPath.trim()) ? formKeyPath.trim() : '';
+    const writesSshCredentials = snapProtocol === 'SSH' && snapAuthMethod !== 'agent';
+    const writesPassword = writesSshCredentials || snapProtocol === 'RDP';
+    const snapKeyPath = writesSshCredentials && snapAuthMethod === 'key_file' ? formKeyPath.trim() : '';
     const snapIsDemo = formIsDemo;
     const snapGroup = formGroup.trim() || '未分组';
     const snapNotes = formNotes.trim();
@@ -1221,13 +1223,13 @@
     const wasJumpLinkExplicitlyChanged = jumpLinkExplicitlyChanged;
     const wasJumpLinksLoaded = jumpLinkLoadedForModal || jumpLinksLoaded;
 
-    const snapPassword = formPassword;
-    const snapPrivateKey = formPrivateKey;
-    const snapPassphrase = formPassphrase;
-    const snapClearPassword = formClearPassword;
-    const snapClearPrivateKey = formClearPrivateKey;
-    const snapClearPassphrase = formClearPassphrase;
-    const snapKeyPathForCreds = formKeyPath.trim();
+    const snapPassword = writesPassword ? formPassword : '';
+    const snapPrivateKey = writesSshCredentials ? formPrivateKey : '';
+    const snapPassphrase = writesSshCredentials ? formPassphrase : '';
+    const snapClearPassword = writesPassword && formClearPassword;
+    const snapClearPrivateKey = writesSshCredentials && formClearPrivateKey;
+    const snapClearPassphrase = writesSshCredentials && formClearPassphrase;
+    const snapKeyPathForCreds = writesSshCredentials ? formKeyPath.trim() : '';
 
     try {
       const targetHostId = initialEditingHostId ?? `host-${Date.now()}`;
@@ -1304,9 +1306,8 @@
         }
       }
 
-      // Save credentials to OS keyring if any changed or if clearing, but NEVER for Agent authentication.
-      // Agent authentication does not use or write host secrets in the OS keyring.
-      if (snapAuthMethod !== 'agent') {
+      // Only submit credentials used by the selected transport.
+      if (writesPassword) {
         const hasCredChanges = Boolean(
           snapPassword ||
           snapPrivateKey ||
@@ -1915,20 +1916,12 @@
             <div class="form-error" role="alert">{formError}</div>
           {/if}
 
-          {#if formIsDemo || formProtocol !== 'SSH'}
+          {#if formIsDemo}
             <div class="form-mode-banner" data-testid="form-mode-summary">
-              {#if formIsDemo}
-                <div class="mode-summary-item demo" data-testid="form-mode-demo-warning">
-                  <span class="mode-badge demo">演示模拟</span>
-                  <span class="mode-text">当前主机处于本地演示模拟模式，不会连接真实服务器。</span>
-                </div>
-              {/if}
-              {#if formProtocol === 'RDP'}
-                <div class="mode-summary-item unsupported-protocol" data-testid="form-mode-protocol-warning">
-                  <span class="mode-badge unsupported">{formProtocol} 协议</span>
-                  <span class="mode-text">当前构建尚未接入 {formProtocol} 协议，无法发起真实网络连接（保留原有配置）。</span>
-                </div>
-              {/if}
+              <div class="mode-summary-item demo" data-testid="form-mode-demo-warning">
+                <span class="mode-badge demo">演示模拟</span>
+                <span class="mode-text">当前主机处于本地演示模拟模式，不会连接真实服务器。</span>
+              </div>
             </div>
           {/if}
 
@@ -3043,10 +3036,6 @@
     color: var(--status-amber, #f59e0b);
   }
 
-  .mode-summary-item.unsupported-protocol {
-    color: var(--status-red, #ef4444);
-  }
-
   .mode-badge {
     font-size: 10px;
     font-weight: 600;
@@ -3059,12 +3048,6 @@
     background: rgba(245, 158, 11, 0.15);
     color: var(--status-amber, #f59e0b);
     border: 1px solid rgba(245, 158, 11, 0.4);
-  }
-
-  .mode-badge.unsupported {
-    background: rgba(239, 68, 68, 0.15);
-    color: var(--status-red, #ef4444);
-    border: 1px solid rgba(239, 68, 68, 0.4);
   }
 
   .mode-text {

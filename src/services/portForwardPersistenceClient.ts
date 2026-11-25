@@ -192,7 +192,8 @@ export function parseNativeRuntime(
   if (typeof raw.description !== 'string' || raw.description !== definition.description) {
     throw new Error(`运行态描述 '${String(raw.description)}' 与配置定义 '${definition.description}' 不匹配`);
   }
-  if (raw.status !== 'active' && raw.status !== 'paused' && raw.status !== 'error') {
+  const isStarting = raw.status === 'starting';
+  if (!isStarting && raw.status !== 'active' && raw.status !== 'paused' && raw.status !== 'error') {
     throw new Error(`不支持的运行态状态: ${String(raw.status)}`);
   }
   if (!('error_message' in raw) || (raw.error_message !== null && typeof raw.error_message !== 'string')) {
@@ -208,16 +209,23 @@ export function parseNativeRuntime(
     throw new Error('运行态 session_generation 必须为非负安全整数');
   }
 
+  if (isStarting && (definition.owner.kind !== 'host' || definition.forwardType !== 'remote')) {
+    throw new Error('只有主机的远程转发可以处于正在启动状态');
+  }
+
   // Exact owner vs runtime invariants:
   // Reservation: empty session, 0 generation, no tunnel
-  // Host: non-empty session, positive generation (> 0), tunnel is true
+  // Host: valid session and generation; the tunnel exists after SSH confirms it.
   if (definition.owner.kind === 'reservation') {
     if (raw.session_id !== '' || raw.session_generation !== 0 || raw.is_tunnel !== false) {
       throw new Error('端口保留的运行态必须具有空会话、0 代次且 is_tunnel 为 false');
     }
   } else if (definition.owner.kind === 'host') {
-    if (raw.session_id.trim().length === 0 || raw.session_generation <= 0 || raw.is_tunnel !== true) {
-      throw new Error('主机端口转发的运行态必须具有有效 session_id、正数 generation 且 is_tunnel 为 true');
+    if (raw.session_id.trim().length === 0 || raw.session_generation <= 0) {
+      throw new Error('主机端口转发的运行态必须具有有效 session_id 和正数 generation');
+    }
+    if (raw.is_tunnel === isStarting) {
+      throw new Error(isStarting ? '正在启动的远程转发要求 is_tunnel 为 false' : '主机端口转发要求 is_tunnel 为 true');
     }
   }
 

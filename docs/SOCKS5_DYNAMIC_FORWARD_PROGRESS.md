@@ -354,6 +354,7 @@
 
 ### 13.5 仍未覆盖
 
+- 2026-11-25 补充：SOCKS5 CONNECT 的 `direct-tcpip` 打开与成功/失败回复写入共用绝对 deadline；若请求已发出但通道结果无法确认，会中止该 SSH 传输并提示需要重连（见 `docs/TRANSPORT_RELIABILITY_20261125.md`）。
 - BIND、UDP ASSOCIATE、用户名/密码与 GSSAPI 认证仍不支持；`socks5.rs` 的 `#![allow(dead_code)]` 保留给仅测试使用的检查辅助函数。
 - Serial 与 TIL 已作为本地传输实现；RDP 已作为受限直连查看器实现（证书固定 + NLA，见 `docs/RDP_PROGRESS.md`）。Remote (R) 转发已在独立威胁设计下受限实现（见 `docs/security/remote-forward-threat-design.md`）。
 - 真实 OpenSSH 服务器上的大规模并发、服务端 `AllowTcpForwarding` 关闭时的错误呈现，以及 GUI 打包验收仍需独立执行。

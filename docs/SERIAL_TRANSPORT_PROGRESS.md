@@ -62,6 +62,9 @@ libudev requirement is added on Linux.
 
 ## 5. Not covered
 
+- 2026-11-25: the host form no longer submits hidden SSH credential drafts when
+  switching to Serial, and `set_host_credentials` rejects Serial host records
+  outright. See `docs/TRANSPORT_RELIABILITY_20261125.md`.
 - Parity, data-bit, stop-bit, and flow-control configuration beyond 8N1.
 - Serial break signals, modem control lines (DTR/RTS), and binary file transfer.
 - Device enumeration UI; the operator enters the device path.

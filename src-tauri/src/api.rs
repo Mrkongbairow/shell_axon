@@ -7,7 +7,9 @@
 
 use crate::assistant::engine::DiagnosticEngine;
 use crate::assistant::model::{AiChatMessage, AiChatRequest};
-use crate::hosts::model::{HostCredentialStatus, HostProfile, SetHostCredentialRequest};
+use crate::hosts::model::{
+    HostCredentialStatus, HostProfile, HostProtocol, SetHostCredentialRequest,
+};
 use crate::hosts::store::HostStore;
 use crate::security::audit::AuditEvent;
 use crate::security::broker::{generate_os_random_id, SecurityBroker};
@@ -3337,21 +3339,34 @@ fn set_host_credentials_impl(
         return Err("Host ID cannot be empty".to_string());
     }
 
-    {
-        let hosts = state
-            .hosts
-            .lock()
-            .map_err(|_| "internal_concurrency_error".to_string())?;
-        if hosts.get(host_id).is_none() {
-            return Err("未找到指定主机，拒绝保存孤立凭据".to_string());
-        }
-    }
-
     let secrets = state
         .settings
         .lock()
         .map_err(|_| "internal_concurrency_error".to_string())?
         .secret_store();
+
+    let mut hosts = state
+        .hosts
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())?;
+    let host = hosts
+        .get(host_id)
+        .ok_or_else(|| "未找到指定主机，拒绝保存孤立凭据".to_string())?;
+    match host.protocol {
+        HostProtocol::Serial | HostProtocol::Til => {
+            return Err("本地终端与串口连接不使用主机凭据".to_string());
+        }
+        HostProtocol::Rdp
+            if req.private_key.is_some()
+                || req.passphrase.is_some()
+                || req.key_path.is_some()
+                || req.clear_private_key == Some(true)
+                || req.clear_passphrase == Some(true) =>
+        {
+            return Err("RDP 连接仅支持密码凭据".to_string());
+        }
+        _ => {}
+    }
 
     // Password updates
     if req.clear_password == Some(true) {
@@ -3387,10 +3402,6 @@ fn set_host_credentials_impl(
 
     // Key path update in HostProfile
     if let Some(ref path) = req.key_path {
-        let mut hosts = state
-            .hosts
-            .lock()
-            .map_err(|_| "internal_concurrency_error".to_string())?;
         if let Some(host) = hosts.get_mut(host_id) {
             host.key_path = if path.trim().is_empty() {
                 None
@@ -3407,10 +3418,6 @@ fn set_host_credentials_impl(
     let has_private_key = secrets.has_secret(&host_private_key_key(host_id))?;
     let has_passphrase = secrets.has_secret(&host_passphrase_key(host_id))?;
 
-    let hosts = state
-        .hosts
-        .lock()
-        .map_err(|_| "internal_concurrency_error".to_string())?;
     let key_path = hosts.get(host_id).and_then(|h| h.key_path.clone());
 
     Ok(HostCredentialStatus {
@@ -4290,10 +4297,11 @@ pub async fn remove_rdp_certificate_impl(
         Err(e) => return Err(format!("原生确认对话框失败: {}", e)),
     }
 
-    let removed = state
-        .sessions
-        .rdp_certificates()
-        .remove(&trimmed_host, port);
+    let removed = state.sessions.rdp_certificates().remove(
+        &trimmed_host,
+        port,
+        &record.fingerprint_sha256,
+    )?;
     if !removed {
         return Err("RDP 证书固定项在确认期间已被移除".to_string());
     }
@@ -8183,7 +8191,12 @@ mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
-        state.hosts.lock().unwrap().save(host, 1700000000).unwrap();
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(host.clone(), 1700000000)
+            .unwrap();
 
         let pwd_key = host_password_key(&host_id);
         let passphrase_key = host_passphrase_key(&host_id);
@@ -8231,6 +8244,73 @@ mod tests {
         assert!(!in_memory_store
             .has_secret(&host_password_key("missing-host"))
             .unwrap());
+
+        for (protocol, address) in [
+            (
+                HostProtocol::Serial,
+                if cfg!(windows) { "COM3" } else { "/dev/ttyS0" },
+            ),
+            (HostProtocol::Til, "default"),
+            (HostProtocol::Rdp, "rdp.example"),
+        ] {
+            let id = format!("cred-test-{}", protocol.as_str());
+            let port = if protocol == HostProtocol::Rdp {
+                3389
+            } else {
+                0
+            };
+            state
+                .hosts
+                .lock()
+                .unwrap()
+                .save(
+                    HostProfile {
+                        id: id.clone(),
+                        host: address.to_string(),
+                        protocol,
+                        port,
+                        ..host.clone()
+                    },
+                    1700000000,
+                )
+                .unwrap();
+            // A mixed RDP request cannot save the password before rejecting the SSH fields.
+            let result = set_host_credentials_impl(
+                &state,
+                SetHostCredentialRequest {
+                    host_id: id.clone(),
+                    password: Some("synthetic-password".to_string()),
+                    private_key: None,
+                    passphrase: Some("synthetic-ssh-passphrase".to_string()),
+                    key_path: None,
+                    clear_password: None,
+                    clear_private_key: None,
+                    clear_passphrase: None,
+                },
+            );
+            assert!(result.is_err());
+            assert!(!in_memory_store.has_secret(&host_password_key(&id)).unwrap());
+            assert!(!in_memory_store
+                .has_secret(&host_passphrase_key(&id))
+                .unwrap());
+            if port == 3389 {
+                let status = set_host_credentials_impl(
+                    &state,
+                    SetHostCredentialRequest {
+                        host_id: id,
+                        password: Some("synthetic-rdp-password".to_string()),
+                        private_key: None,
+                        passphrase: None,
+                        key_path: None,
+                        clear_password: None,
+                        clear_private_key: None,
+                        clear_passphrase: None,
+                    },
+                )
+                .unwrap();
+                assert!(status.has_password);
+            }
+        }
 
         let _ = in_memory_store.delete_secret(&pwd_key);
         let _ = in_memory_store.delete_secret(&passphrase_key);

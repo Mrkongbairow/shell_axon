@@ -60,15 +60,28 @@ keyboard/mouse input. The security design is in
   - `RdpViewer.svelte` renders frames with `putImageData`, batches input per
     animation frame, releases held keys on blur, and scales coordinates from the
     displayed canvas back to the desktop.
+  - Input is bound to the owning `(sessionId, generation)`: switching desktops
+    drops queued events, and keys already dispatched receive their release event
+    on the original session only.
+  - The frontend keeps an RGBA desktop snapshot per host. Listeners may register
+    before the native connect returns, and reopening a tab replays the
+    accumulated desktop instead of waiting for the next damage rectangle.
+  - TCP connect, TLS, CredSSP and RDP finalization share one 20-second
+    `RDP_CONNECT_TIMEOUT`; a stalled peer is closed on deadline and a dropped
+    caller cancels the connect future.
+  - Certificate `trust`/`remove` write the candidate map to disk first and only
+    then swap memory; a failed write returns an error and keeps the old record.
   - The host form enables RDP, forces password auth, disables demo mode, and no
     longer offers jump routing for it.
   - Settings lists and un-pins RDP certificates through a native confirmation.
+    Removal requires the fingerprint shown in the dialog, preventing a silent
+    delete if the pin changed in the meantime.
 
 ## 3. Verification
 
 - `cargo fmt --check`: exit 0.
 - `cargo clippy --all-targets --locked -- -D warnings`: exit 0.
-- `cargo test --locked`: **830 lib passed, 8 ignored; e2e_docker 29 passed**.
+- `cargo test --locked`: **832 lib passed, 8 ignored; e2e_docker 29 passed**.
 - In-process RDP fixture (`ironrdp-server 0.7`, self-signed rcgen certificate,
   hybrid/NLA, exact-match credentials) proves:
   - first use returns the exact certificate SHA-256 and sends no input;
@@ -76,9 +89,13 @@ keyboard/mouse input. The security design is in
   - after trust, NLA completes, a 2×2 BGRX bitmap update arrives as the expected
     RGBA frame with desktop dimensions, a `KeyA` press reaches the server as scan
     code 30, a pointer move reaches it at (10, 20), and closing emits a
-    disconnected state.
-- Frontend: **58 files / 1015 tests passed**; `svelte-check` 0 errors/0 warnings;
-  `npm run build` succeeded.
+    disconnected state;
+  - a stalled negotiation times out and the client socket is closed;
+  - a blocked certificate write leaves the last persisted pin intact.
+- Frontend: **61 files / 1023 tests passed**; `svelte-check` 0 errors/0 warnings;
+  `npm run build` succeeded. New tests cover pre-connect frame delivery,
+  accumulated-damage replay on reopen, queued/dispatched input ownership across
+  desktop switches, and certificate/forwarding reliability.
 - No real Microsoft RDP server, packaged desktop, or network capture was used.
 
 ## 4. Known limits / follow-up

@@ -735,6 +735,14 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
 - **UI**: RDP is offered in the host form with password auth, demo mode disabled, and no jump routing; Settings lists and un-pins RDP certificates through native confirmation.
 - **Verification**: `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings` exit 0; `cargo test --locked` **830 lib passed, 8 ignored; e2e_docker 29 passed**; frontend **58 files / 1015 tests passed**, `svelte-check` 0/0. The in-process IronRDP fixture proves first-use fingerprint, changed-pin rejection, NLA, exact RGBA pixels, keyboard/mouse delivery, and disconnect. Real Windows RDP interoperability and packaged desktop acceptance remain pending. See `docs/RDP_PROGRESS.md` and `docs/security/rdp-threat-design.md`.
 
+### Transport Reliability Fixes (transport-reliability-20261125-01) — 2026-11-25
+
+- **RDP frames/input**: viewers can register before the native connect returns; the frontend keeps an RGBA snapshot and replays accumulated damage when a tab is reopened. Queued keys are dropped on desktop switch, and keys already dispatched receive their release event on the original session only. TCP, TLS, CredSSP, and finalization share one 20 s deadline.
+- **RDP certificates**: `trust`/`remove` write the candidate map first and swap memory only on success; a failed write reports an error and keeps the old record. Removal requires the fingerprint shown in the confirmation dialog.
+- **Forwarding waits**: SOCKS5, remote forwarding, and jump/target channels are bounded. A remote start publishes a visible `starting` reservation and releases the operation gate before the SSH round trip, so other rules remain listable/stoppable. If a forwarded request was polled but its result cannot be confirmed, the SSH transport is aborted and the caller is told to reconnect.
+- **Local transports**: the host form only snapshots credentials used by the selected protocol; Serial/TIL credential writes are rejected natively, and RDP accepts password credentials only.
+- **Verification**: `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings` exit 0; `cargo test --locked` **832 lib passed, 8 ignored; e2e_docker 29 passed**; frontend **61 files / 1023 tests passed**, `svelte-check` 0/0. New tests cover stalled RDP negotiation timeout, certificate write failure rollback, remote start observability/stop while waiting, protocol-scoped credentials, frame delivery/replay, and input ownership across desktop switches. See `docs/TRANSPORT_RELIABILITY_20261125.md`.
+
 ## Quality gates
 
 - TypeScript strict mode; no `any` in trust-boundary code.

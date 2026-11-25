@@ -169,13 +169,18 @@ impl RdpCertificateStore {
         }
     }
 
-    fn persist(&self) {
+    fn persist(
+        &self,
+        records: &HashMap<String, RdpCertificateRecord>,
+        now_utc: i64,
+    ) -> Result<(), String> {
         if let Some(ref storage) = self.storage {
-            if let Ok(lock) = self.records.read() {
-                let envelope = PersistedEnvelope::new(lock.clone(), chrono::Utc::now().timestamp());
-                let _ = storage.save_envelope("rdp_certificates.json", &envelope);
-            }
+            let envelope = PersistedEnvelope::new(records, now_utc);
+            storage
+                .save_envelope("rdp_certificates.json", &envelope)
+                .map_err(|error| format!("无法保存 RDP 证书固定项: {error}"))?;
         }
+        Ok(())
     }
 
     /// Checks an observed certificate against the pin store.
@@ -197,13 +202,16 @@ impl RdpCertificateStore {
             .write()
             .map_err(|_| "failed to acquire RDP certificate store lock".to_string())?;
 
-        if let Some(record) = records.get_mut(&key) {
+        if let Some(record) = records.get(&key) {
             if record.fingerprint_sha256 == observed.fingerprint_sha256 {
+                let mut record = record.clone();
                 record.last_verified_utc = now_utc;
                 record.subject = observed.subject.clone();
                 record.not_after_utc = observed.not_after_utc;
-                drop(records);
-                self.persist();
+                let mut updated = records.clone();
+                updated.insert(key, record);
+                self.persist(&updated, now_utc)?;
+                *records = updated;
                 Ok(RdpCertificateVerification::Trusted)
             } else {
                 Ok(RdpCertificateVerification::Changed {
@@ -262,34 +270,48 @@ impl RdpCertificateStore {
             }
         }
 
-        records.insert(
+        let first_seen_utc = records
+            .get(&key)
+            .map_or(now_utc, |record| record.first_seen_utc);
+        let mut updated = records.clone();
+        updated.insert(
             key,
             RdpCertificateRecord {
                 fingerprint_sha256: fingerprint.to_string(),
                 subject,
                 not_after_utc,
-                first_seen_utc: now_utc,
+                first_seen_utc,
                 last_verified_utc: now_utc,
             },
         );
-        drop(records);
-        self.persist();
+        self.persist(&updated, now_utc)?;
+        *records = updated;
         Ok(true)
     }
 
     /// Removes a pin. The next connection becomes a first-use confirmation.
-    pub fn remove(&self, host: &str, port: u16) -> bool {
+    pub fn remove(
+        &self,
+        host: &str,
+        port: u16,
+        reviewed_fingerprint: &str,
+    ) -> Result<bool, String> {
         let key = Self::endpoint_key(host, port);
-        let mut records = match self.records.write() {
-            Ok(records) => records,
-            Err(_) => return false,
+        let mut records = self
+            .records
+            .write()
+            .map_err(|_| "failed to acquire RDP certificate store lock".to_string())?;
+        let Some(record) = records.get(&key) else {
+            return Ok(false);
         };
-        let removed = records.remove(&key).is_some();
-        drop(records);
-        if removed {
-            self.persist();
+        if record.fingerprint_sha256 != reviewed_fingerprint {
+            return Err("RDP 证书固定项在确认期间已更改，请重新审查".to_string());
         }
-        removed
+        let mut updated = records.clone();
+        updated.remove(&key);
+        self.persist(&updated, chrono::Utc::now().timestamp())?;
+        *records = updated;
+        Ok(true)
     }
 
     pub fn get(&self, host: &str, port: u16) -> Result<Option<RdpCertificateRecord>, String> {
@@ -347,6 +369,57 @@ mod tests {
 
     const FP_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const FP_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    struct ScratchDir(std::path::PathBuf);
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn storage_failure_keeps_the_last_persisted_pins() {
+        let scratch =
+            ScratchDir(std::env::temp_dir().join(format!("rdp-pin-test-{}", uuid::Uuid::new_v4())));
+        let storage = StorageManager::new(&scratch.0);
+        let store = RdpCertificateStore::new(Some(storage.clone()));
+        store
+            .trust("rdp.example", 3389, FP_A, None, None, 100)
+            .unwrap();
+
+        assert!(store.remove("rdp.example", 3389, FP_B).is_err());
+        assert!(store.remove("rdp.example", 3389, FP_A).unwrap());
+        assert_eq!(RdpCertificateStore::new(Some(storage.clone())).count(), 0);
+        store
+            .trust("rdp.example", 3389, FP_A, None, None, 100)
+            .unwrap();
+
+        // Block creation of the atomic replacement's temporary file.
+        std::fs::create_dir(scratch.0.join("rdp_certificates.json.tmp")).unwrap();
+        assert!(store
+            .trust("other.example", 3389, FP_B, None, None, 101)
+            .is_err());
+        assert!(store
+            .verify("rdp.example", 3389, &observed(FP_A), 102)
+            .is_err());
+        assert!(store.remove("rdp.example", 3389, FP_A).is_err());
+
+        let record = store.get("rdp.example", 3389).unwrap().unwrap();
+        assert_eq!(record.fingerprint_sha256, FP_A);
+        assert_eq!(record.last_verified_utc, 100);
+        assert_eq!(store.count(), 1);
+        let reloaded = RdpCertificateStore::new(Some(storage));
+        assert_eq!(
+            reloaded
+                .get("rdp.example", 3389)
+                .unwrap()
+                .unwrap()
+                .fingerprint_sha256,
+            FP_A
+        );
+        assert_eq!(reloaded.count(), 1);
+    }
 
     #[test]
     fn first_use_then_trust_then_verified() {
@@ -460,6 +533,6 @@ mod tests {
             .is_err());
         assert!(store.trust("", 3389, FP_A, None, None, 1).is_err());
         assert!(store.trust("rdp.example", 0, FP_A, None, None, 1).is_err());
-        assert!(!store.remove("rdp.example", 3389));
+        assert!(!store.remove("rdp.example", 3389, FP_A).unwrap());
     }
 }

@@ -5,7 +5,9 @@ use super::model::{
     HostKeyChallengeState, HostKeyChallengeSummary, PendingHostKeyChallenge, SessionInfo,
     SessionStatus, TerminalLine, TerminalLineType, TerminalOutputChunk,
 };
-use super::port_forward::{PortForwardManager, PortForwardRule, PortForwardType};
+use super::port_forward::{
+    PendingRemoteForward, PortForwardManager, PortForwardRule, PortForwardType,
+};
 use super::pty::{
     run_pty_actor, InMemoryEventSink, PtySessionHandle, TerminalEventSink, TerminalLifecycleState,
     TerminalOutputEvent, TerminalOutputKind, TerminalStateEvent, DEFAULT_TERMINAL_TYPE,
@@ -3352,6 +3354,22 @@ impl SessionManager {
         &self,
         mut rule: PortForwardRule,
     ) -> Result<PortForwardRule, String> {
+        let handle = self.resolve_forward_handle(&mut rule).await;
+        self.port_forwards.start_forward(rule, handle).await
+    }
+
+    pub(crate) async fn prepare_transient_remote_forward(
+        &self,
+        mut rule: PortForwardRule,
+    ) -> Result<PendingRemoteForward<'_>, String> {
+        let handle = self.resolve_forward_handle(&mut rule).await;
+        self.port_forwards.prepare_remote_forward(rule, handle)
+    }
+
+    async fn resolve_forward_handle(
+        &self,
+        rule: &mut PortForwardRule,
+    ) -> Option<Arc<SshSessionHandle>> {
         let generation = self.get_session_generation(&rule.session_id);
         if generation != 0 {
             // Bind to the authoritative generation, so a reconnect supersedes it.
@@ -3372,7 +3390,7 @@ impl SessionManager {
             }
         }
 
-        self.port_forwards.start_forward(rule, handle).await
+        handle
     }
 
     /// Synchronously starts a port forward rule for a verified active SSH session.
@@ -3479,20 +3497,15 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Starts a remote (R) forward for a verified active SSH session.
-    ///
-    /// The SSH `tcpip_forward` request is a network round-trip, so publication
-    /// happens outside the session read lock. The session is revalidated before
-    /// and after the request; a disconnect during that window tears the rule
-    /// down instead of leaving a phantom active entry.
-    pub(crate) async fn start_remote_forward_for_verified_host(
+    /// Reserves a remote (R) forward under the active session's read lock.
+    pub(crate) fn prepare_remote_forward_for_verified_host(
         &self,
         mut rule: PortForwardRule,
         handle: Arc<SshSessionHandle>,
         expected_host_id: &str,
         expected_endpoint: &str,
         expected_generation: u64,
-    ) -> Result<PortForwardRule, String> {
+    ) -> Result<PendingRemoteForward<'_>, String> {
         Self::validate_verified_forward_handle(
             &rule,
             &handle,
@@ -3502,7 +3515,8 @@ impl SessionManager {
         )?;
 
         let session_id = rule.session_id.clone();
-        let precheck = self.with_active_session(
+        rule.session_generation = expected_generation;
+        self.with_active_session(
             &session_id,
             expected_host_id,
             expected_generation,
@@ -3510,37 +3524,16 @@ impl SessionManager {
                 if session_info.is_demo {
                     return Err("演示会话不支持端口转发".to_string());
                 }
-                Ok(())
+                self.port_forwards
+                    .prepare_remote_forward(rule, Some(handle))
             },
-        );
-        match precheck {
-            Some(Ok(())) => {}
-            Some(Err(error)) => return Err(error),
-            None => {
-                return Err(format!(
+        )
+        .unwrap_or_else(|| {
+            Err(format!(
                 "当前会话不匹配或未处于已连接状态 (session_id: {}, host_id: {}, generation: {})",
                 session_id, expected_host_id, expected_generation
             ))
-            }
-        }
-
-        rule.session_generation = expected_generation;
-        let started = self.port_forwards.start_forward(rule, Some(handle)).await?;
-
-        let still_active = self
-            .with_active_session(
-                &started.session_id,
-                expected_host_id,
-                expected_generation,
-                |_| (),
-            )
-            .is_some();
-        if !still_active {
-            let _ = self.port_forwards.delete_forward(&started.id);
-            return Err("SSH 会话在远程转发建立期间断开或代次已变更".to_string());
-        }
-
-        Ok(started)
+        })
     }
 
     pub fn pause_port_forward(&self, rule_id: &str) -> Result<bool, String> {

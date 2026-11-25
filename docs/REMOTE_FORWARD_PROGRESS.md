@@ -38,6 +38,19 @@ Behavioural details:
 - Per-rule connection cap (32), idle timeout (300 s), rule cap (64), and byte counters are
   shared with local forwarding.
 
+### 2026-11-25 reliability follow-up
+
+- `tcpip_forward` / `cancel_tcpip_forward` wait at most 10 s
+  (`FORWARD_REQUEST_TIMEOUT`). Jump and target `direct-tcpip` opens use the
+  transport timeout.
+- A remote start reserves a visible `starting` rule (not a tunnel) and releases
+  the global operation gate before the SSH round trip. Other rules can be listed
+  and stopped while the reply is pending.
+- If any forwarding request was polled but its result cannot be confirmed, the
+  SSH transport is aborted and the error states that the session was closed and
+  must be reconnected. A confirmed server denial does not abort the session.
+  Cancellation failures also abort; disconnect is bounded to 1 s.
+
 ### Frontend
 
 - Saved definitions/runtime DTOs accept `remote`.

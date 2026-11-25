@@ -619,11 +619,8 @@ async fn establish_connection(
     config: &RdpSessionConfig,
 ) -> Result<(UpgradedFramed, ConnectionResult), RdpStartError> {
     let host = config.host.trim().to_string();
-    let addr = format!("{}:{}", host, config.port);
-
-    let tcp = tokio::time::timeout(RDP_CONNECT_TIMEOUT, TcpStream::connect(&addr))
+    let tcp = TcpStream::connect((host.as_str(), config.port))
         .await
-        .map_err(|_| RdpStartError::Failed("RDP TCP 连接超时".to_string()))?
         .map_err(|e| {
             RdpStartError::Failed(format!(
                 "RDP TCP 连接失败: {}",
@@ -697,20 +694,16 @@ async fn establish_connection(
 
     let public_key = server_public_key(&certificate)?;
     let mut network_client = NoNetworkClient;
-    let result = tokio::time::timeout(
-        RDP_CONNECT_TIMEOUT,
-        connect_finalize(
-            upgraded,
-            &mut framed,
-            connector,
-            ServerName::new(host),
-            public_key,
-            Some(&mut network_client),
-            None,
-        ),
+    let result = connect_finalize(
+        upgraded,
+        &mut framed,
+        connector,
+        ServerName::new(host),
+        public_key,
+        Some(&mut network_client),
+        None,
     )
     .await
-    .map_err(|_| RdpStartError::Failed("RDP 认证超时".to_string()))?
     .map_err(|e| {
         RdpStartError::Failed(format!(
             "RDP 连接失败: {}",
@@ -719,6 +712,24 @@ async fn establish_connection(
     })?;
 
     Ok((framed, result))
+}
+
+async fn establish_connection_with_timeout(
+    config: &RdpSessionConfig,
+    budget: Duration,
+) -> Result<(UpgradedFramed, ConnectionResult), RdpStartError> {
+    let cancelled = async {
+        while !config.cancel_token.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cancelled => Err(RdpStartError::Failed("RDP 连接已取消".to_string())),
+        result = tokio::time::timeout(budget, establish_connection(config)) => {
+            result.map_err(|_| RdpStartError::Failed("RDP 连接或认证超时".to_string()))?
+        }
+    }
 }
 
 /// Prevents sspi's Negotiate package from probing DNS for a Kerberos KDC.
@@ -750,7 +761,7 @@ pub async fn open_rdp_session(
     validate_config(&config).map_err(RdpStartError::Failed)?;
     ensure_fast_ntlm_negotiation();
 
-    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    let (mut result_tx, result_rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("shellaxon-rdp".to_string())
         .spawn(move || {
@@ -768,7 +779,12 @@ pub async fn open_rdp_session(
             };
 
             runtime.block_on(async move {
-                let (framed, result) = match establish_connection(&config).await {
+                let connection = tokio::select! {
+                    biased;
+                    _ = result_tx.closed() => return,
+                    result = establish_connection_with_timeout(&config, RDP_CONNECT_TIMEOUT) => result,
+                };
+                let (framed, result) = match connection {
                     Ok(connection) => connection,
                     Err(error) => {
                         let _ = result_tx.send(Err(error));
@@ -786,6 +802,12 @@ pub async fn open_rdp_session(
                 }
 
                 let desktop_size = result.desktop_size;
+                if desktop_size.width == 0 || desktop_size.width > RDP_MAX_DESKTOP_WIDTH
+                    || desktop_size.height == 0 || desktop_size.height > RDP_MAX_DESKTOP_HEIGHT
+                {
+                    let _ = result_tx.send(Err(RdpStartError::Failed("RDP 桌面尺寸超出支持范围".to_string())));
+                    return;
+                }
                 let image =
                     DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
                 let stage = ActiveStage::new(result);
@@ -1734,6 +1756,35 @@ mod tests {
                 on_closed: Arc::new(|_| {}),
                 cancel_token: cancel,
             }
+        }
+
+        #[tokio::test]
+        async fn stalled_initial_negotiation_times_out_and_closes_the_socket() {
+            use tokio::io::AsyncReadExt;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = session_config(
+                listener.local_addr().unwrap().port(),
+                RdpCertificateStore::new(None),
+                Arc::new(FrameCollector::default()),
+                Arc::new(crate::session::pty::InMemoryEventSink::new()),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let server = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut received = Vec::new();
+                stream.read_to_end(&mut received).await.unwrap();
+                assert!(!received.is_empty(), "negotiation must have started");
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(
+                    establish_connection_with_timeout(&config, Duration::from_millis(350)),
+                    server
+                )
+            })
+            .await
+            .expect("the stalling peer must observe the client socket close");
+            assert!(matches!(result, Err(RdpStartError::Failed(error)) if error.contains("超时")));
         }
 
         async fn wait_for(mut predicate: impl FnMut() -> bool, what: &str) {

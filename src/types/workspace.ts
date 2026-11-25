@@ -238,7 +238,7 @@ export interface SavedPortForwardRuntime {
   localPort: number;
   remoteTarget: string;
   description: string;
-  status: 'active' | 'paused' | 'error';
+  status: 'starting' | 'active' | 'paused' | 'error';
   errorMessage?: string | null;
   sessionId: string;
   sessionGeneration: number;
