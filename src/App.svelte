@@ -59,6 +59,7 @@
     toggleFavoriteHost,
     connectSession,
     connectRdpSession,
+    cancelRdpConnect,
     releaseRdpFrames,
     closeSession,
     listActiveSessions,
@@ -126,6 +127,11 @@
   let sessions = $state<Record<string, SessionInfo>>({});
   /** Hosts whose connect/close is currently in flight, to keep UI honest. */
   let pendingHosts = $state<Record<string, 'connecting' | 'closing'>>({});
+  /**
+   * Monotonic connect attempts per host. Closing a tab increments this so a
+   * late native result or error cannot republish a session the user closed.
+   */
+  const connectAttempts = new Map<string, number>();
   /** Surfaced when the authoritative session read fails, instead of silently lying. */
   let sessionSyncError = $state<string | null>(null);
 
@@ -1301,11 +1307,20 @@
 
   /** Closes the live session for a host, if any, and re-syncs from the backend. */
   async function closeHostSession(hostId: string): Promise<void> {
+    // Invalidate any in-flight connect before it can publish a session, and
+    // cancel a first RDP handshake that has no session record yet.
+    connectAttempts.set(hostId, (connectAttempts.get(hostId) ?? 0) + 1);
+    await cancelRdpConnect(hostId);
     releaseRdpFrames(hostId);
     if (hostLifecycles[hostId]) {
       const nextLifecycles = { ...hostLifecycles };
       delete nextLifecycles[hostId];
       hostLifecycles = nextLifecycles;
+    }
+    if (pendingHosts[hostId]) {
+      const nextPending = { ...pendingHosts };
+      delete nextPending[hostId];
+      pendingHosts = nextPending;
     }
 
     const existing = sessions[hostId];
@@ -1343,6 +1358,20 @@
     return Math.min(1200, Math.max(600, Math.floor(available)));
   }
 
+  function closedDuringConnectSession(host: HostItem): SessionInfo {
+    return {
+      sessionId: '',
+      hostId: host.id,
+      hostName: host.name,
+      status: 'disconnected',
+      connectedAtUtc: null,
+      lastActivityUtc: Math.floor(Date.now() / 1000),
+      errorMessage: null,
+      isDemo: false,
+      generation: 0,
+    };
+  }
+
   /** Explicit user-initiated connect. Tears down any prior session first. */
   async function connectHost(host: HostItem): Promise<SessionInfo> {
     activeHost = host;
@@ -1356,6 +1385,8 @@
     // Always start from a clean generation so a reconnect cannot inherit the
     // previous attempt's PTY, transfers or approvals.
     await closeHostSession(host.id);
+    const attempt = (connectAttempts.get(host.id) ?? 0) + 1;
+    connectAttempts.set(host.id, attempt);
 
     // Reset lifecycle summary on explicit connect/reconnect
     const initialConnectingSummary: HostLifecycleSummary = {
@@ -1384,6 +1415,14 @@
               resolveRdpDesktopHeight()
             )
           : await connectSession(host.id);
+      if (connectAttempts.get(host.id) !== attempt) {
+        // The tab was closed while the native connect was in flight. Never
+        // publish that late session; close it if it actually connected.
+        if (session.status === 'connected' && session.sessionId) {
+          void closeSession(session.sessionId).catch(() => {});
+        }
+        return closedDuringConnectSession(host);
+      }
       sessions = { ...sessions, [host.id]: session };
       if (session.status === 'connected') {
         const connectedSummary: HostLifecycleSummary = {
@@ -1425,6 +1464,9 @@
       await refreshSessions();
       return session;
     } catch (err) {
+      if (connectAttempts.get(host.id) !== attempt) {
+        return closedDuringConnectSession(host);
+      }
       const errMsg = err instanceof Error ? err.message : String(err);
       const sanitizedErr = sanitizeLifecycleReason(errMsg);
       const errSummary: HostLifecycleSummary = {
@@ -1444,9 +1486,11 @@
       hostLifecycles = { ...hostLifecycles, [host.id]: errSummary };
       throw err;
     } finally {
-      const next = { ...pendingHosts };
-      delete next[host.id];
-      pendingHosts = next;
+      if (connectAttempts.get(host.id) === attempt) {
+        const next = { ...pendingHosts };
+        delete next[host.id];
+        pendingHosts = next;
+      }
     }
   }
 

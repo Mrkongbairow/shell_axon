@@ -113,6 +113,7 @@ where
             api::set_jump_link,
             api::connect_session,
             api::connect_rdp_session,
+            api::cancel_rdp_connect,
             api::disconnect_session,
             api::close_session,
             api::list_active_sessions,

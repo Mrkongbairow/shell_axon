@@ -378,7 +378,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for AbortableSshIo<S> {
     }
 }
 
-const FORWARD_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const FORWARD_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const SSH_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]

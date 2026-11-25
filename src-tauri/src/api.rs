@@ -3581,6 +3581,15 @@ pub async fn connect_session(
     connect_session_impl(&state, host_id).await
 }
 
+/// Cancels an RDP handshake that has not produced a session yet.
+#[tauri::command]
+pub fn cancel_rdp_connect(state: State<'_, AppState>, host_id: String) -> Result<bool, String> {
+    if host_id.trim().is_empty() || host_id.len() > 128 {
+        return Err("主机标识无效".to_string());
+    }
+    Ok(state.sessions.cancel_pending_rdp_connect(host_id.trim()))
+}
+
 /// Connects an RDP host and streams its damage frames over `frame_channel`.
 #[tauri::command]
 pub async fn connect_rdp_session(

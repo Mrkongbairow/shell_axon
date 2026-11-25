@@ -1212,9 +1212,10 @@
     const snapSerialBaudRate = formSerialBaudRate;
     const snapUsername = username;
     const snapAuthMethod = snapProtocol === 'RDP' ? 'password' : formAuthMethod;
-    const writesSshCredentials = snapProtocol === 'SSH' && snapAuthMethod !== 'agent';
-    const writesPassword = writesSshCredentials || snapProtocol === 'RDP';
-    const snapKeyPath = writesSshCredentials && snapAuthMethod === 'key_file' ? formKeyPath.trim() : '';
+    const writesSshPassword = snapProtocol === 'SSH' && snapAuthMethod === 'password';
+    const writesSshKeyMaterial = snapProtocol === 'SSH' && snapAuthMethod === 'key_file';
+    const writesPassword = writesSshPassword || snapProtocol === 'RDP';
+    const snapKeyPath = writesSshKeyMaterial ? formKeyPath.trim() : '';
     const snapIsDemo = formIsDemo;
     const snapGroup = formGroup.trim() || '未分组';
     const snapNotes = formNotes.trim();
@@ -1224,12 +1225,12 @@
     const wasJumpLinksLoaded = jumpLinkLoadedForModal || jumpLinksLoaded;
 
     const snapPassword = writesPassword ? formPassword : '';
-    const snapPrivateKey = writesSshCredentials ? formPrivateKey : '';
-    const snapPassphrase = writesSshCredentials ? formPassphrase : '';
+    const snapPrivateKey = writesSshKeyMaterial ? formPrivateKey : '';
+    const snapPassphrase = writesSshKeyMaterial ? formPassphrase : '';
     const snapClearPassword = writesPassword && formClearPassword;
-    const snapClearPrivateKey = writesSshCredentials && formClearPrivateKey;
-    const snapClearPassphrase = writesSshCredentials && formClearPassphrase;
-    const snapKeyPathForCreds = writesSshCredentials ? formKeyPath.trim() : '';
+    const snapClearPrivateKey = writesSshKeyMaterial && formClearPrivateKey;
+    const snapClearPassphrase = writesSshKeyMaterial && formClearPassphrase;
+    const snapKeyPathForCreds = writesSshKeyMaterial ? formKeyPath.trim() : '';
 
     try {
       const targetHostId = initialEditingHostId ?? `host-${Date.now()}`;
@@ -1306,8 +1307,8 @@
         }
       }
 
-      // Only submit credentials used by the selected transport.
-      if (writesPassword) {
+      // Only submit credentials used by the selected transport and auth method.
+      if (writesPassword || writesSshKeyMaterial) {
         const hasCredChanges = Boolean(
           snapPassword ||
           snapPrivateKey ||

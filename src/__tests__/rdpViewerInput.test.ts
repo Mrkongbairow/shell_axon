@@ -1,4 +1,4 @@
-import { mount, tick, unmount } from 'svelte';
+import { mount, tick, unmount, flushSync } from 'svelte';
 import { createSubscriber } from 'svelte/reactivity';
 import { expect, it, vi } from 'vitest';
 import RdpViewer from '../components/RdpViewer.svelte';
@@ -75,6 +75,64 @@ it.each(['queued', 'dispatched'] as const)('keeps %s keys bound to their origina
         events: [{ kind: 'key', code: 'KeyA', pressed: false }],
       }));
     }
+  } finally {
+    await unmount(viewer);
+    target.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('does not let a stale release race a quick switch back to the same desktop', async () => {
+  let currentHost = first;
+  let currentSession = sessionFor(first.id, 1);
+  let notify: (() => void) | undefined;
+  let frame: FrameRequestCallback | undefined;
+  const subscribe = createSubscriber((update) => { notify = update; });
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    frame = callback;
+    return 1;
+  });
+  vi.stubGlobal('cancelAnimationFrame', () => { frame = undefined; });
+  invokes.mockClear();
+  const target = document.createElement('div');
+  document.body.appendChild(target);
+  const viewer = mount(RdpViewer, {
+    target,
+    props: {
+      get activeHost() { subscribe(); return currentHost; },
+      get activeSession() { subscribe(); return currentSession; },
+    },
+  });
+  try {
+    await tick();
+    target.querySelector('canvas')!.dispatchEvent(new KeyboardEvent('keydown', {
+      code: 'KeyA', key: 'a', cancelable: true, bubbles: true,
+    }));
+    expect(frame).toBeTypeOf('function');
+    frame!(0);
+    frame = undefined;
+    await vi.dynamicImportSettled();
+    expect(invokes).toHaveBeenCalledTimes(1);
+
+    // Switch away and back before the old owner's release microtask can run.
+    currentHost = second;
+    currentSession = sessionFor(second.id, 2);
+    notify!();
+    flushSync();
+    currentHost = first;
+    currentSession = sessionFor(first.id, 1);
+    notify!();
+    flushSync();
+    await vi.dynamicImportSettled();
+    await tick();
+
+    const releases = invokes.mock.calls.filter((call) =>
+      call[0] === 'send_rdp_input' &&
+      Array.isArray(call[1]?.events) &&
+      call[1].events.some((event: { pressed?: boolean }) => event.pressed === false)
+    );
+    expect(releases).toHaveLength(0);
   } finally {
     await unmount(viewer);
     target.remove();

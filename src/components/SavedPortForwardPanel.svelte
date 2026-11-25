@@ -43,6 +43,11 @@
   let actionError = $state<string | null>(null);
   let syncError = $state<string | null>(null);
   let rowLocks = $state<Record<string, number>>({});
+  /** Rules with a start request owned by this panel, before the runtime row exists. */
+  let startingIds = $state<Record<string, boolean>>({});
+  /** Rules whose in-flight start is being cancelled from the same row. */
+  let cancelingStartIds = $state<Record<string, boolean>>({});
+  const canceledStartIds = new Set<string>();
   let showCreateForm = $state(false);
 
   let editingRuleId = $state<string | null>(null);
@@ -525,6 +530,7 @@
     }
 
     rowLocks = { ...rowLocks, [ruleId]: Date.now() };
+    startingIds = { ...startingIds, [ruleId]: true };
     actionError = null;
     const thisMutationRev = ++mutationRevision;
     const capturedEpoch = contextEpoch;
@@ -546,11 +552,15 @@
       } catch {}
 
       if (!isDestroyed) {
+        const wasCanceled = canceledStartIds.delete(ruleId);
+        const nextStarting = { ...startingIds };
+        delete nextStarting[ruleId];
+        startingIds = nextStarting;
         const nextLocks = { ...rowLocks };
         delete nextLocks[ruleId];
         rowLocks = nextLocks;
 
-        if (startFailed) {
+        if (startFailed && !wasCanceled) {
           if (contextEpoch === capturedEpoch) {
             actionError = `启动规则 '${row.definition.description || ruleId}' 失败: ${startErrorMessage}`;
           }
@@ -562,17 +572,25 @@
 
   async function handleStop(row: SavedPortForwardRuleItem) {
     const ruleId = row.definition.id;
+    const isStarting =
+      row.runtime?.status === 'starting' || Boolean(startingIds[ruleId]);
     if (editingRuleId === ruleId) {
       actionError = '正在编辑此配置，无法停止';
       return;
     }
-    if (isDestroyed || Boolean(rowLocks[ruleId]) || loading) return;
+    if (isDestroyed || loading) return;
+    if (!isStarting && Boolean(rowLocks[ruleId])) return;
     if (!snapshotConfirmed) {
       actionError = '配置状态未确认，无法执行停止操作';
       return;
     }
-
-    rowLocks = { ...rowLocks, [ruleId]: Date.now() };
+    if (isStarting) {
+      if (cancelingStartIds[ruleId]) return;
+      canceledStartIds.add(ruleId);
+      cancelingStartIds = { ...cancelingStartIds, [ruleId]: true };
+    } else {
+      rowLocks = { ...rowLocks, [ruleId]: Date.now() };
+    }
     actionError = null;
     const thisMutationRev = ++mutationRevision;
     const capturedEpoch = contextEpoch;
@@ -588,15 +606,22 @@
       confirmedMutationRevision = Math.max(confirmedMutationRevision, thisMutationRev);
       stopFailed = true;
       stopErrorMessage = err instanceof Error ? err.message : String(err);
+      if (isStarting) canceledStartIds.delete(ruleId);
     } finally {
       try {
         capturedParentSettled?.();
       } catch {}
 
       if (!isDestroyed) {
-        const nextLocks = { ...rowLocks };
-        delete nextLocks[ruleId];
-        rowLocks = nextLocks;
+        if (isStarting) {
+          const nextCanceling = { ...cancelingStartIds };
+          delete nextCanceling[ruleId];
+          cancelingStartIds = nextCanceling;
+        } else {
+          const nextLocks = { ...rowLocks };
+          delete nextLocks[ruleId];
+          rowLocks = nextLocks;
+        }
 
         if (stopFailed) {
           if (contextEpoch === capturedEpoch) {
@@ -1034,16 +1059,22 @@
               </td>
               <td>
                 <div class="row-actions">
-                  {#if row.runtime}
+                  {#if row.runtime || startingIds[row.definition.id]}
+                    {@const starting =
+                      row.runtime?.status === 'starting' || Boolean(startingIds[row.definition.id])}
+                    {@const canceling = Boolean(cancelingStartIds[row.definition.id])}
                     <button
                       class="saved-action-btn saved-action-stop"
                       onclick={() => handleStop(row)}
-                      disabled={Boolean(rowLocks[row.definition.id]) || loading || !snapshotConfirmed || editingRuleId === row.definition.id}
+                      disabled={(starting ? canceling : Boolean(rowLocks[row.definition.id])) || loading || !snapshotConfirmed || editingRuleId === row.definition.id}
                       title={editingRuleId === row.definition.id
                         ? '正在编辑此配置，无法停止'
-                        : (!snapshotConfirmed ? '配置状态未确认' : '停止正在运行的转发或预留')}
+                        : (!snapshotConfirmed ? '配置状态未确认' : (starting ? '取消本次启动' : '停止正在运行的转发或预留'))}
+                      data-testid={starting ? `saved-pf-cancel-start-${row.definition.id}` : undefined}
                     >
-                      {rowLocks[row.definition.id] ? '正在停止...' : '停止'}
+                      {starting
+                        ? (canceling ? '正在取消...' : '取消启动')
+                        : (rowLocks[row.definition.id] ? '正在停止...' : '停止')}
                     </button>
                   {:else}
                     <button

@@ -62,18 +62,47 @@ Four review findings are addressed without widening any transport's authority.
   checks run before any secret is written, so a mixed request cannot persist a
   password and then fail on the SSH fields.
 
+## Follow-up review fixes (round 2)
+
+- **Closing a pending RDP tab (P1)**: the native manager tracks a host-scoped
+  cancellation token for the handshake. Closing the tab awaits
+  `cancel_rdp_connect` before a reconnect starts; a late successful result is
+  discarded when its frame stream is no longer current, and App's per-host
+  attempt counter prevents republishing a closed session. RDP response writes
+  are now cancel-aware, so a stuck network write cannot keep the session loop
+  alive after close.
+- **SSH auto-disconnect and forwards (P2)**: the PTY EOF/keepalive callback now
+  calls `stop_all_for_session`, releasing idle local/SOCKS listeners instead of
+  leaving them occupying ports until the next connection.
+- **Local-forward channel deadline (P2)**: local forwarding now opens its
+  `direct-tcpip` channel through the same 10 s, cancel-aware path used by
+  SOCKS5 and remote forwarding, so stopping a rule ends the wait.
+- **Rapid same-desktop switch (P2)**: the viewer records the latest input owner
+  per `(sessionId, generation)`; a stale release is suppressed if a newer owner
+  for the same desktop exists, preventing a just-sent press from being released.
+- **Auth-method drafts (P2)**: host-form snapshots are gated by both protocol
+  and auth method: password only for SSH-password/RDP, key material only for
+  SSH key auth. Switching methods no longer submits hidden drafts.
+- **Cancel a waiting remote start (P3)**: the panel tracks a start owned by the
+  row itself, renders `取消启动` before a runtime row exists, and lets that
+  action call the native stop path without waiting for the start to return.
+
 ## Verification
 
 - `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`: exit 0.
-- `cargo test --locked`: **832 lib passed, 8 ignored; e2e_docker 29 passed**.
+- `cargo test --locked`: **834 lib passed, 8 ignored; e2e_docker 29 passed**.
 - New Rust tests: stalled initial RDP negotiation timeout/socket close; RDP pin
-  storage failure keeps the last persisted record; remote start stays listable
-  and stoppable while the SSH client lock is held; native credential rejection
-  for Serial/TIL and mixed RDP requests.
-- Frontend: **61 files / 1023 tests passed**; `svelte-check` 0 errors/0 warnings.
+  storage failure keeps the last persisted record; pending RDP handshake
+  cancellation publishes no session; SSH EOF removes the session's forwarding
+  rules and releases the port; remote start stays listable and stoppable while
+  the SSH client lock is held; native credential rejection for Serial/TIL and
+  mixed RDP requests.
+- Frontend: **63 files / 1028 tests passed**; `svelte-check` 0 errors/0 warnings.
   New tests cover frame delivery before connect, accumulated-damage replay on tab
-  reopen, queued/dispatched key ownership across desktop switches, and
-  protocol-scoped credential submission.
+  reopen, queued/dispatched key ownership across desktop switches, a rapid
+  same-desktop switch with a stale release, late-connect cancellation,
+  protocol/auth-method-scoped credential submission, and cancelling a waiting
+  remote start from the panel.
 
 ## Boundaries
 

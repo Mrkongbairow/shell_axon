@@ -43,6 +43,17 @@
   const sessionId = $derived(connectedSession?.sessionId);
   const generation = $derived(connectedSession?.generation);
   let input: InputOwner | null = null;
+  /** Latest owner per desktop identity, used to suppress stale releases. */
+  const activeInputOwners = new Map<string, InputOwner>();
+
+  function inputKey(owner: Pick<InputOwner, 'sessionId' | 'generation'>): string {
+    return `${owner.sessionId}:${owner.generation}`;
+  }
+
+  function hasNewerInputOwner(owner: InputOwner): boolean {
+    const current = activeInputOwners.get(inputKey(owner));
+    return current !== undefined && current !== owner;
+  }
 
   function handleFrame(canvas: HTMLCanvasElement, frame: RdpFrame | null): void {
     if (!frame) {
@@ -87,15 +98,23 @@
       sending: null,
     };
     input = owner;
+    activeInputOwners.set(inputKey(owner), owner);
     return () => {
       input = null;
+      if (activeInputOwners.get(inputKey(owner)) === owner) {
+        activeInputOwners.delete(inputKey(owner));
+      }
       if (owner.animationFrame) cancelAnimationFrame(owner.animationFrame);
       owner.pending.length = 0;
       // Release input already dispatched to this desktop after its final batch.
       if (owner.dispatched.size > 0) {
         void (owner.sending ?? Promise.resolve()).catch(() => {}).then(async () => {
+          // Switching away and immediately back to the same desktop replaces
+          // the owner; a late release must not break the new input stream.
+          if (hasNewerInputOwner(owner)) return;
           const releases = Array.from(owner.dispatched.values(), (event) => ({ ...event, pressed: false }));
           for (let i = 0; i < releases.length; i += MAX_INPUT_BATCH) {
+            if (hasNewerInputOwner(owner)) return;
             await sendRdpInput(owner.sessionId, owner.generation, releases.slice(i, i + MAX_INPUT_BATCH));
           }
         }).catch(() => {});

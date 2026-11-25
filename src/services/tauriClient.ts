@@ -1624,6 +1624,18 @@ export function releaseRdpFrames(hostId: string): void {
   }
 }
 
+/** Cancels a native RDP handshake that has not produced a session yet. */
+export async function cancelRdpConnect(hostId: string): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('cancel_rdp_connect', { hostId });
+  } catch {
+    // Closing a tab must never be blocked by a cancellation failure; the
+    // attempt guard in App.svelte still ignores any late result.
+  }
+}
+
 /** Connects an RDP host and registers its raw frame channel. */
 export async function connectRdpSession(
   hostId: string,
@@ -1674,7 +1686,13 @@ export async function connectRdpSession(
       desktopHeight,
     });
     const session = normalizeSessionInfo(raw);
-    if (session.status !== 'connected' && rdpFrameStreams.get(hostId) === stream) {
+    if (rdpFrameStreams.get(hostId) !== stream) {
+      // The tab was closed while the native handshake was still running. The
+      // native side may have completed just before cancellation; never surface
+      // that late session as connected.
+      throw new Error('RDP 连接已取消');
+    }
+    if (session.status !== 'connected') {
       releaseRdpFrames(hostId);
     }
     return session;

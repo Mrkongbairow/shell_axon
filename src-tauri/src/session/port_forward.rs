@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use crate::session::socks5::{encode_connect_response, ProtocolError, ReplyCode};
 use crate::session::socks5_io::{negotiate_socks5_stream, NegotiationError};
-use crate::session::transport::SshSessionHandle;
+use crate::session::transport::{SshSessionHandle, FORWARD_REQUEST_TIMEOUT};
 
 /// Maximum number of port-forward rules.
 ///
@@ -1017,7 +1017,14 @@ async fn forward_connection(
         .unwrap_or_else(|| "127.0.0.1".to_string());
 
     let channel = handle
-        .open_direct_tcpip(target_host, target_port, &originator_host, originator_port)
+        .open_direct_tcpip_until(
+            target_host,
+            target_port,
+            &originator_host,
+            originator_port,
+            tokio::time::Instant::now() + FORWARD_REQUEST_TIMEOUT,
+            cancel.as_ref(),
+        )
         .await
         .map_err(|e| format!("打开端口转发通道失败: {}", e))?;
 

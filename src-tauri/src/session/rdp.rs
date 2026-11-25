@@ -904,6 +904,7 @@ async fn run_session(
                             command,
                             desktop_width,
                             desktop_height,
+                            &cancel,
                         ).await
                     }
                 }
@@ -921,6 +922,7 @@ async fn run_session(
                             &mut sequence,
                             desktop_width,
                             desktop_height,
+                            &cancel,
                         ).await
                     }
                     Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
@@ -952,7 +954,7 @@ async fn run_session(
         if let Ok(outputs) = stage.graceful_shutdown() {
             let _ = tokio::time::timeout(
                 Duration::from_millis(500),
-                write_outputs(&mut writer, outputs),
+                write_outputs(&mut writer, outputs, &cancel),
             )
             .await;
         }
@@ -976,16 +978,24 @@ async fn run_session(
     on_closed(error_message);
 }
 
+async fn wait_for_session_cancel(cancel: &AtomicBool) {
+    while !cancel.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 async fn write_outputs<W>(
     writer: &mut W,
     outputs: Vec<ActiveStageOutput>,
+    cancel: &AtomicBool,
 ) -> Result<RdpStep, String>
 where
     W: FramedWrite,
 {
     for output in outputs {
-        if let Some(reason) = write_output(writer, output).await? {
-            return Ok(RdpStep::Closed(Some(reason)));
+        match write_output(writer, output, cancel).await? {
+            RdpStep::Continue => {}
+            closed => return Ok(closed),
         }
     }
     Ok(RdpStep::Continue)
@@ -994,28 +1004,33 @@ where
 async fn write_output<W>(
     writer: &mut W,
     output: ActiveStageOutput,
-) -> Result<Option<String>, String>
+    cancel: &AtomicBool,
+) -> Result<RdpStep, String>
 where
     W: FramedWrite,
 {
     match output {
         ActiveStageOutput::ResponseFrame(frame) => {
-            writer
-                .write_all(&frame)
-                .await
-                .map_err(|e| format!("RDP 响应写入失败: {e}"))?;
+            // A stuck network write must not keep a closing session alive. The
+            // future is dropped on cancel and the framed stream is then closed.
+            let write = writer.write_all(&frame);
+            tokio::select! {
+                biased;
+                _ = wait_for_session_cancel(cancel) => Ok(RdpStep::Closed(None)),
+                result = write => {
+                    result.map_err(|e| format!("RDP 响应写入失败: {e}"))?;
+                    Ok(RdpStep::Continue)
+                }
+            }
         }
-        ActiveStageOutput::Terminate(reason) => {
-            return Ok(Some(format!("RDP 服务器终止会话: {reason}")));
-        }
-        ActiveStageOutput::DeactivateAll(_) => {
-            return Ok(Some(
-                "RDP 服务器请求重新协商桌面（当前版本不支持动态调整）".to_string(),
-            ));
-        }
-        _ => {}
+        ActiveStageOutput::Terminate(reason) => Ok(RdpStep::Closed(Some(format!(
+            "RDP 服务器终止会话: {reason}"
+        )))),
+        ActiveStageOutput::DeactivateAll(_) => Ok(RdpStep::Closed(Some(
+            "RDP 服务器请求重新协商桌面（当前版本不支持动态调整）".to_string(),
+        ))),
+        _ => Ok(RdpStep::Continue),
     }
-    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1029,6 +1044,7 @@ async fn process_server_frame<W>(
     sequence: &mut u32,
     desktop_width: u16,
     desktop_height: u16,
+    cancel: &AtomicBool,
 ) -> Result<RdpStep, String>
 where
     W: FramedWrite,
@@ -1041,11 +1057,10 @@ where
     for output in outputs {
         match output {
             ActiveStageOutput::GraphicsUpdate(rect) => damage.push(rect),
-            other => {
-                if let Some(reason) = write_output(writer, other).await? {
-                    return Ok(RdpStep::Closed(Some(reason)));
-                }
-            }
+            other => match write_output(writer, other, cancel).await? {
+                RdpStep::Continue => {}
+                closed => return Ok(closed),
+            },
         }
     }
 
@@ -1072,6 +1087,7 @@ async fn apply_input_command<W>(
     command: RdpInputCommand,
     desktop_width: u16,
     desktop_height: u16,
+    cancel: &AtomicBool,
 ) -> Result<RdpStep, String>
 where
     W: FramedWrite,
@@ -1088,7 +1104,7 @@ where
     let outputs = stage
         .process_fastpath_input(image, &events)
         .map_err(|e| format!("RDP 输入编码失败: {e}"))?;
-    write_outputs(writer, outputs).await
+    write_outputs(writer, outputs, cancel).await
 }
 
 fn command_to_operations(

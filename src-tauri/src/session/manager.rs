@@ -119,6 +119,8 @@ pub struct SessionManager {
         Arc<std::sync::RwLock<HashMap<String, crate::session::serial::SerialSessionHandle>>>,
     til_actors: Arc<std::sync::RwLock<HashMap<String, crate::session::til::TilSessionHandle>>>,
     rdp_actors: Arc<std::sync::RwLock<HashMap<String, crate::session::rdp::RdpSessionHandle>>>,
+    /// Cancellation tokens for RDP handshakes that have no session record yet.
+    pending_rdp_connects: Arc<std::sync::RwLock<HashMap<String, Arc<AtomicBool>>>>,
     rdp_certificates: crate::session::rdp_cert::RdpCertificateStore,
     event_sink: Arc<std::sync::RwLock<Arc<dyn TerminalEventSink>>>,
     transport: Arc<SshTransportHandler>,
@@ -154,6 +156,7 @@ impl Default for SessionManager {
             serial_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             til_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             rdp_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            pending_rdp_connects: Arc::new(std::sync::RwLock::new(HashMap::new())),
             rdp_certificates: crate::session::rdp_cert::RdpCertificateStore::new(None),
             event_sink: Arc::new(std::sync::RwLock::new(Arc::new(InMemoryEventSink::new()))),
             transport,
@@ -202,6 +205,7 @@ impl SessionManager {
             serial_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             til_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             rdp_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            pending_rdp_connects: Arc::new(std::sync::RwLock::new(HashMap::new())),
             rdp_certificates: crate::session::rdp_cert::RdpCertificateStore::new(None),
             event_sink: Arc::new(std::sync::RwLock::new(Arc::new(InMemoryEventSink::new()))),
             transport,
@@ -247,6 +251,24 @@ impl SessionManager {
 
     pub fn rdp_certificates(&self) -> &crate::session::rdp_cert::RdpCertificateStore {
         &self.rdp_certificates
+    }
+
+    /// Cancels an RDP handshake that has not yet produced a session record.
+    ///
+    /// Returns true when a pending handshake existed. Safe to call after the
+    /// handshake finished (no-op).
+    pub fn cancel_pending_rdp_connect(&self, host_id: &str) -> bool {
+        let pending = match self.pending_rdp_connects.read() {
+            Ok(pending) => pending,
+            Err(_) => return false,
+        };
+        match pending.get(host_id) {
+            Some(token) => {
+                token.store(true, Ordering::SeqCst);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Attaches the durable RDP certificate pin store.
@@ -1795,6 +1817,18 @@ impl SessionManager {
             }
         }
 
+        // A first handshake has no session record the UI could close yet. The
+        // host-scoped token lets a closed tab cancel it before it publishes.
+        {
+            let mut pending = self
+                .pending_rdp_connects
+                .write()
+                .expect("lock pending RDP connects");
+            if let Some(old_token) = pending.insert(host.id.clone(), cancel_token.clone()) {
+                old_token.store(true, Ordering::SeqCst);
+            }
+        }
+
         self.invalidate_prior_challenges(&host.id, &session_id);
 
         let event_sink = self.event_sink();
@@ -1822,12 +1856,26 @@ impl SessionManager {
             })
             .await;
 
-        // A newer attempt (or an explicit disconnect) owns the session ID now.
+        {
+            let mut pending = self
+                .pending_rdp_connects
+                .write()
+                .expect("lock pending RDP connects");
+            if pending
+                .get(&host.id)
+                .is_some_and(|token| Arc::ptr_eq(token, &cancel_token))
+            {
+                pending.remove(&host.id);
+            }
+        }
+
+        // A newer attempt (or an explicit disconnect/closed tab) owns the
+        // session ID now, or the pending handshake was cancelled.
         let is_current = {
             let gens = self.session_generations.read().expect("lock generations");
             gens.get(&session_id).copied() == Some(generation)
         };
-        if !is_current {
+        if !is_current || cancel_token.load(Ordering::SeqCst) {
             if let Ok(handle) = outcome {
                 handle.close();
             }
@@ -1835,6 +1883,11 @@ impl SessionManager {
             if let Some(session) = sessions.get(&session_id) {
                 return (session.info.clone(), false);
             }
+            let message = if cancel_token.load(Ordering::SeqCst) {
+                "RDP 连接已取消"
+            } else {
+                "连接尝试已被更新的会话代次覆盖"
+            };
             return (
                 SessionInfo {
                     session_id,
@@ -1843,7 +1896,7 @@ impl SessionManager {
                     status: SessionStatus::Disconnected,
                     connected_at_utc: None,
                     last_activity_utc: now_utc,
-                    error_message: Some("连接尝试已被更新的会话代次覆盖".to_string()),
+                    error_message: Some(message.to_string()),
                     is_demo: false,
                     pending_host_key_challenge: None,
                     generation,
@@ -2665,6 +2718,10 @@ impl SessionManager {
                 }
             }
             self.sftp.revoke_native_text_revisions(sid, gen);
+            // An SSH disconnect ends every forwarding rule bound to this
+            // generation, including idle listeners that would otherwise keep
+            // occupying a local port until another connection arrives.
+            self.port_forwards.stop_all_for_session(sid);
         }
     }
 
@@ -3730,6 +3787,168 @@ mod tests {
         assert!(manager
             .revalidate_and_persist_rdp_challenge(&challenge.challenge_id, &ssh_host, now)
             .is_err());
+    }
+
+    /// An SSH EOF must release forwarding listeners bound to that session, so
+    /// an idle local/SOCKS listener cannot keep occupying a port afterwards.
+    #[tokio::test]
+    async fn test_ssh_eof_stops_forward_rules() {
+        let manager = SessionManager::default();
+        let session_id = "sess-eof-forward";
+        let generation = 1;
+        let now = 1_700_000_000;
+
+        {
+            let mut sessions = manager.sessions.write().unwrap();
+            sessions.insert(
+                session_id.to_string(),
+                TerminalSessionState {
+                    info: SessionInfo {
+                        session_id: session_id.to_string(),
+                        host_id: "eof-host".to_string(),
+                        host_name: "eof-host".to_string(),
+                        status: SessionStatus::Connected,
+                        connected_at_utc: Some(now),
+                        last_activity_utc: now,
+                        error_message: None,
+                        is_demo: false,
+                        pending_host_key_challenge: None,
+                        generation,
+                    },
+                    lines: Vec::new(),
+                    host_name: "eof-host".to_string(),
+                    username: "ops".to_string(),
+                    cols: 80,
+                    rows: 24,
+                },
+            );
+            manager
+                .session_generations
+                .write()
+                .unwrap()
+                .insert(session_id.to_string(), generation);
+        }
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("find port");
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        manager
+            .start_port_forward(PortForwardRule {
+                id: String::new(),
+                forward_type: PortForwardType::Local,
+                local_port: port,
+                remote_target: "127.0.0.1:3000".to_string(),
+                description: "eof cleanup".to_string(),
+                status: crate::session::port_forward::ForwardStatus::Paused,
+                error_message: None,
+                session_id: session_id.to_string(),
+                session_generation: generation,
+                is_tunnel: false,
+                active_connections: 0,
+                total_connections: 0,
+                bytes_sent: 0,
+                bytes_received: 0,
+            })
+            .await
+            .expect("reserve local port");
+        assert_eq!(manager.list_port_forwards().len(), 1);
+
+        manager.handle_pty_eof_closure_with_reason(
+            session_id,
+            generation,
+            Some("keepalive_timeout"),
+        );
+
+        assert!(
+            manager.list_port_forwards().is_empty(),
+            "SSH EOF must remove the session's forwarding rules"
+        );
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            "the local listener must be released on SSH EOF"
+        );
+    }
+
+    /// Closing a tab during an RDP handshake must cancel the pending attempt
+    /// and must not publish a session when it finishes late.
+    #[tokio::test]
+    async fn test_cancel_pending_rdp_connect_during_handshake() {
+        struct NoopFrameSink;
+        impl crate::session::rdp::RdpFrameSink for NoopFrameSink {
+            fn send_frame(&self, _frame: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("stalled RDP listener");
+        let port = listener.local_addr().unwrap().port();
+        let manager = SessionManager::default();
+        let host = HostProfile {
+            id: "rdp-cancel-host".to_string(),
+            name: "rdp-cancel-host".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Rdp,
+            username: "alice".to_string(),
+            auth_method: AuthMethod::Password,
+            key_path: None,
+            group: "test".to_string(),
+            os: "Windows".to_string(),
+            notes: String::new(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 0,
+            serial_baud_rate: 0,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        let connect = {
+            let manager = manager.clone();
+            let host = host.clone();
+            tokio::spawn(async move {
+                manager
+                    .connect_rdp_host_detailed(
+                        &host,
+                        800,
+                        600,
+                        "synthetic-password".to_string(),
+                        Arc::new(NoopFrameSink),
+                        1_700_000_000,
+                    )
+                    .await
+            })
+        };
+
+        let mut canceled = false;
+        for _ in 0..100 {
+            if manager.cancel_pending_rdp_connect(&host.id) {
+                canceled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(canceled, "the pending handshake must be registered");
+
+        let (info, connected) = tokio::time::timeout(Duration::from_secs(3), connect)
+            .await
+            .expect("cancelled connect must return promptly")
+            .expect("connect task");
+        assert!(!connected);
+        assert_eq!(info.status, SessionStatus::Disconnected);
+        assert!(info
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("取消"));
+        assert!(
+            manager.list_sessions().is_empty(),
+            "a cancelled handshake must not publish a session"
+        );
+        drop(listener);
     }
 
     /// A TIL host with a non-allowlisted shell must fail before spawning.
