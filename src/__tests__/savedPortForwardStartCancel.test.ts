@@ -100,6 +100,54 @@ it('lets the panel cancel a start that is still waiting for SSH', async () => {
   }
 });
 
+it('does not stop a later start after a successful cancellation', async () => {
+  let resolveStart!: (value: unknown) => void;
+  const startPromise = new Promise((resolve) => {
+    resolveStart = resolve;
+  });
+  const snapshot = snapshotFor('pf-canceled-start', 34569);
+  service.list.mockResolvedValue(snapshot);
+  service.reload.mockResolvedValue(snapshot);
+  service.start.mockReturnValue(startPromise);
+  service.stop.mockResolvedValue(true);
+
+  const target = document.createElement('div');
+  document.body.appendChild(target);
+  const component = mount(SavedPortForwardPanel, { target, props: {} });
+  try {
+    await flushUi();
+    target.querySelector<HTMLButtonElement>('.saved-action-start')!.click();
+    await flushUi(2);
+    target
+      .querySelector<HTMLButtonElement>(
+        '[data-testid="saved-pf-cancel-start-pf-canceled-start"]'
+      )!
+      .click();
+    await flushUi(2);
+    expect(service.stop).toHaveBeenCalledTimes(1);
+
+    // The stop already removed the published rule. The completed start must not
+    // keep a rule-id marker that would stop a future start of the same rule.
+    resolveStart({
+      id: 'pf-canceled-start',
+      forwardType: 'local',
+      localPort: 34569,
+      remoteTarget: '127.0.0.1:3000',
+      description: 'synthetic rule',
+      status: 'active',
+      isTunnel: false,
+      sessionId: '',
+      sessionGeneration: 0,
+    });
+    await flushUi(3);
+    expect(service.stop).toHaveBeenCalledTimes(1);
+  } finally {
+    await unmount(component);
+    target.remove();
+    vi.clearAllMocks();
+  }
+});
+
 it('stops the rule again when a cancelled start publishes after the first stop', async () => {
   let resolveStart!: (value: unknown) => void;
   const startPromise = new Promise((resolve) => {

@@ -119,26 +119,50 @@ Four review findings are addressed without widening any transport's authority.
   modal's loading state. A key path from host A can no longer appear in host B's
   form and be saved into B's configuration.
 
+## Follow-up review fixes (round 4)
+
+- **Close during pre-connect cleanup (P1)**: a connect now reserves its
+  sequence *before* awaiting old-session cleanup. The cleanup cancels only older
+  sequences; if the user closes the tab during that wait, the close reserves a
+  newer sequence and the waiting connect returns without dialling. The sequence
+  tracker lives in `services/connectAttempts.ts` and is covered for the
+  close-during-cleanup and webview-reload ordering cases.
+- **Late native RDP request (P2)**: the manager rejects a request that is
+  cancelled or older than the host's newest sequence before it can replace the
+  pending token, advance the generation, or return a connected session. A stale
+  request therefore cannot cancel a newer handshake, and never hands another
+  attempt's live session id to the old frontend for it to close.
+- **Input adoption after a rebuild (P2)**: only keys present in the previous
+  owner's `dispatched` map are re-pressed. A key that was still in the cleared
+  animation-frame queue never reached the desktop and is not replayed.
+- **Cancelled start marker (P2)**: a successful stop removes the pending cancel
+  intent and records only a per-start "expected failure" flag. The completed
+  start no longer stops a future start of the same rule, while the expected
+  start failure remains unreported.
+
 ## Verification
 
 - `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`: exit 0.
-- `cargo test --locked`: **836 lib passed, 8 ignored; e2e_docker 29 passed**.
+- `cargo test --locked`: **837 lib passed, 8 ignored; e2e_docker 29 passed**.
 - New Rust tests: stalled initial RDP negotiation timeout/socket close; RDP pin
   storage failure keeps the last persisted record; pending RDP handshake
   cancellation publishes no session; a close that arrives before the task is
   polled prevents the socket dial and the connect watermark only covers its own
-  attempt; SSH EOF removes the session's forwarding rules and releases the port;
-  remote start stays listable and stoppable while the SSH client lock is held;
-  native credential rejection for Serial/TIL and mixed RDP requests.
-- Frontend: **64 files / 1031 tests passed**; `svelte-check` 0 errors/0 warnings;
+  attempt; a stale request leaves a newer pending token and live session
+  untouched; SSH EOF removes the session's forwarding rules and releases the
+  port; remote start stays listable and stoppable while the SSH client lock is
+  held; native credential rejection for Serial/TIL and mixed RDP requests.
+- Frontend: **65 files / 1035 tests passed**; `svelte-check` 0 errors/0 warnings;
   production build succeeds. New tests cover frame delivery before connect,
   accumulated-damage replay on tab reopen, queued/dispatched key ownership
   across desktop switches, a rapid same-desktop switch with a stale release, a
-  rebuilt viewer re-pressing a still-held key, a late connected RDP result being
-  closed explicitly, protocol/auth-method-scoped credential submission,
+  queued key never being replayed after a rebuild, a rebuilt viewer re-pressing
+  a still-held dispatched key, a late connected RDP result being closed
+  explicitly, connect sequences superseded by a close during cleanup and kept
+  increasing across reload, protocol/auth-method-scoped credential submission,
   cancelling a waiting remote start (including a stop that arrives before native
-  registration), and a late credential response not filling another host's
-  form.
+  registration and a successful stop not affecting later starts), and a late
+  credential response not filling another host's form.
 
 ## Boundaries
 

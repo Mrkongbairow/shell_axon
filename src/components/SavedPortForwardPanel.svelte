@@ -48,6 +48,12 @@
   /** Rules whose in-flight start is being cancelled from the same row. */
   let cancelingStartIds = $state<Record<string, boolean>>({});
   const canceledStartIds = new Set<string>();
+  /**
+   * Cancellations already fulfilled by a successful stop. A later failure from
+   * that start is expected and must not be reported as a start error, but it
+   * must also not stop a future start of the same rule.
+   */
+  const fulfilledStartCancelIds = new Set<string>();
   let showCreateForm = $state(false);
 
   let editingRuleId = $state<string | null>(null);
@@ -569,6 +575,7 @@
 
       if (!isDestroyed) {
         const wasCanceled = canceledStartIds.delete(ruleId);
+        const wasCanceledFulfilled = fulfilledStartCancelIds.delete(ruleId);
         const nextStarting = { ...startingIds };
         delete nextStarting[ruleId];
         startingIds = nextStarting;
@@ -579,7 +586,7 @@
         delete nextLocks[ruleId];
         rowLocks = nextLocks;
 
-        if (startFailed && !wasCanceled) {
+        if (startFailed && !wasCanceled && !wasCanceledFulfilled) {
           if (contextEpoch === capturedEpoch) {
             actionError = `启动规则 '${row.definition.description || ruleId}' 失败: ${startErrorMessage}`;
           }
@@ -625,6 +632,13 @@
 
     try {
       stopped = await stopSavedPortForward(ruleId);
+      if (stopped && isStarting) {
+        // The cancellation has been fulfilled. Remember it for this start only
+        // (so an expected start failure is not reported) but drop the pending
+        // cancel marker so no later start of this rule is stopped.
+        canceledStartIds.delete(ruleId);
+        fulfilledStartCancelIds.add(ruleId);
+      }
       confirmedMutationRevision = Math.max(confirmedMutationRevision, thisMutationRev);
     } catch (err) {
       confirmedMutationRevision = Math.max(confirmedMutationRevision, thisMutationRev);

@@ -157,6 +157,55 @@ it('does not let a stale release race a quick switch back to the same desktop', 
   }
 });
 
+it('does not replay a queued key that never reached the native session', async () => {
+  let currentHost = first;
+  let currentSession = sessionFor(first.id, 1);
+  let notify: (() => void) | undefined;
+  const subscribe = createSubscriber((update) => { notify = update; });
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  let frame: FrameRequestCallback | undefined;
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    frame = callback;
+    return 1;
+  });
+  vi.stubGlobal('cancelAnimationFrame', () => { frame = undefined; });
+  invokes.mockClear();
+  const target = document.createElement('div');
+  document.body.appendChild(target);
+  const viewer = mount(RdpViewer, {
+    target,
+    props: {
+      get activeHost() { subscribe(); return currentHost; },
+      get activeSession() { subscribe(); return currentSession; },
+    },
+  });
+  try {
+    await tick();
+    target.querySelector('canvas')!.dispatchEvent(new KeyboardEvent('keydown', {
+      code: 'KeyA', key: 'a', cancelable: true, bubbles: true,
+    }));
+    // The press is still queued in an animation frame; the session never saw it.
+    expect(frame).toBeTypeOf('function');
+
+    currentHost = second;
+    currentSession = sessionFor(second.id, 2);
+    notify!();
+    flushSync();
+    currentHost = first;
+    currentSession = sessionFor(first.id, 1);
+    notify!();
+    flushSync();
+    await vi.dynamicImportSettled();
+    await tick();
+
+    expect(invokes).not.toHaveBeenCalled();
+  } finally {
+    await unmount(viewer);
+    target.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
 it('re-presses a still-held key when the viewer component is rebuilt', async () => {
   let frame: FrameRequestCallback | undefined;
   vi.stubGlobal('__TAURI_INTERNALS__', {});

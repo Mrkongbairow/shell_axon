@@ -93,17 +93,21 @@ export function enqueueRdpInput(
 }
 
 /**
- * Carries the previous owner's pressed state into `owner`.
+ * Carries the pressed state that actually reached the native session into
+ * `owner`.
  *
- * Keys still held are re-pressed; keys that were pressed but already lifted and
- * whose release may not have been sent are released first. This runs after
- * registration so the previous owner's pending release is suppressed.
+ * Only keys present in `dispatched` were sent to the desktop. A key that was
+ * still queued when the old viewer closed was never pressed remotely, so it
+ * must not be replayed on the new viewer. Keys that were pressed and have since
+ * been lifted receive their release if it may not have been sent. This runs
+ * after registration so the previous owner's pending release is suppressed.
  */
 export function adoptRdpInputOwner(previous: RdpInputOwner, owner: RdpInputOwner): Promise<void> {
   const events: RdpInputEvent[] = [];
   for (const event of previous.held.values()) {
+    const id = pressedRdpInputId(event);
+    if (!previous.dispatched.has(id)) continue;
     const press = { ...event, pressed: true };
-    const id = pressedRdpInputId(press);
     owner.held.set(id, press);
     owner.dispatched.set(id, press);
     events.push(press);
