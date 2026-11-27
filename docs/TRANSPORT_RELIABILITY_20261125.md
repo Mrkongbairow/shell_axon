@@ -140,6 +140,29 @@ Four review findings are addressed without widening any transport's authority.
   start no longer stops a future start of the same rule, while the expected
   start failure remains unreported.
 
+## Follow-up review fixes (round 5)
+
+- **Stale cleanup closing a new session (P2)**: `closeHostSession` is bound to
+  the attempt that requested it. After each await it re-checks that attempt; a
+  newer connect/close abandons the cleanup before it can release frames, clear
+  lifecycle state, or touch `sessions`. It closes only the session id captured
+  when it started, and removes that entry only if it is still the current one.
+- **Native registration race (P2)**: the newest-sequence check and all setup
+  side effects (generation advance, session cancellation token, pending token)
+  run under one write lock. A late request that passed the check can no longer
+  be overtaken between the check and registration and overwrite a newer pending
+  token.
+- **Queued input after leaving RDP (P2)**: an input owner has a `retired` flag.
+  Batches waiting in the shared chain re-check it immediately before calling
+  native and are skipped; the native client also re-checks after its dynamic
+  import, closing the module-load window. Only the final key releases are
+  allowed to run for a retired owner.
+- **Per-start cancellation markers (P3)**: cancellation and expected-failure
+  markers live in `services/startCancelTokens.ts` and are keyed by
+  `(ruleId, startToken)`. A marker from an earlier start is never consumed by a
+  later start, so a real start failure cannot be hidden and an old cancellation
+  cannot stop the new rule.
+
 ## Verification
 
 - `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`: exit 0.
@@ -152,17 +175,21 @@ Four review findings are addressed without widening any transport's authority.
   untouched; SSH EOF removes the session's forwarding rules and releases the
   port; remote start stays listable and stoppable while the SSH client lock is
   held; native credential rejection for Serial/TIL and mixed RDP requests.
-- Frontend: **65 files / 1035 tests passed**; `svelte-check` 0 errors/0 warnings;
-  production build succeeds. New tests cover frame delivery before connect,
-  accumulated-damage replay on tab reopen, queued/dispatched key ownership
-  across desktop switches, a rapid same-desktop switch with a stale release, a
-  queued key never being replayed after a rebuild, a rebuilt viewer re-pressing
-  a still-held dispatched key, a late connected RDP result being closed
-  explicitly, connect sequences superseded by a close during cleanup and kept
-  increasing across reload, protocol/auth-method-scoped credential submission,
-  cancelling a waiting remote start (including a stop that arrives before native
-  registration and a successful stop not affecting later starts), and a late
-  credential response not filling another host's form.
+- Frontend: **67 files / 1040 tests passed** (`--maxWorkers=8`; an all-worker
+  run on this machine flaked in the pre-existing fake-clock remote-log test,
+  which passes alone); `svelte-check` 0 errors/0 warnings; production build
+  succeeds. New tests cover frame delivery before connect, accumulated-damage
+  replay on tab reopen, queued/dispatched key ownership across desktop
+  switches, a rapid same-desktop switch with a stale release, a queued key never
+  being replayed after a rebuild, a rebuilt viewer re-pressing a still-held
+  dispatched key, a retired viewer dropping batches still waiting in the shared
+  send chain while final releases still go out, a late connected RDP result
+  being closed explicitly, connect sequences superseded by a close during
+  cleanup and kept increasing across reload, protocol/auth-method-scoped
+  credential submission, cancelling a waiting remote start (including a stop
+  that arrives before native registration and a successful stop not affecting
+  later starts), per-start cancellation tokens not hiding a later start's
+  failure, and a late credential response not filling another host's form.
 
 ## Boundaries
 

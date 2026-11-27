@@ -24,7 +24,9 @@ export interface RdpInputOwner {
   held: Map<string, PressedRdpInput>;
   dispatched: Map<string, PressedRdpInput>;
   animationFrame: number;
-  sending: Promise<void> | null;
+  sending: Promise<boolean> | null;
+  /** Set when the owning viewer leaves; queued batches must not be sent. */
+  retired: boolean;
 }
 
 /** Native rejects batches larger than this. */
@@ -68,19 +70,24 @@ export function retireRdpInputOwner(owner: RdpInputOwner): void {
 /**
  * Sends one native batch after every earlier batch for the same desktop.
  *
- * The returned promise settles with this batch only; the chain continues after
- * a failure so one rejected batch cannot block later releases.
+ * The returned promise resolves true when the batch was handed to native and
+ * false when the owner retired before its turn. The chain continues after a
+ * failure so one rejected batch cannot block later releases. `allowRetired`
+ * is used for the final releases that must still run after the viewer leaves.
  */
 export function enqueueRdpInput(
-  owner: Pick<RdpInputOwner, 'sessionId' | 'generation'>,
-  events: RdpInputEvent[]
-): Promise<void> {
-  if (events.length === 0) return Promise.resolve();
+  owner: RdpInputOwner,
+  events: RdpInputEvent[],
+  allowRetired = false
+): Promise<boolean> {
+  if (events.length === 0) return Promise.resolve(true);
   const key = rdpInputOwnerKey(owner);
   const previous = sendChains.get(key) ?? Promise.resolve();
-  const run = previous
-    .catch(() => {})
-    .then(() => sendRdpInput(owner.sessionId, owner.generation, events));
+  const run = previous.catch(() => {}).then(async () => {
+    const wanted = () => allowRetired || !owner.retired;
+    if (!wanted()) return false;
+    return await sendRdpInput(owner.sessionId, owner.generation, events, wanted);
+  });
   const settled = run.then(
     () => {},
     () => {}
@@ -102,28 +109,46 @@ export function enqueueRdpInput(
  * been lifted receive their release if it may not have been sent. This runs
  * after registration so the previous owner's pending release is suppressed.
  */
-export function adoptRdpInputOwner(previous: RdpInputOwner, owner: RdpInputOwner): Promise<void> {
-  const events: RdpInputEvent[] = [];
-  for (const event of previous.held.values()) {
-    const id = pressedRdpInputId(event);
-    if (!previous.dispatched.has(id)) continue;
-    const press = { ...event, pressed: true };
-    owner.held.set(id, press);
-    owner.dispatched.set(id, press);
-    events.push(press);
-  }
-  for (const [id, event] of previous.dispatched) {
-    if (previous.held.has(id)) continue;
-    const release = { ...event, pressed: false };
-    owner.dispatched.delete(id);
-    events.push(release);
-  }
-  if (events.length === 0) return Promise.resolve();
-
+export function adoptRdpInputOwner(
+  previous: RdpInputOwner,
+  owner: RdpInputOwner
+): Promise<boolean> {
   const send = (async () => {
-    for (let index = 0; index < events.length; index += RDP_INPUT_BATCH_SIZE) {
-      await enqueueRdpInput(owner, events.slice(index, index + RDP_INPUT_BATCH_SIZE));
+    // Wait for the previous owner's in-flight batch. Its `dispatched` map is
+    // updated only after native accepts it, so this is the point where we know
+    // which inherited presses actually reached the desktop. A batch that was
+    // skipped because the viewer retired is not replayed.
+    try {
+      await previous.sending;
+    } catch {
+      // A failed batch leaves the prior dispatched state untouched.
     }
+    const events: RdpInputEvent[] = [];
+    for (const event of previous.held.values()) {
+      const id = pressedRdpInputId(event);
+      if (!previous.dispatched.has(id)) continue;
+      const press = { ...event, pressed: true };
+      owner.held.set(id, press);
+      owner.dispatched.set(id, press);
+      events.push(press);
+    }
+    for (const [id, event] of previous.dispatched) {
+      if (previous.held.has(id)) continue;
+      const release = { ...event, pressed: false };
+      owner.dispatched.delete(id);
+      events.push(release);
+    }
+    if (events.length === 0) return true;
+
+    let delivered = true;
+    for (let index = 0; index < events.length; index += RDP_INPUT_BATCH_SIZE) {
+      delivered = await enqueueRdpInput(
+        owner,
+        events.slice(index, index + RDP_INPUT_BATCH_SIZE)
+      );
+      if (!delivered) break;
+    }
+    return delivered;
   })();
   owner.sending = send;
   return send;
@@ -148,7 +173,7 @@ export async function releaseRdpInputOwner(owner: RdpInputOwner): Promise<void> 
   for (let index = 0; index < releases.length; index += RDP_INPUT_BATCH_SIZE) {
     if (hasNewerRdpInputOwner(owner)) return;
     try {
-      await enqueueRdpInput(owner, releases.slice(index, index + RDP_INPUT_BATCH_SIZE));
+      await enqueueRdpInput(owner, releases.slice(index, index + RDP_INPUT_BATCH_SIZE), true);
     } catch {
       break;
     }

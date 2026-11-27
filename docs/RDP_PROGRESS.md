@@ -71,7 +71,10 @@ keyboard/mouse input. The security design is in
     dispatched to the desktop are replayed; a key still queued when the old
     viewer closed is not sent.
   - A late connect request is rejected before it can replace the pending token,
-    advance the generation, or return another attempt's connected session.
+    advance the generation, or return another attempt's connected session. The
+    newest-sequence check and pending registration share one lock.
+  - Old-session cleanup is bound to its connect attempt and to the session id it
+    saw, so a stale cleanup cannot close a session published by a newer one.
   - The frontend keeps an RGBA desktop snapshot per host. Listeners may register
     before the native connect returns, and reopening a tab replays the
     accumulated desktop instead of waiting for the next damage rectangle.
@@ -101,7 +104,8 @@ keyboard/mouse input. The security design is in
     disconnected state;
   - a stalled negotiation times out and the client socket is closed;
   - a blocked certificate write leaves the last persisted pin intact.
-- Frontend: **65 files / 1035 tests passed**; `svelte-check` 0 errors/0 warnings;
+- Frontend: **67 files / 1040 tests passed** (`--maxWorkers=8`); `svelte-check`
+  0 errors/0 warnings;
   `npm run build` succeeded. New tests cover pre-connect frame delivery,
   accumulated-damage replay on reopen, queued/dispatched input ownership across
   desktop switches, and certificate/forwarding reliability.

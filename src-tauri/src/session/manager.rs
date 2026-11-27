@@ -125,6 +125,18 @@ struct PendingRdpConnectGuard {
     token: Arc<AtomicBool>,
 }
 
+/// Outcome of the synchronous RDP attempt claim/registration step.
+enum RdpConnectBegin {
+    Ready {
+        session_id: String,
+        is_reconnect: bool,
+        generation: u64,
+        cancel_token: Arc<AtomicBool>,
+    },
+    Existing(SessionInfo),
+    Rejected(SessionInfo),
+}
+
 impl Drop for PendingRdpConnectGuard {
     fn drop(&mut self) {
         if let Ok(mut pending) = self.pending.write() {
@@ -343,25 +355,6 @@ impl SessionManager {
             .unwrap_or(false)
     }
 
-    /// Records `attempt` as the newest request for its host.
-    ///
-    /// Returns true when a newer request already claimed the host, in which
-    /// case this request must not touch the pending token, generation, or any
-    /// connected session it finds.
-    fn claim_rdp_attempt(&self, host_id: &str, attempt: u64) -> bool {
-        let mut attempts = self
-            .rdp_connect_attempts
-            .write()
-            .expect("lock RDP connect attempts");
-        match attempts.get(host_id).copied() {
-            Some(current) if attempt < current => true,
-            _ => {
-                attempts.insert(host_id.to_string(), attempt);
-                false
-            }
-        }
-    }
-
     fn rdp_attempt_superseded(&self, host_id: &str, attempt: u64) -> bool {
         self.rdp_connect_attempts
             .read()
@@ -399,6 +392,95 @@ impl SessionManager {
             is_demo: false,
             pending_host_key_challenge: None,
             generation,
+        }
+    }
+
+    /// Claims the host for `attempt` and performs all synchronous registration.
+    ///
+    /// Keeping this in a synchronous function means no lock guard is alive
+    /// across an await in the caller. The newest-attempt check and the token
+    /// registrations share one write lock, so an older request cannot pass the
+    /// check, be overtaken, and then overwrite the newer pending token.
+    fn begin_rdp_connect(&self, host: &HostProfile, attempt: u64, now_utc: i64) -> RdpConnectBegin {
+        if self.rdp_connect_cancelled(&host.id, attempt) {
+            return RdpConnectBegin::Rejected(self.stale_rdp_connect_info(
+                host,
+                "RDP 连接已取消",
+                now_utc,
+            ));
+        }
+
+        let mut latest_attempts = self
+            .rdp_connect_attempts
+            .write()
+            .expect("lock RDP connect attempts");
+        if latest_attempts
+            .get(&host.id)
+            .is_some_and(|current| attempt < *current)
+        {
+            drop(latest_attempts);
+            return RdpConnectBegin::Rejected(self.stale_rdp_connect_info(
+                host,
+                "RDP 连接尝试已过期",
+                now_utc,
+            ));
+        }
+        latest_attempts.insert(host.id.clone(), attempt);
+
+        let (session_id, is_reconnect) = {
+            let mut sessions = self.sessions.write().expect("lock sessions");
+            if let Some(existing) = sessions.values_mut().find(|s| s.info.host_id == host.id) {
+                if existing.info.status == SessionStatus::Connected {
+                    existing.info.last_activity_utc = now_utc;
+                    return RdpConnectBegin::Existing(existing.info.clone());
+                }
+                (existing.info.session_id.clone(), true)
+            } else {
+                (format!("sess-{}", uuid::Uuid::new_v4()), false)
+            }
+        };
+
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        let generation = {
+            let mut gens = self.session_generations.write().expect("lock generations");
+            let next_gen = gens.get(&session_id).copied().unwrap_or(0) + 1;
+            gens.insert(session_id.clone(), next_gen);
+            next_gen
+        };
+
+        {
+            let mut tokens = self
+                .session_cancel_tokens
+                .write()
+                .expect("lock cancel tokens");
+            if let Some(old_token) = tokens.insert(session_id.clone(), cancel_token.clone()) {
+                old_token.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // A first handshake has no session record the UI could close yet. The
+        // host-scoped token lets a closed tab cancel it before it publishes.
+        {
+            let mut pending = self
+                .pending_rdp_connects
+                .write()
+                .expect("lock pending RDP connects");
+            if let Some(old) = pending.insert(
+                host.id.clone(),
+                PendingRdpConnect {
+                    token: cancel_token.clone(),
+                    attempt,
+                },
+            ) {
+                old.token.store(true, Ordering::SeqCst);
+            }
+        }
+
+        RdpConnectBegin::Ready {
+            session_id,
+            is_reconnect,
+            generation,
+            cancel_token,
         }
     }
 
@@ -1918,70 +2000,17 @@ impl SessionManager {
         attempt: u64,
         now_utc: i64,
     ) -> (SessionInfo, bool) {
-        // Reject a late request before it can cancel a newer handshake, bump
-        // the session generation, or return a session created by another
-        // attempt (which the old frontend would then close as stale).
-        if self.rdp_connect_cancelled(&host.id, attempt) {
-            return (
-                self.stale_rdp_connect_info(host, "RDP 连接已取消", now_utc),
-                false,
-            );
-        }
-        if self.claim_rdp_attempt(&host.id, attempt) {
-            return (
-                self.stale_rdp_connect_info(host, "RDP 连接尝试已过期", now_utc),
-                false,
-            );
-        }
-
-        let (session_id, is_reconnect) = {
-            let mut sessions = self.sessions.write().expect("lock sessions");
-            if let Some(existing) = sessions.values_mut().find(|s| s.info.host_id == host.id) {
-                if existing.info.status == SessionStatus::Connected {
-                    existing.info.last_activity_utc = now_utc;
-                    return (existing.info.clone(), false);
-                }
-                (existing.info.session_id.clone(), true)
-            } else {
-                (format!("sess-{}", uuid::Uuid::new_v4()), false)
-            }
-        };
-
-        let cancel_token = Arc::new(AtomicBool::new(false));
-        let generation = {
-            let mut gens = self.session_generations.write().expect("lock generations");
-            let next_gen = gens.get(&session_id).copied().unwrap_or(0) + 1;
-            gens.insert(session_id.clone(), next_gen);
-            next_gen
-        };
-
-        {
-            let mut tokens = self
-                .session_cancel_tokens
-                .write()
-                .expect("lock cancel tokens");
-            if let Some(old_token) = tokens.insert(session_id.clone(), cancel_token.clone()) {
-                old_token.store(true, Ordering::SeqCst);
-            }
-        }
-
-        // A first handshake has no session record the UI could close yet. The
-        // host-scoped token lets a closed tab cancel it before it publishes.
-        {
-            let mut pending = self
-                .pending_rdp_connects
-                .write()
-                .expect("lock pending RDP connects");
-            if let Some(old) = pending.insert(
-                host.id.clone(),
-                PendingRdpConnect {
-                    token: cancel_token.clone(),
-                    attempt,
-                },
-            ) {
-                old.token.store(true, Ordering::SeqCst);
-            }
-        }
+        let (session_id, is_reconnect, generation, cancel_token) =
+            match self.begin_rdp_connect(host, attempt, now_utc) {
+                RdpConnectBegin::Existing(info) => return (info, false),
+                RdpConnectBegin::Rejected(info) => return (info, false),
+                RdpConnectBegin::Ready {
+                    session_id,
+                    is_reconnect,
+                    generation,
+                    cancel_token,
+                } => (session_id, is_reconnect, generation, cancel_token),
+            };
         // Removes this attempt's host-scoped record on every return path,
         // including cancellation before the handshake begins.
         let _pending_guard = PendingRdpConnectGuard {

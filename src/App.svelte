@@ -1328,6 +1328,9 @@
     const cancelThrough =
       reservedAttempt === undefined ? attempt : Math.max(0, attempt - 1);
     await cancelRdpConnect(hostId, cancelThrough);
+    // A newer close/connect owns this host now. This cleanup must not release
+    // its frame stream, clear its lifecycle, or close the session it publishes.
+    if (!connectAttempts.isCurrent(hostId, attempt)) return;
     releaseRdpFrames(hostId);
     if (hostLifecycles[hostId]) {
       const nextLifecycles = { ...hostLifecycles };
@@ -1342,20 +1345,27 @@
 
     const existing = sessions[hostId];
     if (!existing) return;
+    const existingSessionId = existing.sessionId;
 
     pendingHosts = { ...pendingHosts, [hostId]: 'closing' };
     try {
-      await closeSession(existing.sessionId);
+      await closeSession(existingSessionId);
     } catch {
       // A failed close must not leave a phantom entry behind: the refresh below
       // re-reads the authoritative state, and any surviving session stays visible.
     } finally {
-      const next = { ...pendingHosts };
-      delete next[hostId];
-      pendingHosts = next;
+      if (connectAttempts.isCurrent(hostId, attempt)) {
+        const next = { ...pendingHosts };
+        delete next[hostId];
+        pendingHosts = next;
+      }
     }
 
-    if (sessions[hostId]) {
+    // The session captured above is the only one this cleanup may remove. A
+    // newer connect may have published a different session while close_session
+    // was in flight.
+    if (!connectAttempts.isCurrent(hostId, attempt)) return;
+    if (sessions[hostId]?.sessionId === existingSessionId) {
       const nextSessions = { ...sessions };
       delete nextSessions[hostId];
       sessions = nextSessions;

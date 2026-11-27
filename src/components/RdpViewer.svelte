@@ -81,6 +81,7 @@
       dispatched: new Map(),
       animationFrame: 0,
       sending: null,
+      retired: false,
     };
     input = owner;
     // Hand over the pressed state of a viewer that was switched away a moment
@@ -104,6 +105,7 @@
     }
     return () => {
       input = null;
+      owner.retired = true;
       if (owner.animationFrame) cancelAnimationFrame(owner.animationFrame);
       owner.pending.length = 0;
       // If a replacement owner exists it adopted the held keys instead; the
@@ -152,17 +154,18 @@
       if (event.kind === 'key' || event.kind === 'pointerButton') {
         const id = pressedRdpInputId(event);
         if (event.pressed) {
-          owner.dispatched.set(id, event);
           delivered.set(id, event);
         } else {
           delivered.delete(id);
         }
       }
     }
-    owner.sending = enqueueRdpInput(owner, events);
+    const sending = enqueueRdpInput(owner, events);
+    owner.sending = sending;
     try {
-      await owner.sending;
-      owner.dispatched = delivered;
+      // A retired owner's queued batch is skipped; only record it as
+      // dispatched when it actually reached native.
+      if (await sending) owner.dispatched = delivered;
       if (isCurrent(owner)) errorMessage = null;
     } catch (error) {
       if (isCurrent(owner)) errorMessage = error instanceof Error ? error.message : String(error);

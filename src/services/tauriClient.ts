@@ -1711,11 +1711,16 @@ export async function connectRdpSession(
 export async function sendRdpInput(
   sessionId: string,
   generation: number,
-  events: RdpInputEvent[]
-): Promise<void> {
-  if (!isTauriEnvironment()) return;
+  events: RdpInputEvent[],
+  isStillWanted?: () => boolean
+): Promise<boolean> {
+  if (!isTauriEnvironment()) return false;
   const { invoke } = await import('@tauri-apps/api/core');
+  // Re-check after the dynamic import: a viewer that retired while the module
+  // was loading must not deliver its queued batch.
+  if (isStillWanted && !isStillWanted()) return false;
   await invoke('send_rdp_input', { sessionId, generation, events });
+  return true;
 }
 
 /** Lists pinned RDP server certificates (read-only). */

@@ -16,6 +16,7 @@
     stopSavedPortForward,
     deleteSavedPortForward,
   } from '../services/portForwardPersistenceClient';
+  import { StartCancelTokens } from '../services/startCancelTokens';
 
   interface Props {
     activeHostId?: string;
@@ -43,17 +44,16 @@
   let actionError = $state<string | null>(null);
   let syncError = $state<string | null>(null);
   let rowLocks = $state<Record<string, number>>({});
-  /** Rules with a start request owned by this panel, before the runtime row exists. */
-  let startingIds = $state<Record<string, boolean>>({});
+  /** Rules with a start request owned by this panel, keyed to that start's token. */
+  let startingIds = $state<Record<string, number>>({});
   /** Rules whose in-flight start is being cancelled from the same row. */
   let cancelingStartIds = $state<Record<string, boolean>>({});
-  const canceledStartIds = new Set<string>();
   /**
-   * Cancellations already fulfilled by a successful stop. A later failure from
-   * that start is expected and must not be reported as a start error, but it
-   * must also not stop a future start of the same rule.
+   * Cancellation/expected-failure markers are tied to one start token, never to
+   * the rule id alone, so an old start cannot hide or stop a later one.
    */
-  const fulfilledStartCancelIds = new Set<string>();
+  const startCancelTokens = new StartCancelTokens();
+  let startTokenSequence = 0;
   let showCreateForm = $state(false);
 
   let editingRuleId = $state<string | null>(null);
@@ -536,7 +536,8 @@
     }
 
     rowLocks = { ...rowLocks, [ruleId]: Date.now() };
-    startingIds = { ...startingIds, [ruleId]: true };
+    const startToken = ++startTokenSequence;
+    startingIds = { ...startingIds, [ruleId]: startToken };
     actionError = null;
     const thisMutationRev = ++mutationRevision;
     const capturedEpoch = contextEpoch;
@@ -554,7 +555,8 @@
       // The stop clicked while this start was still in flight can arrive
       // before the native rule is registered (stop then returns false). Once
       // the start resolves the rule exists, so fulfil the cancellation now.
-      if (canceledStartIds.delete(ruleId)) {
+      // Only this start's own marker may trigger the follow-up stop.
+      if (startCancelTokens.takeCancellation(ruleId, startToken)) {
         const cancelRev = ++mutationRevision;
         try {
           await stopSavedPortForward(ruleId);
@@ -574,10 +576,11 @@
       } catch {}
 
       if (!isDestroyed) {
-        const wasCanceled = canceledStartIds.delete(ruleId);
-        const wasCanceledFulfilled = fulfilledStartCancelIds.delete(ruleId);
+        const settled = startCancelTokens.settle(ruleId, startToken);
+        const wasCanceled = settled.canceled;
+        const wasCanceledFulfilled = settled.fulfilled;
         const nextStarting = { ...startingIds };
-        delete nextStarting[ruleId];
+        if (nextStarting[ruleId] === startToken) delete nextStarting[ruleId];
         startingIds = nextStarting;
         const nextCanceling = { ...cancelingStartIds };
         delete nextCanceling[ruleId];
@@ -614,9 +617,13 @@
       actionError = '配置状态未确认，无法执行停止操作';
       return;
     }
+    let cancelStartToken: number | undefined;
     if (isStarting) {
       if (cancelingStartIds[ruleId]) return;
-      canceledStartIds.add(ruleId);
+      // An orphan `starting` runtime has no panel start token; 0 never matches
+      // a future panel start, so its marker cannot hide that start's failure.
+      cancelStartToken = startingIds[ruleId];
+      startCancelTokens.request(ruleId, cancelStartToken ?? 0);
       cancelingStartIds = { ...cancelingStartIds, [ruleId]: true };
     } else {
       rowLocks = { ...rowLocks, [ruleId]: Date.now() };
@@ -633,11 +640,13 @@
     try {
       stopped = await stopSavedPortForward(ruleId);
       if (stopped && isStarting) {
-        // The cancellation has been fulfilled. Remember it for this start only
-        // (so an expected start failure is not reported) but drop the pending
-        // cancel marker so no later start of this rule is stopped.
-        canceledStartIds.delete(ruleId);
-        fulfilledStartCancelIds.add(ruleId);
+        // The cancellation has been fulfilled. Remember it for this exact start
+        // token only (so its expected failure is not reported) but drop the
+        // pending cancel marker so no later start of this rule is stopped.
+        const activeStartToken = cancelStartToken;
+        if (activeStartToken !== undefined) {
+          startCancelTokens.fulfill(ruleId, activeStartToken);
+        }
       }
       confirmedMutationRevision = Math.max(confirmedMutationRevision, thisMutationRev);
     } catch (err) {
