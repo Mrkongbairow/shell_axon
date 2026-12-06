@@ -9,7 +9,7 @@
 
 use crate::api::AppState;
 use crate::hosts::model::HostProtocol;
-use crate::session::port_forward::{ForwardStatus, PortForwardRule};
+use crate::session::port_forward::{ForwardStatus, PortForwardRule, PortForwardType};
 use crate::session::port_forward_store::{PersistedPortForward, PortForwardOwner};
 use serde::{Deserialize, Serialize};
 
@@ -258,7 +258,7 @@ pub async fn start_saved_port_forward_impl(
     state: &AppState,
     req: StartSavedPortForwardRequest,
 ) -> Result<PortForwardRule, String> {
-    let _gate = state.port_forward_operation_gate.lock().await;
+    let gate = state.port_forward_operation_gate.lock().await;
 
     let (definition, is_ready) = {
         let store = state
@@ -280,7 +280,7 @@ pub async fn start_saved_port_forward_impl(
     let runtime_rules = state.sessions.list_port_forwards();
     if runtime_rules.iter().any(|r| r.id == definition.id) {
         return Err(format!(
-            "端口转发规则 '{}' 已处于运行或暂停状态，无法重复启动",
+            "端口转发规则 '{}' 已处于启动、运行或暂停状态，无法重复启动",
             definition.id
         ));
     }
@@ -291,6 +291,13 @@ pub async fn start_saved_port_forward_impl(
                 return Err(
                     "端口保留规则不能指定会话上下文 (session_id 或 session_generation)".to_string(),
                 );
+            }
+
+            if definition.forward_type == PortForwardType::Dynamic {
+                return Err("动态 (SOCKS5) 转发必须绑定 SSH 主机，不能作为本地预留启动".to_string());
+            }
+            if definition.forward_type == PortForwardType::Remote {
+                return Err("远程 (Remote) 转发必须绑定 SSH 主机，不能作为本地预留启动".to_string());
             }
 
             let rule = PortForwardRule {
@@ -332,65 +339,66 @@ pub async fn start_saved_port_forward_impl(
                 .await
                 .ok_or_else(|| format!("未找到会话 '{}' 的活跃 SSH 传输句柄", session_id))?;
 
-            // Acquire hosts_being_deleted -> hosts locks
-            let deleting_guard = state
-                .hosts_being_deleted
-                .lock()
-                .map_err(|_| "internal_concurrency_error".to_string())?;
+            let pending = {
+                let deleting_guard = state
+                    .hosts_being_deleted
+                    .lock()
+                    .map_err(|_| "internal_concurrency_error".to_string())?;
+                if deleting_guard.contains(host_id) {
+                    return Err(format!("主机 '{}' 正在被删除，已阻止启动端口转发", host_id));
+                }
+                let hosts_guard = state
+                    .hosts
+                    .lock()
+                    .map_err(|_| "internal_concurrency_error".to_string())?;
+                let host_profile = hosts_guard
+                    .get_host(host_id)
+                    .ok_or_else(|| format!("未找到所属主机 '{}'", host_id))?;
+                if host_profile.is_demo {
+                    return Err("演示主机不支持端口转发隧道".to_string());
+                }
+                if host_profile.protocol != HostProtocol::Ssh {
+                    return Err(format!("主机 '{}' 不是 SSH 协议主机", host_id));
+                }
+                let expected_endpoint = format!("{}:{}", host_profile.host, host_profile.port);
+                let rule = PortForwardRule {
+                    id: definition.id.clone(),
+                    forward_type: definition.forward_type.clone(),
+                    local_port: definition.local_port,
+                    remote_target: definition.remote_target.clone(),
+                    description: definition.description.clone(),
+                    status: ForwardStatus::Paused,
+                    error_message: None,
+                    session_id: session_id.to_string(),
+                    session_generation,
+                    is_tunnel: true,
+                    active_connections: 0,
+                    total_connections: 0,
+                    bytes_sent: 0,
+                    bytes_received: 0,
+                };
 
-            if deleting_guard.contains(host_id) {
-                return Err(format!("主机 '{}' 正在被删除，已阻止启动端口转发", host_id));
-            }
-
-            let hosts_guard = state
-                .hosts
-                .lock()
-                .map_err(|_| "internal_concurrency_error".to_string())?;
-
-            let host_profile = hosts_guard
-                .get_host(host_id)
-                .ok_or_else(|| format!("未找到所属主机 '{}'", host_id))?;
-
-            if host_profile.is_demo {
-                return Err("演示主机不支持端口转发隧道".to_string());
-            }
-
-            if host_profile.protocol != HostProtocol::Ssh {
-                return Err(format!("主机 '{}' 不是 SSH 协议主机", host_id));
-            }
-
-            let expected_endpoint = format!("{}:{}", host_profile.host, host_profile.port);
-
-            let rule = PortForwardRule {
-                id: definition.id.clone(),
-                forward_type: definition.forward_type.clone(),
-                local_port: definition.local_port,
-                remote_target: definition.remote_target.clone(),
-                description: definition.description.clone(),
-                status: ForwardStatus::Paused,
-                error_message: None,
-                session_id: session_id.to_string(),
-                session_generation,
-                is_tunnel: true,
-                active_connections: 0,
-                total_connections: 0,
-                bytes_sent: 0,
-                bytes_received: 0,
+                if rule.forward_type != PortForwardType::Remote {
+                    return state.sessions.start_port_forward_for_verified_host(
+                        rule,
+                        handle,
+                        &host_profile.id,
+                        &expected_endpoint,
+                        session_generation,
+                    );
+                }
+                state.sessions.prepare_remote_forward_for_verified_host(
+                    rule,
+                    handle,
+                    &host_profile.id,
+                    &expected_endpoint,
+                    session_generation,
+                )?
             };
 
-            // Call start_port_forward_for_verified_host INSIDE host guards
-            let started_rule = state.sessions.start_port_forward_for_verified_host(
-                rule,
-                handle,
-                &host_profile.id,
-                &expected_endpoint,
-                session_generation,
-            )?;
-
-            drop(hosts_guard);
-            drop(deleting_guard);
-
-            Ok(started_rule)
+            // The rule reservation remains visible and stoppable while SSH replies.
+            drop(gate);
+            pending.start().await
         }
     }
 }
@@ -464,7 +472,7 @@ pub async fn start_transient_port_forward_impl(
     state: &AppState,
     rule: PortForwardRule,
 ) -> Result<PortForwardRule, String> {
-    let _gate = state.port_forward_operation_gate.lock().await;
+    let gate = state.port_forward_operation_gate.lock().await;
 
     let is_saved = {
         let store = state
@@ -481,6 +489,14 @@ pub async fn start_transient_port_forward_impl(
         ));
     }
 
+    if rule.forward_type == PortForwardType::Remote {
+        let pending = state
+            .sessions
+            .prepare_transient_remote_forward(rule)
+            .await?;
+        drop(gate);
+        return pending.start().await;
+    }
     state.sessions.start_port_forward(rule).await
 }
 
@@ -706,6 +722,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "tester".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "default".to_string(),
             os: "linux".to_string(),
@@ -1530,6 +1547,86 @@ mod tests {
                 assert!(is_new);
                 let session_id = session_info.session_id.clone();
                 let generation = session_info.generation;
+
+                let pending_id = "pf-ssh-remote-pending";
+                let remote_port = get_free_port();
+                save_port_forward_definition_impl(
+                    &state_arc,
+                    PersistedPortForward {
+                        id: pending_id.to_string(),
+                        owner: PortForwardOwner::Host {
+                            host_id: host_id.clone(),
+                        },
+                        forward_type: PortForwardType::Remote,
+                        local_port: remote_port,
+                        remote_target: "127.0.0.1:80".to_string(),
+                        description: "Remote request waiting for SSH".to_string(),
+                    },
+                )
+                .await
+                .unwrap();
+
+                let ssh = state_arc
+                    .sessions
+                    .get_ssh_handle(&session_id)
+                    .await
+                    .unwrap();
+                {
+                    let client = ssh.lock_client().await;
+                    let start = start_saved_port_forward_impl(
+                        &state_arc,
+                        StartSavedPortForwardRequest {
+                            rule_id: pending_id.to_string(),
+                            session_id: Some(session_id.clone()),
+                            session_generation: Some(generation),
+                        },
+                    );
+                    tokio::pin!(start);
+                    std::future::poll_fn(|cx| {
+                        use std::future::Future;
+                        assert!(
+                            start.as_mut().poll(cx).is_pending(),
+                            "SSH client lock is held"
+                        );
+                        std::task::Poll::Ready(())
+                    })
+                    .await;
+
+                    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                        let snapshot = list_saved_port_forwards_impl(&state_arc).await.unwrap();
+                        let row = snapshot
+                            .rules
+                            .iter()
+                            .find(|row| row.definition.id == pending_id)
+                            .unwrap();
+                        let runtime = row.runtime.as_ref().expect("starting rule is visible");
+                        assert_eq!(runtime.status, ForwardStatus::Starting);
+                        assert!(!runtime.is_tunnel);
+                        assert!(
+                            stop_saved_port_forward_impl(&state_arc, pending_id.to_string())
+                                .await
+                                .unwrap()
+                        );
+                    })
+                    .await
+                    .expect("list and stop must complete while the remote start waits");
+
+                    let result =
+                        tokio::time::timeout(std::time::Duration::from_secs(2), start.as_mut())
+                            .await
+                            .expect(
+                                "cancelled start must return before the client lock is released",
+                            );
+                    assert!(result.is_err());
+                    assert!(!ssh.is_disconnected());
+                    drop(client);
+                }
+                assert!(std::net::TcpListener::bind(("127.0.0.1", remote_port)).is_ok());
+                assert!(
+                    delete_saved_port_forward_impl(&state_arc, pending_id.to_string())
+                        .await
+                        .unwrap()
+                );
                 assert!(generation > 0);
 
                 // Initial snapshot before start: definition exists, runtime is None

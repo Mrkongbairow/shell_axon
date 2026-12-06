@@ -7,7 +7,9 @@
 
 use crate::assistant::engine::DiagnosticEngine;
 use crate::assistant::model::{AiChatMessage, AiChatRequest};
-use crate::hosts::model::{HostCredentialStatus, HostProfile, SetHostCredentialRequest};
+use crate::hosts::model::{
+    HostCredentialStatus, HostProfile, HostProtocol, SetHostCredentialRequest,
+};
 use crate::hosts::store::HostStore;
 use crate::security::audit::AuditEvent;
 use crate::security::broker::{generate_os_random_id, SecurityBroker};
@@ -161,11 +163,14 @@ impl AppState {
             HostStore::new(Some(storage_mgr.clone()))
         };
 
-        let sessions = if demo_fixtures {
+        let mut sessions = if demo_fixtures {
             SessionManager::try_new_with_demo_fixtures(known_hosts, secret_store.clone())?
         } else {
             SessionManager::try_new_with_staging(known_hosts, secret_store.clone(), staging_base)?
         };
+        sessions.set_rdp_certificates(crate::session::rdp_cert::RdpCertificateStore::new(Some(
+            storage_mgr.clone(),
+        )));
 
         let assistant = if demo_fixtures {
             DiagnosticEngine::new_with_demo_fixtures(Some(storage_mgr.clone()))
@@ -2364,7 +2369,12 @@ pub async fn save_host_impl(
             .lock()
             .map_err(|_| "internal_concurrency_error".to_string())?;
         match store.get_host(&host.id) {
-            Some(existing) => existing.host != host.host || existing.port != host.port,
+            Some(existing) => {
+                existing.host != host.host
+                    || existing.port != host.port
+                    || existing.protocol != host.protocol
+                    || existing.serial_baud_rate != host.serial_baud_rate
+            }
             None => false,
         }
     };
@@ -3329,21 +3339,34 @@ fn set_host_credentials_impl(
         return Err("Host ID cannot be empty".to_string());
     }
 
-    {
-        let hosts = state
-            .hosts
-            .lock()
-            .map_err(|_| "internal_concurrency_error".to_string())?;
-        if hosts.get(host_id).is_none() {
-            return Err("未找到指定主机，拒绝保存孤立凭据".to_string());
-        }
-    }
-
     let secrets = state
         .settings
         .lock()
         .map_err(|_| "internal_concurrency_error".to_string())?
         .secret_store();
+
+    let mut hosts = state
+        .hosts
+        .lock()
+        .map_err(|_| "internal_concurrency_error".to_string())?;
+    let host = hosts
+        .get(host_id)
+        .ok_or_else(|| "未找到指定主机，拒绝保存孤立凭据".to_string())?;
+    match host.protocol {
+        HostProtocol::Serial | HostProtocol::Til => {
+            return Err("本地终端与串口连接不使用主机凭据".to_string());
+        }
+        HostProtocol::Rdp
+            if req.private_key.is_some()
+                || req.passphrase.is_some()
+                || req.key_path.is_some()
+                || req.clear_private_key == Some(true)
+                || req.clear_passphrase == Some(true) =>
+        {
+            return Err("RDP 连接仅支持密码凭据".to_string());
+        }
+        _ => {}
+    }
 
     // Password updates
     if req.clear_password == Some(true) {
@@ -3379,10 +3402,6 @@ fn set_host_credentials_impl(
 
     // Key path update in HostProfile
     if let Some(ref path) = req.key_path {
-        let mut hosts = state
-            .hosts
-            .lock()
-            .map_err(|_| "internal_concurrency_error".to_string())?;
         if let Some(host) = hosts.get_mut(host_id) {
             host.key_path = if path.trim().is_empty() {
                 None
@@ -3399,10 +3418,6 @@ fn set_host_credentials_impl(
     let has_private_key = secrets.has_secret(&host_private_key_key(host_id))?;
     let has_passphrase = secrets.has_secret(&host_passphrase_key(host_id))?;
 
-    let hosts = state
-        .hosts
-        .lock()
-        .map_err(|_| "internal_concurrency_error".to_string())?;
     let key_path = hosts.get(host_id).and_then(|h| h.key_path.clone());
 
     Ok(HostCredentialStatus {
@@ -3472,6 +3487,25 @@ impl crate::session::sftp::SftpEventSink for TauriEventSink {
     }
 }
 
+/// Pushes encoded RDP damage frames to the renderer as raw bytes.
+pub struct TauriRdpFrameSink {
+    channel: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
+}
+
+impl TauriRdpFrameSink {
+    pub fn new(channel: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>) -> Self {
+        Self { channel }
+    }
+}
+
+impl crate::session::rdp::RdpFrameSink for TauriRdpFrameSink {
+    fn send_frame(&self, frame: &[u8]) -> Result<(), String> {
+        self.channel
+            .send(tauri::ipc::InvokeResponseBody::Raw(frame.to_vec()))
+            .map_err(|e| format!("RDP 帧发送失败: {}", e))
+    }
+}
+
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JumpLinkEntry {
@@ -3526,15 +3560,6 @@ pub fn set_jump_link(state: State<'_, AppState>, req: SetJumpLinkRequest) -> Res
             .get(jump_id)
             .ok_or_else(|| "未找到作为跳板机的主机".to_string())?;
         crate::hosts::jump::validate_jump_choice(target, jump)?;
-        if state
-            .jump_links
-            .lock()
-            .map_err(|_| "internal_concurrency_error".to_string())?
-            .get(jump_id)
-            .is_some()
-        {
-            return Err("暂不支持多级跳板。请选择一台直接连接的 SSH 主机作为跳板机。".to_string());
-        }
     }
     let now = chrono::Utc::now().timestamp();
     state
@@ -3554,6 +3579,47 @@ pub async fn connect_session(
     state.sessions.set_event_sink(sink.clone());
     state.sessions.sftp().set_event_sink(sink);
     connect_session_impl(&state, host_id).await
+}
+
+/// Cancels the RDP handshake belonging to `attempt` (or any older attempt).
+#[tauri::command]
+pub fn cancel_rdp_connect(
+    state: State<'_, AppState>,
+    host_id: String,
+    attempt: u64,
+) -> Result<bool, String> {
+    if host_id.trim().is_empty() || host_id.len() > 128 {
+        return Err("主机标识无效".to_string());
+    }
+    Ok(state
+        .sessions
+        .cancel_pending_rdp_connect(host_id.trim(), attempt))
+}
+
+/// Connects an RDP host and streams its damage frames over `frame_channel`.
+#[tauri::command]
+pub async fn connect_rdp_session(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+    frame_channel: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
+    desktop_width: u16,
+    desktop_height: u16,
+    attempt: u64,
+) -> Result<SessionInfo, String> {
+    let sink = Arc::new(TauriEventSink::new(app));
+    state.sessions.set_event_sink(sink.clone());
+    state.sessions.sftp().set_event_sink(sink);
+    let frame_sink: Arc<dyn crate::session::rdp::RdpFrameSink> =
+        Arc::new(TauriRdpFrameSink::new(frame_channel));
+    connect_session_impl_with_rdp(
+        &state,
+        host_id,
+        Some(frame_sink),
+        Some((desktop_width, desktop_height)),
+        Some(attempt),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -3640,6 +3706,7 @@ pub fn qualify_and_record_recent_connection(
                 && current.username == originating_host.username
                 && current.auth_method == originating_host.auth_method
                 && current.key_path == originating_host.key_path
+                && current.serial_baud_rate == originating_host.serial_baud_rate
                 && current.is_demo == originating_host.is_demo
                 && current.updated_at_utc == originating_host.updated_at_utc
         });
@@ -3696,18 +3763,24 @@ pub fn qualify_and_record_recent_connection(
 /// external credential disclosure or unauthorized signing before network I/O or session creation.
 fn validate_connection_auth_policy(
     target: &HostProfile,
-    jump: Option<&HostProfile>,
+    jumps: &[HostProfile],
     is_isolated_trial: bool,
 ) -> Result<(), String> {
     if !is_isolated_trial {
         return Ok(());
+    }
+    if target.protocol == crate::hosts::model::HostProtocol::Serial {
+        return Err("隔离试用模式下禁用本机串口设备访问".to_string());
+    }
+    if target.protocol == crate::hosts::model::HostProtocol::Til {
+        return Err("隔离试用模式下禁用本地 Shell 终端".to_string());
     }
     if target.auth_method == crate::hosts::model::AuthMethod::Agent {
         return Err(
             "隔离试用模式下禁用 SSH Agent 认证，以防止外部凭据泄露或未授权签名".to_string(),
         );
     }
-    if let Some(jump_host) = jump {
+    for jump_host in jumps {
         if jump_host.auth_method == crate::hosts::model::AuthMethod::Agent {
             return Err(
                 "隔离试用模式下禁用 SSH Agent 认证，以防止外部凭据泄露或未授权签名".to_string(),
@@ -3720,6 +3793,22 @@ fn validate_connection_auth_policy(
 pub async fn connect_session_impl(
     state: &AppState,
     host_id: String,
+) -> Result<SessionInfo, String> {
+    connect_session_impl_with_rdp(state, host_id, None, None, None).await
+}
+
+/// Connects a host, supplying the RDP renderer when the protocol needs one.
+///
+/// Non-RDP callers keep using [`connect_session_impl`]; an RDP connection
+/// without a frame channel is rejected instead of silently opening a session
+/// nobody can see. `rdp_attempt` is the frontend connect sequence used to
+/// cancel a handshake whose task Tauri may not have polled yet.
+pub async fn connect_session_impl_with_rdp(
+    state: &AppState,
+    host_id: String,
+    rdp_frame_sink: Option<Arc<dyn crate::session::rdp::RdpFrameSink>>,
+    rdp_desktop: Option<(u16, u16)>,
+    rdp_attempt: Option<u64>,
 ) -> Result<SessionInfo, String> {
     // A host mid-deletion must not accept a new connection: the session would be
     // created for a configuration that is about to be removed.
@@ -3742,51 +3831,86 @@ pub async fn connect_session_impl(
     let originating_host = host.clone();
 
     // Native policy guard: Reject Agent in isolated-trial BEFORE any Agent endpoint/contact/signing.
-    validate_connection_auth_policy(&host, None, state.runtime_profile.is_isolated_trial)?;
+    validate_connection_auth_policy(&host, &[], state.runtime_profile.is_isolated_trial)?;
 
-    let jump = {
-        let jump_id = state
+    let jump_chain = {
+        // Lock order matches set_jump_link: hosts -> jump_links.
+        let hosts_store = state
+            .hosts
+            .lock()
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        let jump_links = state
             .jump_links
             .lock()
-            .map_err(|_| "internal_concurrency_error".to_string())?
-            .get(host.id.trim());
-        if let Some(jump_id) = jump_id {
-            let hosts_store = state
-                .hosts
-                .lock()
-                .map_err(|_| "internal_concurrency_error".to_string())?;
-            let jump_host = hosts_store
-                .get(&jump_id)
-                .ok_or_else(|| "跳板机不存在或已被删除".to_string())?
+            .map_err(|_| "internal_concurrency_error".to_string())?;
+        let chain_ids = jump_links.chain_ids_for(host.id.trim())?;
+        let mut chain = Vec::with_capacity(chain_ids.len());
+        for id in chain_ids {
+            let hop = hosts_store
+                .get(&id)
+                .ok_or_else(|| format!("跳板机 '{}' 不存在或已被删除", id))?
                 .clone();
-            if state
-                .jump_links
-                .lock()
-                .map_err(|_| "internal_concurrency_error".to_string())?
-                .get(&jump_host.id)
-                .is_some()
-            {
-                return Err(
-                    "暂不支持多级跳板。请让跳板机直接连接，不要再给它设置跳板机。".to_string(),
-                );
-            }
-            Some(jump_host)
-        } else {
-            None
+            crate::hosts::jump::validate_jump_choice(&host, &hop)?;
+            chain.push(hop);
         }
+        chain
     };
 
-    validate_connection_auth_policy(
-        &host,
-        jump.as_ref(),
-        state.runtime_profile.is_isolated_trial,
-    )?;
+    validate_connection_auth_policy(&host, &jump_chain, state.runtime_profile.is_isolated_trial)?;
 
     let now = chrono::Utc::now().timestamp();
-    let (session, is_new_successful_connection) = state
-        .sessions
-        .connect_host_detailed_via(&host, jump.as_ref(), now)
-        .await;
+    let (session, is_new_successful_connection) =
+        if host.protocol == crate::hosts::model::HostProtocol::Serial {
+            if !jump_chain.is_empty() {
+                return Err("串口连接不支持跳板机".to_string());
+            }
+            if host.is_demo {
+                return Err("演示主机不支持串口连接".to_string());
+            }
+            state
+                .sessions
+                .connect_serial_host_detailed(&host, host.serial_baud_rate, now)
+                .await
+        } else if host.protocol == crate::hosts::model::HostProtocol::Til {
+            if !jump_chain.is_empty() {
+                return Err("TIL 本地终端不支持跳板机".to_string());
+            }
+            if host.is_demo {
+                return Err("演示主机不支持 TIL 本地终端".to_string());
+            }
+            state.sessions.connect_til_host_detailed(&host, now).await
+        } else if host.protocol == crate::hosts::model::HostProtocol::Rdp {
+            if !jump_chain.is_empty() {
+                return Err("RDP 连接不支持跳板机".to_string());
+            }
+            if host.is_demo {
+                return Err("演示主机不支持 RDP 连接".to_string());
+            }
+            let frame_sink = rdp_frame_sink.ok_or_else(|| "RDP 连接缺少帧渲染通道".to_string())?;
+            let (width, height) = rdp_desktop.unwrap_or((1280, 800));
+            let password = state
+                .secret_store()
+                .get_secret(&host_password_key(&host.id))?
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "RDP 需要为该主机保存密码后才能连接".to_string())?;
+            state
+                .sessions
+                .connect_rdp_host_detailed(
+                    &host,
+                    width,
+                    height,
+                    password,
+                    frame_sink,
+                    rdp_attempt.unwrap_or(0),
+                    now,
+                )
+                .await
+        } else {
+            state
+                .sessions
+                .connect_host_detailed_chain(&host, &jump_chain, now)
+                .await
+        };
 
     let completed_at_utc = chrono::Utc::now().timestamp();
     qualify_and_record_recent_connection(
@@ -4066,9 +4190,21 @@ pub async fn confirm_host_key_trust_impl(
             return Err("主机配置地址或端口在确认期间发生变更，指纹信任挑战已失效".to_string());
         }
 
-        state
-            .sessions
-            .revalidate_and_persist_challenge(cid, fresh_host_profile, now_after)?;
+        if challenge.key_type == crate::session::rdp::RDP_CERTIFICATE_KEY_TYPE {
+            if fresh_host_profile.protocol != crate::hosts::model::HostProtocol::Rdp {
+                state.sessions.cancel_challenge(cid);
+                return Err("RDP 证书挑战与主机协议不匹配".to_string());
+            }
+            state.sessions.revalidate_and_persist_rdp_challenge(
+                cid,
+                fresh_host_profile,
+                now_after,
+            )?;
+        } else {
+            state
+                .sessions
+                .revalidate_and_persist_challenge(cid, fresh_host_profile, now_after)?;
+        }
     }
 
     Ok(true)
@@ -4110,6 +4246,94 @@ pub fn resize_terminal(
     rows: u16,
 ) -> Result<(), String> {
     state.sessions.resize_terminal(&session_id, cols, rows)
+}
+
+// ---------------------------------------------------------------------------
+// RDP Commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn send_rdp_input(
+    state: State<'_, AppState>,
+    session_id: String,
+    generation: u64,
+    events: Vec<crate::session::rdp::RdpInputEventDto>,
+) -> Result<(), String> {
+    let now = chrono::Utc::now().timestamp();
+    state
+        .sessions
+        .send_rdp_input(&session_id, generation, events, now)
+}
+
+/// Lists every pinned RDP server certificate.
+#[tauri::command]
+pub fn list_rdp_certificates(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::session::rdp_cert::RdpCertificateEntry>, String> {
+    Ok(state.sessions.rdp_certificates().list())
+}
+
+/// Removes a pinned RDP certificate after native confirmation.
+#[tauri::command]
+pub async fn remove_rdp_certificate(
+    state: State<'_, AppState>,
+    host: String,
+    port: u16,
+) -> Result<bool, String> {
+    remove_rdp_certificate_impl(&state, host, port).await
+}
+
+pub async fn remove_rdp_certificate_impl(
+    state: &AppState,
+    host: String,
+    port: u16,
+) -> Result<bool, String> {
+    let trimmed_host = host.trim().to_lowercase();
+    if trimmed_host.is_empty() || trimmed_host.len() > 255 {
+        return Err("主机地址无效".to_string());
+    }
+    if port == 0 {
+        return Err("端口无效".to_string());
+    }
+    if trimmed_host
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("主机地址不能包含控制字符或空白".to_string());
+    }
+
+    let record = state
+        .sessions
+        .rdp_certificates()
+        .get(&trimmed_host, port)?
+        .ok_or_else(|| "未找到该端点的已固定 RDP 证书".to_string())?;
+
+    let confirmation = crate::security::confirmation::HostKeyConfirmationRequest {
+        challenge_id: format!("unpin-rdp:{}:{}", trimmed_host, port),
+        host_id: String::new(),
+        host: trimmed_host.clone(),
+        port,
+        fingerprint: record.fingerprint_sha256.clone(),
+        // Reuses the generic native dialog; the label distinguishes the protocol.
+        key_type: crate::session::rdp::RDP_CERTIFICATE_KEY_TYPE.to_string(),
+    };
+
+    match state.confirmator().confirm_host_key(&confirmation).await {
+        Ok(true) => {}
+        Ok(false) => return Err("用户在原生对话框中取消了删除 RDP 证书固定项".to_string()),
+        Err(e) => return Err(format!("原生确认对话框失败: {}", e)),
+    }
+
+    let removed = state.sessions.rdp_certificates().remove(
+        &trimmed_host,
+        port,
+        &record.fingerprint_sha256,
+    )?;
+    if !removed {
+        return Err("RDP 证书固定项在确认期间已被移除".to_string());
+    }
+
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -6935,6 +7159,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: prod.name.clone(),
             os: "Linux".to_string(),
@@ -7111,6 +7336,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -7219,6 +7445,7 @@ mod tests {
                     protocol: crate::hosts::model::HostProtocol::Ssh,
                     username: "ops".to_string(),
                     auth_method: crate::hosts::model::AuthMethod::Password,
+                    serial_baud_rate: 115_200,
                     key_path: None,
                     group: "".to_string(),
                     os: "Linux".to_string(),
@@ -7305,6 +7532,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -7375,6 +7603,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "生产环境".to_string(),
             os: "Linux".to_string(),
@@ -7492,6 +7721,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -7559,6 +7789,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -7729,6 +7960,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -7975,6 +8207,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "root".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -7985,7 +8218,12 @@ mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
-        state.hosts.lock().unwrap().save(host, 1700000000).unwrap();
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .save(host.clone(), 1700000000)
+            .unwrap();
 
         let pwd_key = host_password_key(&host_id);
         let passphrase_key = host_passphrase_key(&host_id);
@@ -8033,6 +8271,73 @@ mod tests {
         assert!(!in_memory_store
             .has_secret(&host_password_key("missing-host"))
             .unwrap());
+
+        for (protocol, address) in [
+            (
+                HostProtocol::Serial,
+                if cfg!(windows) { "COM3" } else { "/dev/ttyS0" },
+            ),
+            (HostProtocol::Til, "default"),
+            (HostProtocol::Rdp, "rdp.example"),
+        ] {
+            let id = format!("cred-test-{}", protocol.as_str());
+            let port = if protocol == HostProtocol::Rdp {
+                3389
+            } else {
+                0
+            };
+            state
+                .hosts
+                .lock()
+                .unwrap()
+                .save(
+                    HostProfile {
+                        id: id.clone(),
+                        host: address.to_string(),
+                        protocol,
+                        port,
+                        ..host.clone()
+                    },
+                    1700000000,
+                )
+                .unwrap();
+            // A mixed RDP request cannot save the password before rejecting the SSH fields.
+            let result = set_host_credentials_impl(
+                &state,
+                SetHostCredentialRequest {
+                    host_id: id.clone(),
+                    password: Some("synthetic-password".to_string()),
+                    private_key: None,
+                    passphrase: Some("synthetic-ssh-passphrase".to_string()),
+                    key_path: None,
+                    clear_password: None,
+                    clear_private_key: None,
+                    clear_passphrase: None,
+                },
+            );
+            assert!(result.is_err());
+            assert!(!in_memory_store.has_secret(&host_password_key(&id)).unwrap());
+            assert!(!in_memory_store
+                .has_secret(&host_passphrase_key(&id))
+                .unwrap());
+            if port == 3389 {
+                let status = set_host_credentials_impl(
+                    &state,
+                    SetHostCredentialRequest {
+                        host_id: id,
+                        password: Some("synthetic-rdp-password".to_string()),
+                        private_key: None,
+                        passphrase: None,
+                        key_path: None,
+                        clear_password: None,
+                        clear_private_key: None,
+                        clear_passphrase: None,
+                    },
+                )
+                .unwrap();
+                assert!(status.has_password);
+            }
+        }
 
         let _ = in_memory_store.delete_secret(&pwd_key);
         let _ = in_memory_store.delete_secret(&passphrase_key);
@@ -8119,6 +8424,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -8201,6 +8507,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -8298,6 +8605,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -8411,6 +8719,353 @@ mod tests {
         origin_task.abort();
     }
 
+    /// A dynamic (SOCKS5) forward must negotiate a real client, open a real
+    /// `direct-tcpip` channel, and carry bytes end to end.
+    ///
+    /// The CONNECT request is sent together with application payload to prove
+    /// the adapter leaves pipelined bytes in the stream for the relay.
+    #[tokio::test]
+    async fn test_dynamic_socks5_forward_carries_real_traffic() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. A target service reachable only through the SSH server.
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind origin service");
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = origin.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket.write_all(b"dynamic-tunnelled").await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        // 2. SSH server, trusted host key, and a connected session.
+        let (port, server_pubkey, _, _, _executed, _, _shutdown) =
+            crate::session::transport::tests::start_test_ssh_server_custom("Pass123!", None).await;
+
+        let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let host_id = "real-node-socks5-01".to_string();
+        secrets
+            .set_secret(&host_password_key(&host_id), "Pass123!")
+            .unwrap();
+
+        let state = AppState::new(secrets, None);
+        let now = 1700000000;
+        state
+            .sessions
+            .insert_trusted_host_key_for_test("127.0.0.1", port, &fingerprint, "ssh-ed25519", now)
+            .unwrap();
+
+        let host = HostProfile {
+            id: host_id.clone(),
+            name: "SOCKS5 Test Host".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
+
+        let sess = state.sessions.connect_host(&host, now).await;
+        assert_eq!(sess.status, SessionStatus::Connected);
+
+        // 3. Start dynamic forwarding on a loopback port.
+        let local_port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let p = probe.local_addr().unwrap().port();
+            drop(probe);
+            p
+        };
+
+        let rule = crate::session::port_forward::PortForwardRule {
+            id: String::new(),
+            forward_type: crate::session::port_forward::PortForwardType::Dynamic,
+            local_port,
+            remote_target: String::new(),
+            description: "SOCKS5 end-to-end test".to_string(),
+            status: crate::session::port_forward::ForwardStatus::Paused,
+            error_message: None,
+            session_id: sess.session_id.clone(),
+            session_generation: 0,
+            is_tunnel: false,
+            active_connections: 0,
+            total_connections: 0,
+            bytes_sent: 0,
+            bytes_received: 0,
+        };
+
+        let started = state
+            .sessions
+            .start_port_forward(rule)
+            .await
+            .expect("start dynamic forward");
+        assert!(started.is_tunnel, "a live session must produce a tunnel");
+        assert_eq!(
+            started.forward_type,
+            crate::session::port_forward::PortForwardType::Dynamic
+        );
+        assert_eq!(started.session_generation, sess.generation);
+
+        // 4. Drive a full SOCKS5 negotiation and payload through the listener.
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+            .await
+            .expect("connect to SOCKS5 listener");
+
+        client
+            .write_all(&[0x05, 0x01, 0x00])
+            .await
+            .expect("write greeting");
+        let mut method = [0u8; 2];
+        client
+            .read_exact(&mut method)
+            .await
+            .expect("read method selection");
+        assert_eq!(method, [0x05, 0x00], "no-auth must be selected");
+
+        let mut request = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+        request.extend_from_slice(&origin_port.to_be_bytes());
+        // Pipelined application payload must survive negotiation untouched.
+        request.extend_from_slice(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        client
+            .write_all(&request)
+            .await
+            .expect("write CONNECT with payload");
+
+        let mut reply = [0u8; 10];
+        client
+            .read_exact(&mut reply)
+            .await
+            .expect("read CONNECT reply");
+        assert_eq!(&reply[..4], &[0x05, 0x00, 0x00, 0x01]);
+        assert_eq!(
+            u16::from_be_bytes([reply[8], reply[9]]),
+            0,
+            "bound port is reported as unspecified"
+        );
+
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.read_to_end(&mut response),
+        )
+        .await
+        .expect("dynamic tunnel read timed out")
+        .expect("read through dynamic tunnel");
+
+        assert!(
+            String::from_utf8_lossy(&response).contains("dynamic-tunnelled"),
+            "unexpected dynamic tunnel response: {:?}",
+            String::from_utf8_lossy(&response)
+        );
+
+        let listed = state.sessions.list_port_forwards();
+        let row = listed.iter().find(|r| r.id == started.id).unwrap();
+        assert!(row.total_connections >= 1);
+        assert!(row.bytes_sent > 0, "request bytes must be counted");
+        assert!(row.bytes_received > 0, "response bytes must be counted");
+
+        // 5. Disconnecting the session must release the listener.
+        state
+            .sessions
+            .disconnect_session(&sess.session_id, now)
+            .await
+            .expect("disconnect");
+
+        let mut released = false;
+        for _ in 0..60 {
+            if std::net::TcpListener::bind(("127.0.0.1", local_port)).is_ok() {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            released,
+            "the SOCKS5 listener must be released when the session ends"
+        );
+
+        origin_task.abort();
+    }
+
+    /// Remote (R) forwarding must make the SSH server listen and carry an
+    /// incoming connection back to a local loopback target.
+    #[tokio::test]
+    async fn test_remote_forward_carries_traffic_back_to_local_target() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. A local target that only the client can reach.
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local target");
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = origin.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket.write_all(b"remote-tunnelled").await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        // 2. SSH server + trusted host + connected session.
+        let (port, server_pubkey, _, _, _executed, _, _shutdown) =
+            crate::session::transport::tests::start_test_ssh_server_custom("Pass123!", None).await;
+
+        let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let host_id = "real-node-remote-01".to_string();
+        secrets
+            .set_secret(&host_password_key(&host_id), "Pass123!")
+            .unwrap();
+
+        let state = AppState::new(secrets, None);
+        let now = 1700000000;
+        state
+            .sessions
+            .insert_trusted_host_key_for_test("127.0.0.1", port, &fingerprint, "ssh-ed25519", now)
+            .unwrap();
+
+        let host = HostProfile {
+            id: host_id.clone(),
+            name: "Remote Forward Test Host".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: crate::hosts::model::HostProtocol::Ssh,
+            username: "ops".to_string(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
+            key_path: None,
+            group: "Test".to_string(),
+            os: "Linux".to_string(),
+            notes: "".to_string(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 1,
+            created_at_utc: now,
+            updated_at_utc: now,
+        };
+        state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
+
+        let sess = state.sessions.connect_host(&host, now).await;
+        assert_eq!(sess.status, SessionStatus::Connected);
+
+        let remote_port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let p = probe.local_addr().unwrap().port();
+            drop(probe);
+            p
+        };
+
+        let rule = crate::session::port_forward::PortForwardRule {
+            id: String::new(),
+            forward_type: crate::session::port_forward::PortForwardType::Remote,
+            local_port: remote_port,
+            remote_target: format!("127.0.0.1:{origin_port}"),
+            description: "Remote forward end-to-end test".to_string(),
+            status: crate::session::port_forward::ForwardStatus::Paused,
+            error_message: None,
+            session_id: sess.session_id.clone(),
+            session_generation: 0,
+            is_tunnel: false,
+            active_connections: 0,
+            total_connections: 0,
+            bytes_sent: 0,
+            bytes_received: 0,
+        };
+
+        let started = state
+            .sessions
+            .start_port_forward(rule)
+            .await
+            .expect("start remote forward");
+        assert!(started.is_tunnel, "a live session must produce a tunnel");
+        assert_eq!(
+            started.forward_type,
+            crate::session::port_forward::PortForwardType::Remote
+        );
+
+        // 3. Connect to the server-side loopback listener, as a remote peer would.
+        let mut remote_peer = tokio::net::TcpStream::connect(("127.0.0.1", remote_port))
+            .await
+            .expect("connect to remote listener");
+        remote_peer
+            .write_all(b"GET / HTTP/1.1\r\nHost: remote\r\n\r\n")
+            .await
+            .expect("write through remote listener");
+
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            remote_peer.read_to_end(&mut response),
+        )
+        .await
+        .expect("remote tunnel read timed out")
+        .expect("read through remote tunnel");
+
+        assert!(
+            String::from_utf8_lossy(&response).contains("remote-tunnelled"),
+            "unexpected remote tunnel response: {:?}",
+            String::from_utf8_lossy(&response)
+        );
+
+        let listed = state.sessions.list_port_forwards();
+        let row = listed.iter().find(|r| r.id == started.id).unwrap();
+        assert!(row.total_connections >= 1);
+        assert!(row.bytes_received > 0, "local target bytes must be counted");
+        assert!(row.bytes_sent > 0, "request bytes must be counted");
+
+        // 4. Stopping the rule must remove the server-side listener.
+        state
+            .sessions
+            .delete_port_forward(&started.id)
+            .expect("stop remote forward");
+
+        let mut released = false;
+        for _ in 0..60 {
+            if std::net::TcpListener::bind(("127.0.0.1", remote_port)).is_ok() {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            released,
+            "the server-side listener must be released when the rule stops"
+        );
+
+        state
+            .sessions
+            .disconnect_session(&sess.session_id, now)
+            .await
+            .expect("disconnect");
+        origin_task.abort();
+    }
+
     #[tokio::test]
     async fn test_real_ssh_service_inspect_and_control_execution() {
         // The remote side only answers the two commands native code is expected to
@@ -8465,6 +9120,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -8623,6 +9279,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -8724,6 +9381,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -8823,6 +9481,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Production".to_string(),
             os: "Linux".to_string(),
@@ -8895,6 +9554,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -8970,6 +9630,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -9061,6 +9722,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -9154,6 +9816,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -9245,6 +9908,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -9485,6 +10149,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -9708,6 +10373,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -9884,6 +10550,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -9965,6 +10632,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -10142,6 +10810,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -10432,6 +11101,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -10487,6 +11157,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -10596,6 +11267,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -10840,6 +11512,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "root".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Production".to_string(),
             os: "Linux".to_string(),
@@ -10911,6 +11584,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "root".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Demo".to_string(),
             os: "Linux".to_string(),
@@ -10994,6 +11668,7 @@ mod tests {
                 protocol: crate::hosts::model::HostProtocol::Ssh,
                 username: "root".to_string(),
                 auth_method: crate::hosts::model::AuthMethod::Password,
+                serial_baud_rate: 115_200,
                 key_path: None,
                 group: "Group".to_string(),
                 os: "Linux".to_string(),
@@ -11082,6 +11757,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "root".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Group".to_string(),
             os: "Linux".to_string(),
@@ -11149,6 +11825,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "root".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Group".to_string(),
             os: "Linux".to_string(),
@@ -11237,6 +11914,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -11332,6 +12010,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -11445,6 +12124,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -11557,6 +12237,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -11645,6 +12326,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -12297,6 +12979,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "demo".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Demo".to_string(),
             os: "Linux".to_string(),
@@ -12339,6 +13022,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "root".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -12723,6 +13407,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Production".to_string(),
             os: "Linux".to_string(),
@@ -14089,6 +14774,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "root".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Default".to_string(),
             os: "Linux".to_string(),
@@ -14435,6 +15121,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "生产".to_string(),
             os: "Linux".to_string(),
@@ -14498,6 +15185,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Group".to_string(),
             os: "Linux".to_string(),
@@ -14554,6 +15242,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -14597,6 +15286,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -14645,6 +15335,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "生产".to_string(),
             os: "Ubuntu".to_string(),
@@ -14705,6 +15396,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -14792,6 +15484,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -14862,6 +15555,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -15012,6 +15706,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -15223,6 +15918,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "tester".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -15299,6 +15995,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -15382,6 +16079,7 @@ mod tests {
                         protocol: HostProtocol::Ssh,
                         username: "tester".to_string(),
                         auth_method: AuthMethod::Password,
+                        serial_baud_rate: 115_200,
                         key_path: None,
                         group: "ChildGroup".to_string(),
                         os: "Linux".to_string(),
@@ -15433,6 +16131,7 @@ mod tests {
                         protocol: HostProtocol::Ssh,
                         username: "tester".to_string(),
                         auth_method: AuthMethod::Password,
+                        serial_baud_rate: 115_200,
                         key_path: None,
                         group: "ChildGroup".to_string(),
                         os: "Linux".to_string(),
@@ -15485,6 +16184,7 @@ mod tests {
                         protocol: HostProtocol::Ssh,
                         username: "tester".to_string(),
                         auth_method: AuthMethod::Password,
+                        serial_baud_rate: 115_200,
                         key_path: None,
                         group: "ChildGroup".to_string(),
                         os: "Linux".to_string(),
@@ -15673,6 +16373,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "testuser".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -15755,6 +16456,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "targetuser".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -15774,6 +16476,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "jumpuser".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -15854,6 +16557,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "user".to_string(),
             auth_method: auth,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -15880,9 +16584,10 @@ mod tests {
             let target = make_host("target", target_auth);
             for jump_opt in jump_options {
                 let jump_host = jump_opt.map(|j_auth| make_host("jump", j_auth));
+                let jump_slice: &[HostProfile] = jump_host.as_slice();
 
                 // 1. ISOLATED TRIAL MODE (is_isolated_trial = true)
-                let trial_res = validate_connection_auth_policy(&target, jump_host.as_ref(), true);
+                let trial_res = validate_connection_auth_policy(&target, jump_slice, true);
                 let should_reject =
                     target_auth == AuthMethod::Agent || jump_opt == Some(AuthMethod::Agent);
                 if should_reject {
@@ -15904,8 +16609,7 @@ mod tests {
 
                 // 2. NORMAL RUNTIME MODE (is_isolated_trial = false)
                 // In normal runtime mode, all auth combinations must pass this policy gate without calling Agent
-                let normal_res =
-                    validate_connection_auth_policy(&target, jump_host.as_ref(), false);
+                let normal_res = validate_connection_auth_policy(&target, jump_slice, false);
                 assert!(
                     normal_res.is_ok(),
                     "Failed normal mode acceptance for target={:?}, jump={:?}",
@@ -15969,6 +16673,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "testuser".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -16027,6 +16732,7 @@ mod tests {
             protocol: crate::hosts::model::HostProtocol::Ssh,
             username: "testuser".to_string(),
             auth_method: crate::hosts::model::AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),

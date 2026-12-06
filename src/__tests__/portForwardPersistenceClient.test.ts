@@ -354,6 +354,35 @@ describe('Port Forward Persistence Client Service', () => {
     });
   });
 
+  it('accepts a pending remote listener without reporting an active tunnel', () => {
+    const definition: SavedPortForwardDefinition = {
+      id: 'pf-remote-pending',
+      owner: { kind: 'host', hostId: 'host-1' },
+      forwardType: 'remote',
+      localPort: 8080,
+      remoteTarget: '127.0.0.1:80',
+      description: 'Pending Remote Forward',
+    };
+    const pending = {
+      id: definition.id,
+      forward_type: 'remote',
+      local_port: definition.localPort,
+      remote_target: definition.remoteTarget,
+      description: definition.description,
+      status: 'starting',
+      error_message: null,
+      session_id: 'sess-1',
+      session_generation: 1,
+      is_tunnel: false,
+      active_connections: 0,
+      total_connections: 0,
+      bytes_sent: 0,
+      bytes_received: 0,
+    };
+    expect(parseNativeRuntime(pending, definition)).toMatchObject({ status: 'starting', isTunnel: false });
+    expect(() => parseNativeRuntime({ ...pending, is_tunnel: true }, definition)).toThrow('is_tunnel 为 false');
+  });
+
   describe('savePortForwardDefinition', () => {
     it('sends strictly configuration fields with exact snake_case and no runtime/session/credential fields', async () => {
       const defToSave: SavedPortForwardDefinition = {
@@ -414,7 +443,7 @@ describe('Port Forward Persistence Client Service', () => {
           remoteTarget: '127.0.0.1:80',
           description: '',
         })
-      ).rejects.toThrow('本地端口');
+      ).rejects.toThrow('监听端口');
 
       await expect(
         savePortForwardDefinition({

@@ -165,6 +165,7 @@ fn base_host() -> HostProfile {
         is_favorite: false,
         is_demo: false,
         latency_ms: 1,
+        serial_baud_rate: 115_200,
         created_at_utc: 0,
         updated_at_utc: 0,
     }

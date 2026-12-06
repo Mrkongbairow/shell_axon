@@ -17,6 +17,8 @@ export interface HostItem {
   username?: string;
   authMethod?: AuthMethod;
   keyPath?: string | null;
+  /** Serial console baud rate; ignored for non-Serial protocols. */
+  serialBaudRate?: number;
   isDemo?: boolean;
   notes?: string;
   lastConnectedAtUtc?: number | null;
@@ -214,7 +216,14 @@ export type SavedPortForwardOwner =
 export interface SavedPortForwardDefinition {
   id: string;
   owner: SavedPortForwardOwner;
-  forwardType: 'local';
+  /**
+   * `local` forwards to `remoteTarget`; `dynamic` runs a loopback SOCKS5 proxy
+   * whose clients choose the target per connection, so its `remoteTarget` is
+   * empty; `remote` asks the SSH server to listen on its loopback and forwards
+   * back to the local target in `remoteTarget`. Dynamic and remote rules are
+   * only valid on a host owner.
+   */
+  forwardType: 'local' | 'dynamic' | 'remote';
   localPort: number;
   remoteTarget: string;
   description: string;
@@ -225,11 +234,11 @@ export interface SavedPortForwardDefinition {
  */
 export interface SavedPortForwardRuntime {
   id: string;
-  forwardType: 'local';
+  forwardType: 'local' | 'dynamic' | 'remote';
   localPort: number;
   remoteTarget: string;
   description: string;
-  status: 'active' | 'paused' | 'error';
+  status: 'starting' | 'active' | 'paused' | 'error';
   errorMessage?: string | null;
   sessionId: string;
   sessionGeneration: number;
@@ -299,6 +308,27 @@ export interface KnownHostRecord {
   fingerprint: string;
   trustedAtUtc: number;
 }
+
+/** Pinned RDP server certificate (SHA-256 of the DER certificate). */
+export interface RdpCertificateEntry {
+  host: string;
+  port: number;
+  fingerprintSha256: string;
+  subject: string | null;
+  notAfterUtc: number | null;
+  firstSeenUtc: number;
+  lastVerifiedUtc: number;
+}
+
+export type RdpPointerButton = 'left' | 'middle' | 'right' | 'x1' | 'x2';
+
+/** Input events accepted by the native RDP session. */
+export type RdpInputEvent =
+  | { kind: 'key'; code: string; pressed: boolean }
+  | { kind: 'pointerMove'; x: number; y: number }
+  | { kind: 'pointerButton'; button: RdpPointerButton; pressed: boolean }
+  | { kind: 'wheel'; vertical: boolean; units: number };
+
 
 export interface HostKeyVerificationResult {
   status: 'trusted' | 'first_trust_required' | 'host_key_changed';

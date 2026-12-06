@@ -1,5 +1,6 @@
-// Protocol core is wired to the dynamic-forward runtime in a later phase; keep the
-// unused-surface lint off until that integration lands (see SOCKS5 progress doc).
+// The dynamic-forward runtime now consumes this negotiation adapter. A few
+// error-inspection helpers are exercised only by tests, so keep the
+// unused-surface lint off for those items (see SOCKS5 progress doc).
 #![allow(dead_code)]
 
 //! Private SOCKS5 stream negotiation adapter.

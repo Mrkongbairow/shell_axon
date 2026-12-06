@@ -315,3 +315,46 @@
   - `D:\irain\shell_axon\.agy-worker-state\port-forward-socks5-deadline-validation-20261118-17.fixtures`
 - 全部源码、`.git`、依赖、现有程序/安装包/资源、备份（含 `target/_t11_bak`）、试用档案和原始/历史证据保留，无用户数据删除。
 - 当前验收仅覆盖私有协议与流协商层。**Dynamic/Remote 仍禁用**；SSH 通道获取、取消后的归属和迟到确认关闭、宿主会话/代次绑定、监听与界面接线仍是后续任务，不据本轮测试宣称代理可用或远端通道已回收。
+
+---
+
+## 13. 动态转发运行时、持久化与界面接线（2026-11-20）
+
+> 本节记录后续运行时交付；第 12 节及之前的“Dynamic 仍禁用”表述仅代表当时状态。
+
+### 13.1 运行时接线（`src-tauri/src/session/port_forward.rs`）
+
+- **Dynamic 规则校验**：`PortForwardManager::validate_rule` 返回 `ForwardTarget`；Local 仍要求合法 `host:port`，Dynamic 要求 `remote_target` 为空，Remote 继续拒绝。
+- **仅主机、无预留**：Dynamic 启动必须提供活动 SSH 会话句柄与有效 `session_id`，否则失败关闭；持久化层同时拒绝 Dynamic + Reservation。
+- **监听边界**：监听器仍只绑定 `127.0.0.1`，复用 `MAX_PORT_FORWARDS = 64`、`MAX_ACTIVE_CONNECTIONS = 32` 与 `IDLE_TIMEOUT_SECS = 300`；连接、字节计数器复用既有 `TunnelStats`。
+- **代次与会话绑定**：`spawn_dynamic_accept_loop` 接收权威 `session_generation`，在接收前与接收后检查取消标志、`is_disconnected()` 和代次；会话断开/重连或规则停止时监听循环退出，子连接观察同一取消标志。
+- **单一绝对预算**：`SOCKS5_HANDSHAKE_TIMEOUT_SECS = 10` 覆盖 greeting、CONNECT 请求与随后的 SSH `direct-tcpip` 通道打开，不按阶段重置。
+- **成功回复时序**：仅在 `open_direct_tcpip` 真正成功后发送 SOCKS5 `0x00`；通道打开失败或超时发送 `GeneralFailure`，请求阶段协议错误按其 RFC 1928 映射回复，greeting 阶段错误不伪造 CONNECT 回复。
+- **迟到确认清理**：新增 `SshSessionHandle::open_direct_tcpip_owned`，超时/取消后把未决 Future 交给清理任务；若 SSH 服务端随后确认通道，任务主动 `close()`，避免只 drop Future 留下远端通道。
+- **流水载荷保留**：协商适配器只读取精确帧长度，CONNECT 请求后同包到达的应用数据由后续 relay 原样读取。
+
+### 13.2 持久化与 API
+
+- `PersistedPortForward::validate` 允许 Dynamic（空 `remote_target`、Host owner），拒绝 Dynamic + Reservation；`start_saved_port_forward_impl` 对历史/异常配置再做一次 fail-closed 检查。
+- 未新增 IPC 命令，沿用既有 `save_port_forward_definition` / `start_saved_port_forward` / `stop_saved_port_forward` 协议。
+
+### 13.3 前端
+
+- `SavedPortForwardDefinition` / `SavedPortForwardRuntime` 的类型改为 `'local' | 'dynamic'`；IPC 客户端严格校验动态目标为空、owner 为 host，并在响应中核对类型/目标。
+- `SavedPortForwardPanel` 新增转发类型选择：Dynamic 时隐藏固定目标、显示“由 SOCKS5 客户端指定”、禁用“仅保留本地端口”，并阻止 Dynamic 预留保存；表格显示 `Dynamic (D)` 与动态目标说明；启动仍复用活动会话/代次校验。
+
+### 13.4 已执行验证（2026-11-20）
+
+- `cargo fmt --check`：exit 0。
+- `cargo clippy --all-targets --locked -- -D warnings`：exit 0。
+- `cargo test --locked`（`SHELLAXON_TEST_FIXTURES_DIR` + `SHELLAXON_PF_REPARSE_ROOT/TARGET` 外部夹具）：**799 lib 通过、0 失败、8 ignored；`tests/e2e_docker.rs` 29 通过**，exit 0。
+- 新增 Rust 覆盖：`test_dynamic_socks5_forward_carries_real_traffic`（真实测试 SSH 服务 + SOCKS5 握手 + 请求后流水载荷 + 字节计数 + 断开释放监听）、`test_dynamic_requires_a_live_session`、`test_dynamic_rejects_a_fixed_remote_target`、`test_dynamic_forward_definition_rules`。
+- 前端：`savedPortForwardPanel.test.ts` 新增第 24/25 项（动态行渲染/启动、动态表单保存空目标）；全量 `vitest run` **58 个文件 / 1010 项通过**，`svelte-check` 0 errors / 0 warnings。
+- 本轮未运行 Docker 真实 SFTP 套件（`tests/e2e/run.sh`），未生成安装包，未连接任何真实服务器；SOCKS5 真实链路验证限于进程内测试 SSH 服务。
+
+### 13.5 仍未覆盖
+
+- 2026-11-25 补充：SOCKS5 CONNECT 的 `direct-tcpip` 打开与成功/失败回复写入共用绝对 deadline；若请求已发出但通道结果无法确认，会中止该 SSH 传输并提示需要重连（见 `docs/TRANSPORT_RELIABILITY_20261125.md`）。
+- BIND、UDP ASSOCIATE、用户名/密码与 GSSAPI 认证仍不支持；`socks5.rs` 的 `#![allow(dead_code)]` 保留给仅测试使用的检查辅助函数。
+- Serial 与 TIL 已作为本地传输实现；RDP 已作为受限直连查看器实现（证书固定 + NLA，见 `docs/RDP_PROGRESS.md`）。Remote (R) 转发已在独立威胁设计下受限实现（见 `docs/security/remote-forward-threat-design.md`）。
+- 真实 OpenSSH 服务器上的大规模并发、服务端 `AllowTcpForwarding` 关闭时的错误呈现，以及 GUI 打包验收仍需独立执行。

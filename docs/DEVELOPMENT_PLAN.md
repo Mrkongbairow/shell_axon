@@ -30,8 +30,8 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
   - Strict context secret redactor and byte bounding (`redaction.rs`).
 
 - **Host & Profile Management (`src-tauri/src/hosts/`, `src/components/ConnectionManager.svelte`)**:
-  - Full CRUD operations for host profiles; real transport is currently SSH-only. RDP, Serial, and TIL fail closed until dedicated transports are implemented.
-  - Validation for port bounds (1..65535), hostnames, protocols, and groups.
+  - Full CRUD operations for host profiles; real transports are SSH, local Serial, TIL local terminal, and a restricted direct RDP viewer (pinned certificate + NLA; no clipboard/audio/drives/gateway/resize).
+  - Validation for port bounds, hostnames, serial device paths/baud rates, TIL shell selectors, RDP username/password/desktop bounds, protocols, and groups.
   - Live filtering by search keyword, favorite status, group categorization, and truthful "最近" (recent) connection history.
   - Truthful recent host history store (`recent_hosts.json` via `StorageManager`, bounded to `MAX_RECENT_HOSTS = 2000`) recording qualifying events exclusively upon genuine native successful connection (`status == Connected`), ordered chronologically most-recent-first across groups with deterministic tie-breaks, deduplicated by host ID, and pruned of deleted or unknown hosts.
   - Read-only IPC query command `list_recent_hosts` exposing recent connection history without mutation IPC, with rollback on persistence failure preserving active sessions.
@@ -63,7 +63,8 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
 
 - **Auxiliary Tools (`src/components/SftpPanel.svelte`)**:
   - Native SFTP explorer with bounded navigation, preview, guarded mutations, upload/download tickets, and transfer progress.
-  - Local (L) port forwarding: a loopback listener relays each accepted connection over an SSH `direct-tcpip` channel. Remote (R) and dynamic/SOCKS (D) forwarding are intentionally not implemented.
+  - Local (L) port forwarding: a loopback listener relays each accepted connection over an SSH `direct-tcpip` channel.
+  - Dynamic (D) SOCKS5 forwarding: a loopback-only RFC 1928 CONNECT/no-auth proxy. Each client chooses its target; the rule is host-bound, requires a live session, and has no offline reservation mode. Remote (R) forwarding is implemented in its restricted form (server loopback listener to a local `127.0.0.1` target; see `docs/security/remote-forward-threat-design.md`).
   - Frontend port forwarding owner-session preservation: snake_case/camelCase row mapping preserves owning session ID, distinguishing deliberate empty reservations from missing/unknown owner data; prevents silent owner upgrades or active-session fallbacks; enforces matching connected session context before SSH resume; explicitly non-atomic two-phase delete-plus-start restart lifecycle with origin re-validation between delete and start steps; truthful error reporting with recreation guidance; monotonic view revision and A → B → A context/tab invalidation; authoritative native-settlement current-view reconciliation without reviving stale writes or clearing newer action errors; snapshot ordering protection; unconfirmed snapshot and sync failure reactive feedback with explicit non-destructive user retry and handler/DOM action gating (PF08); authoritative coalescing of same-origin interleaved restarts and out-of-order stale/new mutations (PF09); test teardown without blanket promise rejection suppression (PF10); operation lifetime single-flight locks; and truthful browser simulation traffic flag (`isTunnel: false`).
   - Process inspector with live search, monotonic view revision invalidation on tab departure, truthful pending proposal preparation wording, independent origin/target proposal locks, and security review termination triggers.
   - Docker container monitoring with monotonic view revisions, container restart proposal locks, safe log inspection with replacement container identity, and restart review triggers.
@@ -98,10 +99,10 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
   - Path canonicalization with strict traversal prevention.
   - Safe read-only directory listing and file content reading.
   - Mutating remote file operations (`create_file`, `delete_file`, `rename_file`) strictly require an approved, unexpired `ApprovalGrant` with matching capability from the security broker; direct execution without grant fails closed.
-  - Production text overwrite remains disabled until atomic replacement and rollback can be proven for the target server.
+  - Production text overwrite uses the revision-bound atomic save path (`sftp_atomic*`): temporary file, server-side fsync, and OpenSSH `posix-rename@openssh.com` replacement. It fails closed when the server does not advertise those extensions.
 
 - **Port Forwarding Lifecycle (`src-tauri/src/session/port_forward.rs`)**:
-  - Local (L) forwarding over a real SSH `direct-tcpip` channel, bound to loopback only; remote (R) and dynamic (D) forwarding are intentionally not implemented.
+  - Local (L) forwarding over a real SSH `direct-tcpip` channel, bound to loopback only; dynamic (D) SOCKS5 and restricted remote (R) forwarding are implemented (see the SOCKS5 and remote-forward threat-design documents).
   - Status management (`active`, `paused`), byte counter accounting, and graceful shutdown.
   - Saved local-forward definitions now persist under the injected storage root with explicit host/reservation ownership; restart restores definitions without starting listeners. Saving, starting, stopping and deleting are separate user actions.
   - Source/offline acceptance on 2026-11-17: frontend check 0 errors/0 warnings, 996 default-parallel tests; native all-test-target compilation and 27 directed tests passed. No new application package or desktop acceptance in this phase. See `D:\irain\shell_axon\docs\PORT_FORWARD_PERSISTENCE_PROGRESS.md` for raw evidence and owned-cache cleanup.
@@ -117,7 +118,7 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
 - External AI provider connectivity requires outbound internet access and valid user API keys.
 - Hardware-backed FIDO2/TouchID presence confirmations for critical production mutation grants.
 - A disposable real-server end-to-end campaign and the final security scan are required before production-server approval.
-- Remote (R) and dynamic/SOCKS (D) SSH port forwarding, and RDP/Serial/TIL transports, remain future work.
+- RDP is implemented as a restricted direct viewer: pinned SHA-256 certificate, mandatory NLA, bounded desktop, and keyboard/mouse input. Clipboard/audio/drive redirection, RDP gateway, UDP transport, Kerberos, dynamic resize, and real Windows interoperability acceptance remain future work. Dynamic (D) SOCKS5 and remote (R) forwarding are implemented under their documented loopback-only, host-bound scopes; Serial and TIL are implemented as local, explicitly opened transports.
 
 ## Functional regression pass — 2026-10-09
 
@@ -686,6 +687,61 @@ Shellaxon is an AI-assisted remote operations desktop application. The selected 
   - Finding C2 (App Pending Profile Read Presentation & Guaranteed Cleanup - T2): Refactored test 3 in `src/__tests__/sshAgentAuthenticationUi.test.ts` to register both initial and retry deferred reads with `tracker.createDeferred<RuntimeProfileStatus>()`. Opens the actual `App.svelte` host creation modal while the initial profile read is pending, asserting pending credential pill presentation (`检测中...`), disabled Agent radio with unavailable pill text, and exactly one IPC read. Then rejects the initial profile, verifying error banner presentation, retry deduplication, and enablement upon retry fulfillment. Settle both deferred promises in `finally` with UI flush before guaranteed teardown.
   - Verification & Non-Destructive Invariant: Verification executed via dedicated runner `.agy-orchestration/ssh-agent-auth-ui-capability-test-closeout-20261103-03.verify.ps1` enforcing `npm run check` (0 errors, 0 warnings) and full parallel `npm test` (818 passed across 44 files). Preserved existing JSDOM canvas diagnostic disclosure and reused hash-identical native proofs without Cargo invocation or disk deletions.
 
+### Dynamic SOCKS5 Forwarding Runtime & UI (dynamic-socks5-runtime-20261120-01) — 2026-11-20
+
+- **Runtime wiring**: `PortForwardManager` now accepts `Dynamic` rules and runs a loopback-only SOCKS5 listener that negotiates each client through the staged `socks5.rs`/`socks5_io.rs` core, opens a real SSH `direct-tcpip` channel, sends success only after the channel exists, and relays bytes with the existing counters and idle watchdog.
+- **Authority & lifecycle**: dynamic rules are host-only (no offline reservation), bind the authoritative session generation, stop on disconnect/reconnect/cancel, cap concurrent connections at 32, and share one 10-second absolute handshake/channel budget. `open_direct_tcpip_owned` plus a cleanup task closes SSH channels confirmed after a cancelled/timed-out client.
+- **Persistence & UI**: saved definitions and runtime DTOs accept `local`/`dynamic`; dynamic requires an empty `remote_target` and a host owner. `SavedPortForwardPanel` adds a type selector, hides the fixed target for dynamic, disables reservation, and renders `Dynamic (D)` rows. No new IPC command was introduced.
+- **Verification**: `cargo fmt --check` exit 0; `cargo clippy --all-targets --locked -- -D warnings` exit 0; `cargo test --locked` **799 lib passed, 8 ignored; e2e_docker 29 passed**, including a new in-process SSH end-to-end SOCKS5 test; frontend **58 files / 1010 tests passed** and `svelte-check` 0 errors/0 warnings.
+- **Boundaries**: BIND, UDP ASSOCIATE, username/password and GSSAPI remain unsupported; remote (R) forwarding was not part of this pass; no packaged installer, real-server campaign, or Docker SFTP E2E was run. See `docs/SOCKS5_DYNAMIC_FORWARD_PROGRESS.md` §13.
+
+### Remote (R) Port Forwarding Runtime & UI (remote-forward-runtime-20261120-01) — 2026-11-20
+
+- **Threat design**: `docs/security/remote-forward-threat-design.md` fixes the remote listener to server `127.0.0.1`, the local target to `127.0.0.1`, host-only ownership, explicit user start, and no AI-proposable path.
+- **Runtime**: `SshSessionHandle` requests/cancels `tcpip_forward`; the client handler admits `forwarded-tcpip` channels only for `127.0.0.1` and a live route; a route watcher removes admission immediately on stop and best-effort cancels the server listener. Start is published only after server acceptance, with pre/post active-session and generation revalidation.
+- **Persistence & UI**: saved definitions/runtime DTOs accept `remote`; reservations are rejected; `SavedPortForwardPanel` adds the type, loopback warning, remote-port label, local-target field, and disables reservation. No new IPC command was introduced.
+- **Verification**: `cargo fmt --check` exit 0; `cargo clippy --all-targets --locked -- -D warnings` exit 0; `cargo test --locked` **801 lib passed, 8 ignored; e2e_docker 29 passed**, including a real in-process `tcpip_forward` → `forwarded-tcpip` → local-target byte test; frontend **58 files / 1012 tests passed**, `svelte-check` 0 errors/0 warnings.
+- **Boundaries**: no real OpenSSH campaign, no packaged installer, no wildcard bind/Unix-socket/port-0 remote forwarding, and no automatic re-establishment after reconnect. A malicious server that ignores the loopback bind remains a documented residual risk. See `docs/REMOTE_FORWARD_PROGRESS.md`.
+
+### Serial Console Transport (serial-console-20261123-01) — 2026-11-23
+
+- **Transport**: `session/serial.rs` opens one explicitly configured local device (8N1, no flow control) and runs a bounded reader/writer actor into the same terminal event and output-ring path as SSH PTY sessions.
+- **Security**: device paths are allowlisted (`COM1..COM256`, `/dev/tty*`, `/dev/serial/*`), arbitrary files/raw devices are rejected before open, the isolated trial profile disables hardware access, and serial sessions have no SSH/SFTP/forwarding authority.
+- **Model & UI**: `serial_baud_rate` is a defaulted host field; `ConnectionManager` offers Serial, swaps the port field for a baud selector, and hides jump/username/auth fields. Existing host records without the field load with 115200.
+- **Lifecycle**: open failure creates an honest Error session; input is capped at 4096 bytes/queue 64; device read/write failure emits an Error terminal state and advances the generation; disconnect/reconnect drops the actor and port.
+- **Verification**: `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings` exit 0; `cargo test --locked` **807 lib passed, 8 ignored; e2e_docker 29 passed**; frontend **58 files / 1013 tests passed**, `svelte-check` 0/0. New tests cover device allowlists, actor byte flow/failure, manager error session, and the Serial form payload. No physical serial hardware was available, so hardware acceptance remains pending. See `docs/SERIAL_TRANSPORT_PROGRESS.md`.
+
+### TIL Local Terminal (til-local-terminal-20261123-01) — 2026-11-23
+
+- **Transport**: `session/til.rs` opens a native PTY (ConPTY/openpty), spawns one allowlisted shell, and routes input, resize, output, and exit through the same terminal event/ring path as SSH PTY sessions.
+- **Security**: shell selectors are allowlisted (`local`, PowerShell/pwsh/cmd on Windows; bash/zsh/sh on Unix), arbitrary executables/arguments are rejected, the isolated trial profile disables local shells, and TIL has no SSH/SFTP/forwarding authority.
+- **Model & UI**: the TIL host's `host` field is the shell selector and `port` is 0; `ConnectionManager` offers TIL, shows a platform-appropriate shell selector, and hides network/credential fields.
+- **Lifecycle**: open/spawn failure creates an honest Error session; closing kills the child and drops the PTY; a reader failure emits an Error state and advances the generation; a normal `exit` emits an Exit state with the child code.
+- **Verification**: `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings` exit 0; `cargo test --locked` **811 lib passed, 8 ignored; e2e_docker 29 passed**; frontend **58 files / 1014 tests passed**, `svelte-check` 0/0. New tests cover shell allowlists/host validation, a real PTY roundtrip (computed output + exit), the manager invalid-shell Error session, and the TIL form payload. No packaged desktop acceptance was run. See `docs/TIL_LOCAL_TERMINAL_PROGRESS.md`.
+
+### SSH Jump Chains (jump-chain-20261123-01) — 2026-11-23
+
+- **Routing**: up to 8 SSH hops, nearest first. The farthest hop connects directly; each nearer hop and the target travel over the previous hop's `direct-tcpip` channel, with an independent SSH handshake and host-key check at every hop.
+- **Safety**: `JumpLinkStore::set` rejects cycles at write time; `chain_ids_for` rejects cycles and over-deep chains at connection time; duplicate hop hosts are rejected; failures tear down every upstream session; disconnecting the target recursively disconnects all hops.
+- **UI**: the jump-link editor no longer rejects multi-level chains; the help text describes the 8-hop limit and per-hop trust requirement. Existing single-hop behavior is preserved.
+- **Verification**: jump-store chain/cycle/depth tests plus `test_multi_hop_chain_routes_and_tears_down`, which drives a target through two real in-process SSH jump fixtures, executes a command through the chain, and verifies cascading teardown. Full gates: **813 lib passed, 8 ignored; e2e_docker 29 passed**; frontend **58 files / 1014 tests**, `svelte-check` 0/0; `cargo fmt`/`clippy -D warnings` clean. See `docs/JUMP_CHAIN_PROGRESS.md`.
+
+### Direct RDP Viewer (rdp-viewer-20261124-01) — 2026-11-24
+
+- **Identity**: a custom `rustls` verifier pins the SHA-256 of the DER server certificate per `host:port` (`rdp_certificates.json`). First use aborts before credentials and returns the fingerprint for explicit confirmation; a changed certificate fails closed until the pin is removed in Settings.
+- **Authentication**: direct TCP, mandatory NLA/CredSSP using the host password from the OS credential store. The client never negotiates legacy TLS or Standard RDP Security, and does not leak the username in the pre-TLS NEGO cookie.
+- **Transport**: one desktop bounded to 800×600…1920×1200; IronRDP connection/session state runs on a dedicated single-threaded runtime (the state is not `Send`). Damage rectangles are coalesced into a 20-byte header + RGBA rows and pushed as raw bytes to `RdpViewer.svelte`; input is a generation-checked scan-code/mouse batch.
+- **Boundaries**: no clipboard, audio, drive/printer/smart-card redirection, gateway, RDCleanPath, UDP transport, Kerberos, dynamic resize, multi-monitor, or RemoteApp. RDP sessions reject terminal text input/resize and are excluded from AI context.
+- **UI**: RDP is offered in the host form with password auth, demo mode disabled, and no jump routing; Settings lists and un-pins RDP certificates through native confirmation.
+- **Verification**: `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings` exit 0; `cargo test --locked` **830 lib passed, 8 ignored; e2e_docker 29 passed**; frontend **58 files / 1015 tests passed**, `svelte-check` 0/0. The in-process IronRDP fixture proves first-use fingerprint, changed-pin rejection, NLA, exact RGBA pixels, keyboard/mouse delivery, and disconnect. Real Windows RDP interoperability and packaged desktop acceptance remain pending. See `docs/RDP_PROGRESS.md` and `docs/security/rdp-threat-design.md`.
+
+### Transport Reliability Fixes (transport-reliability-20261125-01) — 2026-11-25
+
+- **RDP frames/input**: viewers can register before the native connect returns; the frontend keeps an RGBA snapshot and replays accumulated damage when a tab is reopened. Queued keys are dropped on desktop switch, and keys already dispatched receive their release event on the original session only; a rapid switch back to the same desktop suppresses stale releases. Closing a pending tab cancels the handshake by host token, ignores a late success, and uses cancel-aware response writes so a stuck network write cannot keep the session alive. TCP, TLS, CredSSP, and finalization share one 20 s deadline.
+- **RDP certificates**: `trust`/`remove` write the candidate map first and swap memory only on success; a failed write reports an error and keeps the old record. Removal requires the fingerprint shown in the confirmation dialog.
+- **Forwarding waits**: SOCKS5, local forwarding, remote forwarding, and jump/target channels are bounded. A remote start publishes a visible `starting` reservation and releases the operation gate before the SSH round trip, so other rules remain listable/stoppable; the panel can cancel that waiting start. If a forwarded request was polled but its result cannot be confirmed, the SSH transport is aborted and the caller is told to reconnect. SSH EOF now stops the session's forward listeners so idle ports are released.
+- **Local transports**: the host form snapshots credentials by both protocol and auth method; Serial/TIL credential writes are rejected natively, and RDP accepts password credentials only.
+- **Verification**: `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings` exit 0; `cargo test --locked` **834 lib passed, 8 ignored; e2e_docker 29 passed**; frontend **63 files / 1028 tests passed**, `svelte-check` 0/0. New tests cover stalled RDP negotiation timeout, certificate write failure rollback, pending RDP cancellation, SSH-EOF forward cleanup, remote start observability/stop while waiting, panel cancellation of a waiting start, protocol/auth-method-scoped credentials, frame delivery/replay, and input ownership across desktop switches. See `docs/TRANSPORT_RELIABILITY_20261125.md`.
 
 ## Quality gates
 

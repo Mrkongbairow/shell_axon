@@ -1007,6 +1007,7 @@ where
         protocol: HostProtocol::Ssh,
         username: "jump_positive_user".to_string(),
         auth_method: AuthMethod::Password,
+        serial_baud_rate: 115_200,
         key_path: None,
         group: "bastion".to_string(),
         os: "Linux".to_string(),
@@ -1026,6 +1027,7 @@ where
         protocol: HostProtocol::Ssh,
         username: "target_positive_user".to_string(),
         auth_method: AuthMethod::Password,
+        serial_baud_rate: 115_200,
         key_path: None,
         group: "internal".to_string(),
         os: "Linux".to_string(),
@@ -1584,6 +1586,196 @@ async fn test_jump_host_scenario_panic_guarantees_outer_teardown() {
     assert_eq!(
         report.teardown.target_report.disconnect_timeouts, 0,
         "No disconnect timeouts on target server"
+    );
+}
+
+/// A two-hop chain must carry the target handshake through both jump hosts and
+/// tear every upstream session down when the target disconnects.
+#[tokio::test]
+async fn test_multi_hop_chain_routes_and_tears_down() {
+    let mut target = TargetServerFixture::start(
+        "chain_target_user",
+        "TargetChainPass2026!",
+        b"CHAIN_MARKER\n".to_vec(),
+    )
+    .await
+    .expect("target fixture");
+    let mut jump_b = JumpServerFixture::start(
+        "chain_jump_b",
+        "JumpBPass2026!",
+        "127.0.0.1",
+        target.port as u32,
+        target.port,
+    )
+    .await
+    .expect("jump B fixture");
+    let mut jump_c = JumpServerFixture::start(
+        "chain_jump_c",
+        "JumpCPass2026!",
+        "127.0.0.1",
+        jump_b.port as u32,
+        jump_b.port,
+    )
+    .await
+    .expect("jump C fixture");
+
+    let known_hosts = KnownHostsStore::new(None);
+    let now = 1_700_000_000;
+    for (port, key) in [
+        (target.port, &target.public_key),
+        (jump_b.port, &jump_b.public_key),
+        (jump_c.port, &jump_c.public_key),
+    ] {
+        known_hosts
+            .trust_host_key(
+                "127.0.0.1",
+                port,
+                &compute_public_key_fingerprint(key),
+                "ssh-ed25519",
+                now,
+            )
+            .expect("trust chain host key");
+    }
+
+    let secrets = Arc::new(InMemorySecretStore::new());
+    for (id, password) in [
+        ("chain-target", "TargetChainPass2026!"),
+        ("chain-jump-b", "JumpBPass2026!"),
+        ("chain-jump-c", "JumpCPass2026!"),
+    ] {
+        secrets
+            .set_secret(&host_password_key(id), password)
+            .expect("store chain credential");
+    }
+    let handler = Arc::new(SshTransportHandler::new(
+        known_hosts,
+        secrets,
+        TransportConfig {
+            timeout: Duration::from_secs(5),
+            retry_attempts: 1,
+        },
+    ));
+
+    let profile = |id: &str, name: &str, port: u16, user: &str| HostProfile {
+        id: id.to_string(),
+        name: name.to_string(),
+        host: "127.0.0.1".to_string(),
+        port,
+        protocol: HostProtocol::Ssh,
+        username: user.to_string(),
+        auth_method: AuthMethod::Password,
+        serial_baud_rate: 115_200,
+        key_path: None,
+        group: "chain".to_string(),
+        os: "Linux".to_string(),
+        notes: String::new(),
+        is_favorite: false,
+        is_demo: false,
+        latency_ms: 1,
+        created_at_utc: 0,
+        updated_at_utc: 0,
+    };
+    let target_profile = profile(
+        "chain-target",
+        "chain-target",
+        target.port,
+        "chain_target_user",
+    );
+    let jump_b_profile = profile("chain-jump-b", "chain-jump-b", jump_b.port, "chain_jump_b");
+    let jump_c_profile = profile("chain-jump-c", "chain-jump-c", jump_c.port, "chain_jump_c");
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let outcome = handler
+        .connect_with_chain(
+            &target_profile,
+            &[jump_b_profile, jump_c_profile],
+            "sess-chain",
+            &cancel,
+            now,
+        )
+        .await;
+
+    match &outcome {
+        ConnectionAttemptOutcome::Connected { initial_lines, .. } => {
+            let trace = initial_lines
+                .iter()
+                .map(|line| line.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                trace.contains("chain-jump-b") && trace.contains("chain-jump-c"),
+                "target trace must name both hops: {trace}"
+            );
+        }
+        other => panic!("expected Connected chain outcome, got {other:?}"),
+    }
+
+    let target_handle = handler
+        .get_session_handle("sess-chain")
+        .await
+        .expect("target handle");
+    let generation = target_handle.generation;
+    let exec = target_handle
+        .exec_bounded(
+            "echo CHAIN",
+            "chain-target",
+            generation,
+            Duration::from_secs(5),
+            64 * 1024,
+        )
+        .await
+        .expect("exec through chain");
+    assert!(
+        exec.stdout.contains("CHAIN_MARKER"),
+        "exec output did not traverse the chain"
+    );
+
+    assert!(
+        handler
+            .get_session_handle("sess-chain#jump-1")
+            .await
+            .is_some(),
+        "far jump handle must exist"
+    );
+    assert!(
+        handler
+            .get_session_handle("sess-chain#jump-2")
+            .await
+            .is_some(),
+        "near jump handle must exist"
+    );
+    {
+        let upstreams = handler.jump_upstreams.lock().await;
+        assert_eq!(
+            upstreams.get("sess-chain").map(String::as_str),
+            Some("sess-chain#jump-2")
+        );
+        assert_eq!(
+            upstreams.get("sess-chain#jump-2").map(String::as_str),
+            Some("sess-chain#jump-1")
+        );
+    }
+
+    handler
+        .disconnect_session("sess-chain")
+        .await
+        .expect("disconnect chain");
+    for session_id in ["sess-chain", "sess-chain#jump-1", "sess-chain#jump-2"] {
+        assert!(
+            handler.get_session_handle(session_id).await.is_none(),
+            "chain session {session_id} must be torn down"
+        );
+    }
+    assert!(handler.jump_upstreams.lock().await.is_empty());
+
+    let b_report = jump_b.stop().await;
+    let c_report = jump_c.stop().await;
+    let target_report = target.stop().await;
+    assert!(b_report.is_clean(), "jump B teardown: {b_report:?}");
+    assert!(c_report.is_clean(), "jump C teardown: {c_report:?}");
+    assert!(
+        target_report.is_clean(),
+        "target teardown: {target_report:?}"
     );
 }
 

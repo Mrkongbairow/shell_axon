@@ -58,6 +58,9 @@
     deleteHost,
     toggleFavoriteHost,
     connectSession,
+    connectRdpSession,
+    cancelRdpConnect,
+    releaseRdpFrames,
     closeSession,
     listActiveSessions,
     listenTerminalState,
@@ -86,6 +89,7 @@
     DEFAULT_TERMINAL_PREFERENCES,
     type TerminalPreferences,
   } from './services/terminalPreferences';
+  import { ConnectAttempts } from './services/connectAttempts';
 
   let activeNav = $state('connections');
   let hostLifecycles = $state<Record<string, HostLifecycleSummary>>({});
@@ -124,6 +128,16 @@
   let sessions = $state<Record<string, SessionInfo>>({});
   /** Hosts whose connect/close is currently in flight, to keep UI honest. */
   let pendingHosts = $state<Record<string, 'connecting' | 'closing'>>({});
+  /**
+   * Monotonic connect attempts per host. Closing a tab reserves a newer
+   * sequence so a late native result or error cannot republish a session the
+   * user closed. The sequence is also carried to the native RDP manager.
+   */
+  const connectAttempts = new ConnectAttempts();
+
+  function nextConnectAttempt(hostId: string): number {
+    return connectAttempts.next(hostId);
+  }
   /** Surfaced when the authoritative session read fails, instead of silently lying. */
   let sessionSyncError = $state<string | null>(null);
 
@@ -1297,36 +1311,92 @@
   // Session operations
   // ---------------------------------------------------------------------------
 
-  /** Closes the live session for a host, if any, and re-syncs from the backend. */
-  async function closeHostSession(hostId: string): Promise<void> {
+  /**
+   * Closes the live session for a host, if any, and re-syncs from the backend.
+   *
+   * `reservedAttempt` is supplied by a connect that already allocated its
+   * sequence but has not started yet. Cleanup then cancels only older attempts:
+   * if the user closes the tab during this wait, their close allocates a newer
+   * sequence and overwrites this one, so the waiting connect must not resume.
+   */
+  async function closeHostSession(hostId: string, reservedAttempt?: number): Promise<void> {
+    // Invalidate any in-flight connect before it can publish a session, and
+    // cancel a first RDP handshake that has no session record yet. The attempt
+    // number travels with the cancel so a native task that has not started yet
+    // still observes the close before dialling.
+    const attempt = reservedAttempt ?? nextConnectAttempt(hostId);
+    const cancelThrough =
+      reservedAttempt === undefined ? attempt : Math.max(0, attempt - 1);
+    await cancelRdpConnect(hostId, cancelThrough);
+    // A newer close/connect owns this host now. This cleanup must not release
+    // its frame stream, clear its lifecycle, or close the session it publishes.
+    if (!connectAttempts.isCurrent(hostId, attempt)) return;
+    releaseRdpFrames(hostId);
     if (hostLifecycles[hostId]) {
       const nextLifecycles = { ...hostLifecycles };
       delete nextLifecycles[hostId];
       hostLifecycles = nextLifecycles;
     }
+    if (pendingHosts[hostId]) {
+      const nextPending = { ...pendingHosts };
+      delete nextPending[hostId];
+      pendingHosts = nextPending;
+    }
 
     const existing = sessions[hostId];
     if (!existing) return;
+    const existingSessionId = existing.sessionId;
 
     pendingHosts = { ...pendingHosts, [hostId]: 'closing' };
     try {
-      await closeSession(existing.sessionId);
+      await closeSession(existingSessionId);
     } catch {
       // A failed close must not leave a phantom entry behind: the refresh below
       // re-reads the authoritative state, and any surviving session stays visible.
     } finally {
-      const next = { ...pendingHosts };
-      delete next[hostId];
-      pendingHosts = next;
+      if (connectAttempts.isCurrent(hostId, attempt)) {
+        const next = { ...pendingHosts };
+        delete next[hostId];
+        pendingHosts = next;
+      }
     }
 
-    if (sessions[hostId]) {
+    // The session captured above is the only one this cleanup may remove. A
+    // newer connect may have published a different session while close_session
+    // was in flight.
+    if (!connectAttempts.isCurrent(hostId, attempt)) return;
+    if (sessions[hostId]?.sessionId === existingSessionId) {
       const nextSessions = { ...sessions };
       delete nextSessions[hostId];
       sessions = nextSessions;
     }
 
     await refreshSessions();
+  }
+
+  /** Requests a bounded RDP desktop that roughly matches the workspace area. */
+  function resolveRdpDesktopWidth(): number {
+    const available = typeof window === 'undefined' ? 1280 : window.innerWidth - 420;
+    return Math.min(1920, Math.max(800, Math.floor(available)));
+  }
+
+  function resolveRdpDesktopHeight(): number {
+    const available = typeof window === 'undefined' ? 800 : window.innerHeight - 200;
+    return Math.min(1200, Math.max(600, Math.floor(available)));
+  }
+
+  function closedDuringConnectSession(host: HostItem): SessionInfo {
+    return {
+      sessionId: '',
+      hostId: host.id,
+      hostName: host.name,
+      status: 'disconnected',
+      connectedAtUtc: null,
+      lastActivityUtc: Math.floor(Date.now() / 1000),
+      errorMessage: null,
+      isDemo: false,
+      generation: 0,
+    };
   }
 
   /** Explicit user-initiated connect. Tears down any prior session first. */
@@ -1340,8 +1410,14 @@
     fieldIntentRevisions['openHostIds'] = (fieldIntentRevisions['openHostIds'] ?? 0) + 1;
 
     // Always start from a clean generation so a reconnect cannot inherit the
-    // previous attempt's PTY, transfers or approvals.
-    await closeHostSession(host.id);
+    // previous attempt's PTY, transfers or approvals. The attempt is allocated
+    // before the cleanup wait: a tab closed during that wait supersedes it and
+    // this function returns without dialling.
+    const attempt = nextConnectAttempt(host.id);
+    await closeHostSession(host.id, attempt);
+    if (!connectAttempts.isCurrent(host.id, attempt)) {
+      return closedDuringConnectSession(host);
+    }
 
     // Reset lifecycle summary on explicit connect/reconnect
     const initialConnectingSummary: HostLifecycleSummary = {
@@ -1362,7 +1438,23 @@
 
     pendingHosts = { ...pendingHosts, [host.id]: 'connecting' };
     try {
-      const session = await connectSession(host.id);
+      const session =
+        host.protocol === 'RDP'
+          ? await connectRdpSession(
+              host.id,
+              resolveRdpDesktopWidth(),
+              resolveRdpDesktopHeight(),
+              attempt
+            )
+          : await connectSession(host.id);
+      if (!connectAttempts.isCurrent(host.id, attempt)) {
+        // The tab was closed while the native connect was in flight. Never
+        // publish that late session; close it if it actually connected.
+        if (session.status === 'connected' && session.sessionId) {
+          await closeSession(session.sessionId).catch(() => {});
+        }
+        return closedDuringConnectSession(host);
+      }
       sessions = { ...sessions, [host.id]: session };
       if (session.status === 'connected') {
         const connectedSummary: HostLifecycleSummary = {
@@ -1404,6 +1496,9 @@
       await refreshSessions();
       return session;
     } catch (err) {
+      if (!connectAttempts.isCurrent(host.id, attempt)) {
+        return closedDuringConnectSession(host);
+      }
       const errMsg = err instanceof Error ? err.message : String(err);
       const sanitizedErr = sanitizeLifecycleReason(errMsg);
       const errSummary: HostLifecycleSummary = {
@@ -1423,9 +1518,11 @@
       hostLifecycles = { ...hostLifecycles, [host.id]: errSummary };
       throw err;
     } finally {
-      const next = { ...pendingHosts };
-      delete next[host.id];
-      pendingHosts = next;
+      if (connectAttempts.isCurrent(host.id, attempt)) {
+        const next = { ...pendingHosts };
+        delete next[host.id];
+        pendingHosts = next;
+      }
     }
   }
 

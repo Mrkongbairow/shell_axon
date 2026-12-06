@@ -5,7 +5,9 @@ use super::model::{
     HostKeyChallengeState, HostKeyChallengeSummary, PendingHostKeyChallenge, SessionInfo,
     SessionStatus, TerminalLine, TerminalLineType, TerminalOutputChunk,
 };
-use super::port_forward::{PortForwardManager, PortForwardRule};
+use super::port_forward::{
+    PendingRemoteForward, PortForwardManager, PortForwardRule, PortForwardType,
+};
 use super::pty::{
     run_pty_actor, InMemoryEventSink, PtySessionHandle, TerminalEventSink, TerminalLifecycleState,
     TerminalOutputEvent, TerminalOutputKind, TerminalStateEvent, DEFAULT_TERMINAL_TYPE,
@@ -107,12 +109,71 @@ impl TestLockHooks {
     }
 }
 
+/// An RDP handshake that has not published a session record yet.
+#[derive(Clone)]
+struct PendingRdpConnect {
+    token: Arc<AtomicBool>,
+    /// Frontend connect sequence this handshake belongs to.
+    attempt: u64,
+}
+
+/// Removes the host's pending record on every return path, including early
+/// cancellation, so a subsequent connect can register its own token.
+struct PendingRdpConnectGuard {
+    pending: Arc<std::sync::RwLock<HashMap<String, PendingRdpConnect>>>,
+    host_id: String,
+    token: Arc<AtomicBool>,
+}
+
+/// Outcome of the synchronous RDP attempt claim/registration step.
+enum RdpConnectBegin {
+    Ready {
+        session_id: String,
+        is_reconnect: bool,
+        generation: u64,
+        cancel_token: Arc<AtomicBool>,
+    },
+    Existing(SessionInfo),
+    Rejected(SessionInfo),
+}
+
+impl Drop for PendingRdpConnectGuard {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.write() {
+            if pending
+                .get(&self.host_id)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.token, &self.token))
+            {
+                pending.remove(&self.host_id);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionManager {
     sessions: Arc<std::sync::RwLock<HashMap<String, TerminalSessionState>>>,
     session_cancel_tokens: Arc<std::sync::RwLock<HashMap<String, Arc<AtomicBool>>>>,
     session_generations: Arc<std::sync::RwLock<HashMap<String, u64>>>,
     pty_actors: Arc<std::sync::RwLock<HashMap<String, PtySessionHandle>>>,
+    serial_actors:
+        Arc<std::sync::RwLock<HashMap<String, crate::session::serial::SerialSessionHandle>>>,
+    til_actors: Arc<std::sync::RwLock<HashMap<String, crate::session::til::TilSessionHandle>>>,
+    rdp_actors: Arc<std::sync::RwLock<HashMap<String, crate::session::rdp::RdpSessionHandle>>>,
+    /// Cancellation tokens for RDP handshakes that have no session record yet.
+    pending_rdp_connects: Arc<std::sync::RwLock<HashMap<String, PendingRdpConnect>>>,
+    /// Highest frontend connect sequence cancelled per host.
+    ///
+    /// A cancellation can arrive before the native task has registered its
+    /// pending token, or after it was removed but before publication. Recording
+    /// the sequence lets a connect that has not started yet observe the close.
+    rdp_connect_cancellations: Arc<std::sync::RwLock<HashMap<String, u64>>>,
+    /// Highest connect sequence seen per host.
+    ///
+    /// A late request must be rejected before it can replace a newer pending
+    /// token, advance the generation, or return a session it did not create.
+    rdp_connect_attempts: Arc<std::sync::RwLock<HashMap<String, u64>>>,
+    rdp_certificates: crate::session::rdp_cert::RdpCertificateStore,
     event_sink: Arc<std::sync::RwLock<Arc<dyn TerminalEventSink>>>,
     transport: Arc<SshTransportHandler>,
     known_hosts: KnownHostsStore,
@@ -144,6 +205,13 @@ impl Default for SessionManager {
             session_cancel_tokens: Arc::new(std::sync::RwLock::new(HashMap::new())),
             session_generations: Arc::new(std::sync::RwLock::new(HashMap::new())),
             pty_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            serial_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            til_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            rdp_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            pending_rdp_connects: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            rdp_connect_cancellations: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            rdp_connect_attempts: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            rdp_certificates: crate::session::rdp_cert::RdpCertificateStore::new(None),
             event_sink: Arc::new(std::sync::RwLock::new(Arc::new(InMemoryEventSink::new()))),
             transport,
             known_hosts,
@@ -188,6 +256,13 @@ impl SessionManager {
             session_cancel_tokens: Arc::new(std::sync::RwLock::new(HashMap::new())),
             session_generations: Arc::new(std::sync::RwLock::new(HashMap::new())),
             pty_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            serial_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            til_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            rdp_actors: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            pending_rdp_connects: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            rdp_connect_cancellations: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            rdp_connect_attempts: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            rdp_certificates: crate::session::rdp_cert::RdpCertificateStore::new(None),
             event_sink: Arc::new(std::sync::RwLock::new(Arc::new(InMemoryEventSink::new()))),
             transport,
             known_hosts,
@@ -228,6 +303,193 @@ impl SessionManager {
 
     pub fn known_hosts(&self) -> &KnownHostsStore {
         &self.known_hosts
+    }
+
+    pub fn rdp_certificates(&self) -> &crate::session::rdp_cert::RdpCertificateStore {
+        &self.rdp_certificates
+    }
+
+    /// Cancels the RDP handshake belonging to `attempt` (or any older one).
+    ///
+    /// The cancellation is recorded even when no pending token exists, so a
+    /// connect task that Tauri has not polled yet still observes the closed tab
+    /// before it dials. Returns true when a live pending handshake was marked.
+    pub fn cancel_pending_rdp_connect(&self, host_id: &str, attempt: u64) -> bool {
+        if let Ok(mut cancellations) = self.rdp_connect_cancellations.write() {
+            let entry = cancellations.entry(host_id.to_string()).or_insert(0);
+            *entry = (*entry).max(attempt);
+        } else {
+            return false;
+        }
+
+        let pending = match self.pending_rdp_connects.read() {
+            Ok(pending) => pending,
+            Err(_) => return false,
+        };
+        match pending.get(host_id) {
+            Some(entry) if entry.attempt <= attempt => {
+                entry.token.store(true, Ordering::SeqCst);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// True when the host's connect sequence was cancelled at or after `attempt`.
+    fn rdp_connect_cancelled(&self, host_id: &str, attempt: u64) -> bool {
+        self.rdp_connect_cancellations
+            .read()
+            .map(|cancellations| {
+                cancellations
+                    .get(host_id)
+                    .is_some_and(|cancelled_through| attempt <= *cancelled_through)
+            })
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_rdp_connect_registered(&self, host_id: &str) -> bool {
+        self.pending_rdp_connects
+            .read()
+            .map(|pending| pending.contains_key(host_id))
+            .unwrap_or(false)
+    }
+
+    fn rdp_attempt_superseded(&self, host_id: &str, attempt: u64) -> bool {
+        self.rdp_connect_attempts
+            .read()
+            .map(|attempts| {
+                attempts
+                    .get(host_id)
+                    .is_some_and(|current| attempt < *current)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Rejection result for a request that lost its host to a newer attempt.
+    fn stale_rdp_connect_info(
+        &self,
+        host: &HostProfile,
+        message: &str,
+        now_utc: i64,
+    ) -> SessionInfo {
+        let (session_id, generation) = match self.sessions.read() {
+            Ok(sessions) => sessions
+                .values()
+                .find(|session| session.info.host_id == host.id)
+                .map(|session| (session.info.session_id.clone(), session.info.generation))
+                .unwrap_or_else(|| (String::new(), 0)),
+            Err(_) => (String::new(), 0),
+        };
+        SessionInfo {
+            session_id,
+            host_id: host.id.clone(),
+            host_name: host.name.clone(),
+            status: SessionStatus::Disconnected,
+            connected_at_utc: None,
+            last_activity_utc: now_utc,
+            error_message: Some(message.to_string()),
+            is_demo: false,
+            pending_host_key_challenge: None,
+            generation,
+        }
+    }
+
+    /// Claims the host for `attempt` and performs all synchronous registration.
+    ///
+    /// Keeping this in a synchronous function means no lock guard is alive
+    /// across an await in the caller. The newest-attempt check and the token
+    /// registrations share one write lock, so an older request cannot pass the
+    /// check, be overtaken, and then overwrite the newer pending token.
+    fn begin_rdp_connect(&self, host: &HostProfile, attempt: u64, now_utc: i64) -> RdpConnectBegin {
+        if self.rdp_connect_cancelled(&host.id, attempt) {
+            return RdpConnectBegin::Rejected(self.stale_rdp_connect_info(
+                host,
+                "RDP 连接已取消",
+                now_utc,
+            ));
+        }
+
+        let mut latest_attempts = self
+            .rdp_connect_attempts
+            .write()
+            .expect("lock RDP connect attempts");
+        if latest_attempts
+            .get(&host.id)
+            .is_some_and(|current| attempt < *current)
+        {
+            drop(latest_attempts);
+            return RdpConnectBegin::Rejected(self.stale_rdp_connect_info(
+                host,
+                "RDP 连接尝试已过期",
+                now_utc,
+            ));
+        }
+        latest_attempts.insert(host.id.clone(), attempt);
+
+        let (session_id, is_reconnect) = {
+            let mut sessions = self.sessions.write().expect("lock sessions");
+            if let Some(existing) = sessions.values_mut().find(|s| s.info.host_id == host.id) {
+                if existing.info.status == SessionStatus::Connected {
+                    existing.info.last_activity_utc = now_utc;
+                    return RdpConnectBegin::Existing(existing.info.clone());
+                }
+                (existing.info.session_id.clone(), true)
+            } else {
+                (format!("sess-{}", uuid::Uuid::new_v4()), false)
+            }
+        };
+
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        let generation = {
+            let mut gens = self.session_generations.write().expect("lock generations");
+            let next_gen = gens.get(&session_id).copied().unwrap_or(0) + 1;
+            gens.insert(session_id.clone(), next_gen);
+            next_gen
+        };
+
+        {
+            let mut tokens = self
+                .session_cancel_tokens
+                .write()
+                .expect("lock cancel tokens");
+            if let Some(old_token) = tokens.insert(session_id.clone(), cancel_token.clone()) {
+                old_token.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // A first handshake has no session record the UI could close yet. The
+        // host-scoped token lets a closed tab cancel it before it publishes.
+        {
+            let mut pending = self
+                .pending_rdp_connects
+                .write()
+                .expect("lock pending RDP connects");
+            if let Some(old) = pending.insert(
+                host.id.clone(),
+                PendingRdpConnect {
+                    token: cancel_token.clone(),
+                    attempt,
+                },
+            ) {
+                old.token.store(true, Ordering::SeqCst);
+            }
+        }
+
+        RdpConnectBegin::Ready {
+            session_id,
+            is_reconnect,
+            generation,
+            cancel_token,
+        }
+    }
+
+    /// Attaches the durable RDP certificate pin store.
+    ///
+    /// Constructors keep an in-memory store so tests and headless callers need no
+    /// filesystem; the application state installs the persistent one here.
+    pub fn set_rdp_certificates(&mut self, store: crate::session::rdp_cert::RdpCertificateStore) {
+        self.rdp_certificates = store;
     }
 
     pub fn sftp(&self) -> Arc<SftpManager> {
@@ -1112,6 +1374,22 @@ impl SessionManager {
         jump: Option<&HostProfile>,
         now_utc: i64,
     ) -> (SessionInfo, bool) {
+        match jump {
+            Some(jump) => {
+                self.connect_host_detailed_chain(host, std::slice::from_ref(jump), now_utc)
+                    .await
+            }
+            None => self.connect_host_detailed_chain(host, &[], now_utc).await,
+        }
+    }
+
+    /// Connects to a host through a chain of SSH jump hosts, nearest hop first.
+    pub async fn connect_host_detailed_chain(
+        &self,
+        host: &HostProfile,
+        chain: &[HostProfile],
+        now_utc: i64,
+    ) -> (SessionInfo, bool) {
         let (session_id, is_reconnect) = {
             let mut sessions = self.sessions.write().expect("lock sessions");
             if let Some(existing) = sessions.values_mut().find(|s| s.info.host_id == host.id) {
@@ -1153,7 +1431,7 @@ impl SessionManager {
         // Real SSH connection or demo connection executed without holding session manager lock
         let outcome = self
             .transport
-            .connect_with_jump(host, jump, &session_id, &cancel_token, now_utc)
+            .connect_with_chain(host, chain, &session_id, &cancel_token, now_utc)
             .await;
 
         // Check if this generation is still current before mutating state
@@ -1517,6 +1795,1021 @@ impl SessionManager {
         info
     }
 
+    /// Connects a serial host by opening its configured device.
+    ///
+    /// Serial has no network handshake: a successful native open *is* the
+    /// connection. Session id, generation, cancellation, and lifecycle events
+    /// follow the same bookkeeping as SSH sessions so the terminal UI can treat
+    /// them identically.
+    pub async fn connect_serial_host_detailed(
+        &self,
+        host: &HostProfile,
+        baud_rate: u32,
+        now_utc: i64,
+    ) -> (SessionInfo, bool) {
+        let (session_id, is_reconnect) = {
+            let mut sessions = self.sessions.write().expect("lock sessions");
+            if let Some(existing) = sessions.values_mut().find(|s| s.info.host_id == host.id) {
+                if existing.info.status == SessionStatus::Connected {
+                    existing.info.last_activity_utc = now_utc;
+                    return (existing.info.clone(), false);
+                }
+                (existing.info.session_id.clone(), true)
+            } else {
+                (format!("sess-{}", uuid::Uuid::new_v4()), false)
+            }
+        };
+
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        let generation = {
+            let mut gens = self.session_generations.write().expect("lock generations");
+            let next_gen = gens.get(&session_id).copied().unwrap_or(0) + 1;
+            gens.insert(session_id.clone(), next_gen);
+            next_gen
+        };
+
+        {
+            let mut tokens = self
+                .session_cancel_tokens
+                .write()
+                .expect("lock cancel tokens");
+            if let Some(old_token) = tokens.insert(session_id.clone(), cancel_token.clone()) {
+                old_token.store(true, Ordering::SeqCst);
+            }
+        }
+
+        self.invalidate_prior_challenges(&host.id, &session_id);
+
+        let sink = self.event_sink();
+        let manager = self.clone();
+        let actor_result = crate::session::serial::open_serial_session(
+            crate::session::serial::SerialSessionConfig {
+                session_id: session_id.clone(),
+                generation,
+                device: host.host.clone(),
+                baud_rate,
+                cancel_token,
+                sink: sink.clone(),
+                ring: self.pty_output.clone(),
+            },
+            move |sid, gen, reason| manager.handle_serial_actor_closed(sid, gen, reason),
+        );
+
+        let initial_lines = vec![
+            TerminalLine {
+                line_type: TerminalLineType::System,
+                content: format!(
+                    "已打开串口 {} @ {} baud (8N1, 无流控)",
+                    host.host, baud_rate
+                ),
+                timestamp_utc: now_utc,
+            },
+            TerminalLine {
+                line_type: TerminalLineType::System,
+                content: format!("主机: {} · 协议: Serial", host.name),
+                timestamp_utc: now_utc,
+            },
+        ];
+
+        match actor_result {
+            Ok(actor) => {
+                self.serial_actors
+                    .write()
+                    .expect("lock serial_actors")
+                    .insert(session_id.clone(), actor);
+
+                let info = SessionInfo {
+                    session_id: session_id.clone(),
+                    host_id: host.id.clone(),
+                    host_name: host.name.clone(),
+                    status: SessionStatus::Connected,
+                    connected_at_utc: Some(now_utc),
+                    last_activity_utc: now_utc,
+                    error_message: None,
+                    is_demo: false,
+                    pending_host_key_challenge: None,
+                    generation,
+                };
+
+                {
+                    let mut sessions = self.sessions.write().expect("lock sessions");
+                    if is_reconnect {
+                        if let Some(session) = sessions.get_mut(&session_id) {
+                            session.info = info.clone();
+                            session.lines.extend(initial_lines);
+                            if session.lines.len() > MAX_TERMINAL_BUFFER_LINES {
+                                let drain_count = session.lines.len() - MAX_TERMINAL_BUFFER_LINES;
+                                session.lines.drain(0..drain_count);
+                            }
+                        }
+                    } else {
+                        sessions.insert(
+                            session_id.clone(),
+                            TerminalSessionState {
+                                info: info.clone(),
+                                lines: initial_lines,
+                                host_name: host.name.clone(),
+                                username: host.username.clone(),
+                                cols: 80,
+                                rows: 24,
+                            },
+                        );
+                    }
+                }
+
+                let _ = sink.emit_state(&TerminalStateEvent {
+                    session_id,
+                    generation,
+                    sequence: 0,
+                    state: TerminalLifecycleState::Connected,
+                    exit_status: None,
+                    error_message: None,
+                    timestamp_utc: now_utc,
+                });
+
+                (info, true)
+            }
+            Err(error) => {
+                let message = crate::security::redaction::sanitize_error_message(&error);
+                let info = SessionInfo {
+                    session_id: session_id.clone(),
+                    host_id: host.id.clone(),
+                    host_name: host.name.clone(),
+                    status: SessionStatus::Error,
+                    connected_at_utc: None,
+                    last_activity_utc: now_utc,
+                    error_message: Some(message.clone()),
+                    is_demo: false,
+                    pending_host_key_challenge: None,
+                    generation,
+                };
+
+                {
+                    let mut sessions = self.sessions.write().expect("lock sessions");
+                    let lines = vec![TerminalLine {
+                        line_type: TerminalLineType::Error,
+                        content: message.clone(),
+                        timestamp_utc: now_utc,
+                    }];
+                    if let Some(session) = sessions.get_mut(&session_id) {
+                        session.info = info.clone();
+                        session.lines.extend(lines);
+                    } else {
+                        sessions.insert(
+                            session_id.clone(),
+                            TerminalSessionState {
+                                info: info.clone(),
+                                lines,
+                                host_name: host.name.clone(),
+                                username: host.username.clone(),
+                                cols: 80,
+                                rows: 24,
+                            },
+                        );
+                    }
+                }
+
+                let _ = sink.emit_state(&TerminalStateEvent {
+                    session_id,
+                    generation,
+                    sequence: 0,
+                    state: TerminalLifecycleState::Error,
+                    exit_status: None,
+                    error_message: Some(message),
+                    timestamp_utc: now_utc,
+                });
+
+                (info, false)
+            }
+        }
+    }
+
+    /// Connects an RDP host through a pinned TLS certificate and NLA.
+    ///
+    /// The returned session is only `Connected` after the TLS pin and CredSSP
+    /// completed. A first-use certificate produces an error session with a
+    /// pending fingerprint challenge, using the same explicit trust flow as SSH.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_rdp_host_detailed(
+        &self,
+        host: &HostProfile,
+        desktop_width: u16,
+        desktop_height: u16,
+        password: String,
+        frame_sink: Arc<dyn crate::session::rdp::RdpFrameSink>,
+        attempt: u64,
+        now_utc: i64,
+    ) -> (SessionInfo, bool) {
+        let (session_id, is_reconnect, generation, cancel_token) =
+            match self.begin_rdp_connect(host, attempt, now_utc) {
+                RdpConnectBegin::Existing(info) => return (info, false),
+                RdpConnectBegin::Rejected(info) => return (info, false),
+                RdpConnectBegin::Ready {
+                    session_id,
+                    is_reconnect,
+                    generation,
+                    cancel_token,
+                } => (session_id, is_reconnect, generation, cancel_token),
+            };
+        // Removes this attempt's host-scoped record on every return path,
+        // including cancellation before the handshake begins.
+        let _pending_guard = PendingRdpConnectGuard {
+            pending: self.pending_rdp_connects.clone(),
+            host_id: host.id.clone(),
+            token: cancel_token.clone(),
+        };
+
+        // The tab may have closed after the frontend sent this connect but
+        // before Tauri polled the command, or a newer request may have claimed
+        // the host while this task was being polled. Do not open a socket then.
+        let cancelled = self.rdp_connect_cancelled(&host.id, attempt);
+        let superseded = self.rdp_attempt_superseded(&host.id, attempt);
+        if cancelled || superseded {
+            cancel_token.store(true, Ordering::SeqCst);
+        }
+        if cancel_token.load(Ordering::SeqCst) {
+            let message = if cancelled {
+                "RDP 连接已取消"
+            } else {
+                "RDP 连接尝试已过期"
+            };
+            return (
+                SessionInfo {
+                    session_id,
+                    host_id: host.id.clone(),
+                    host_name: host.name.clone(),
+                    status: SessionStatus::Disconnected,
+                    connected_at_utc: None,
+                    last_activity_utc: now_utc,
+                    error_message: Some(message.to_string()),
+                    is_demo: false,
+                    pending_host_key_challenge: None,
+                    generation,
+                },
+                false,
+            );
+        }
+
+        self.invalidate_prior_challenges(&host.id, &session_id);
+
+        let event_sink = self.event_sink();
+        let manager = self.clone();
+        let closed_session_id = session_id.clone();
+        let on_closed: Arc<dyn Fn(Option<String>) + Send + Sync> = Arc::new(move |reason| {
+            manager.handle_rdp_actor_closed(&closed_session_id, generation, reason.as_deref());
+        });
+
+        let outcome =
+            crate::session::rdp::open_rdp_session(crate::session::rdp::RdpSessionConfig {
+                session_id: session_id.clone(),
+                generation,
+                host: host.host.clone(),
+                port: host.port,
+                username: host.username.clone(),
+                password,
+                desktop_width,
+                desktop_height,
+                cert_store: self.rdp_certificates.clone(),
+                frame_sink,
+                event_sink: event_sink.clone(),
+                on_closed,
+                cancel_token: cancel_token.clone(),
+            })
+            .await;
+
+        // A newer attempt (or an explicit disconnect/closed tab) owns the
+        // session ID now, or the pending handshake was cancelled.
+        let is_current = {
+            let gens = self.session_generations.read().expect("lock generations");
+            gens.get(&session_id).copied() == Some(generation)
+        };
+        let superseded = self.rdp_attempt_superseded(&host.id, attempt);
+        let cancelled =
+            cancel_token.load(Ordering::SeqCst) || self.rdp_connect_cancelled(&host.id, attempt);
+        if !is_current || cancelled || superseded {
+            if let Ok(handle) = outcome {
+                handle.close();
+            }
+            let message = if superseded {
+                "RDP 连接尝试已过期"
+            } else if cancelled {
+                "RDP 连接已取消"
+            } else {
+                "连接尝试已被更新的会话代次覆盖"
+            };
+            return (
+                SessionInfo {
+                    session_id,
+                    host_id: host.id.clone(),
+                    host_name: host.name.clone(),
+                    status: SessionStatus::Disconnected,
+                    connected_at_utc: None,
+                    last_activity_utc: now_utc,
+                    error_message: Some(message.to_string()),
+                    is_demo: false,
+                    pending_host_key_challenge: None,
+                    generation,
+                },
+                false,
+            );
+        }
+
+        let (status, error_message, initial_lines, pending_challenge, connected) = match outcome {
+            Ok(handle) => {
+                self.rdp_actors
+                    .write()
+                    .expect("lock rdp_actors")
+                    .insert(session_id.clone(), handle);
+                let lines = vec![
+                    TerminalLine {
+                        line_type: TerminalLineType::System,
+                        content: format!(
+                            "已连接 RDP 桌面 {}:{} ({}×{})",
+                            host.host, host.port, desktop_width, desktop_height
+                        ),
+                        timestamp_utc: now_utc,
+                    },
+                    TerminalLine {
+                        line_type: TerminalLineType::System,
+                        content: format!("主机: {} · 协议: RDP · NLA + 证书固定", host.name),
+                        timestamp_utc: now_utc,
+                    },
+                ];
+                (SessionStatus::Connected, None, lines, None, true)
+            }
+            Err(crate::session::rdp::RdpStartError::CertificateTrustRequired {
+                host: challenge_host,
+                port: challenge_port,
+                fingerprint,
+                ..
+            }) => {
+                let (lines, pending_summary, err_msg) = match self.create_host_key_challenge(
+                    &host.id,
+                    &challenge_host,
+                    challenge_port,
+                    &fingerprint,
+                    crate::session::rdp::RDP_CERTIFICATE_KEY_TYPE,
+                    &session_id,
+                    generation,
+                    now_utc,
+                ) {
+                    Ok(challenge) => {
+                        let summary = HostKeyChallengeSummary {
+                            challenge_id: challenge.challenge_id.clone(),
+                            host_id: host.id.clone(),
+                            host: challenge_host.clone(),
+                            port: challenge_port,
+                            fingerprint: fingerprint.clone(),
+                            key_type: crate::session::rdp::RDP_CERTIFICATE_KEY_TYPE.to_string(),
+                            expires_at_utc: challenge.expires_at_utc,
+                        };
+                        let msg = format!(
+                            "首次连接到该 RDP 桌面，需确认服务器证书指纹 [{}] (SHA-256)。确认前不会发送密码。",
+                            fingerprint
+                        );
+                        (
+                            vec![TerminalLine {
+                                line_type: TerminalLineType::Error,
+                                content: msg.clone(),
+                                timestamp_utc: now_utc,
+                            }],
+                            Some(summary),
+                            Some(msg),
+                        )
+                    }
+                    Err(_) => {
+                        let msg = "安全连接初始化失败：无法生成安全的证书信任凭据".to_string();
+                        (
+                            vec![TerminalLine {
+                                line_type: TerminalLineType::Error,
+                                content: msg.clone(),
+                                timestamp_utc: now_utc,
+                            }],
+                            None,
+                            Some(msg),
+                        )
+                    }
+                };
+                (SessionStatus::Error, err_msg, lines, pending_summary, false)
+            }
+            Err(crate::session::rdp::RdpStartError::CertificateChanged {
+                expected_fingerprint,
+                actual_fingerprint,
+                ..
+            }) => {
+                let msg = format!(
+                    "RDP 服务器证书已变更（固定 {}，实际 {}）。已拒绝连接；如确认服务器证书轮换，请在设置中删除旧固定项后重试。",
+                    expected_fingerprint, actual_fingerprint
+                );
+                (
+                    SessionStatus::Error,
+                    Some(msg.clone()),
+                    vec![TerminalLine {
+                        line_type: TerminalLineType::Error,
+                        content: msg,
+                        timestamp_utc: now_utc,
+                    }],
+                    None,
+                    false,
+                )
+            }
+            Err(crate::session::rdp::RdpStartError::Failed(error)) => {
+                let sanitized =
+                    crate::security::redaction::sanitize_error_message(&error.to_string());
+                (
+                    SessionStatus::Error,
+                    Some(sanitized.clone()),
+                    vec![TerminalLine {
+                        line_type: TerminalLineType::Error,
+                        content: format!("RDP 连接失败: {sanitized}"),
+                        timestamp_utc: now_utc,
+                    }],
+                    None,
+                    false,
+                )
+            }
+        };
+
+        // Close the publication gap: the tab can be closed after the handshake
+        // returns but before the session becomes visible. Re-check here so a
+        // late cancellation never leaves a connected actor behind.
+        let superseded = self.rdp_attempt_superseded(&host.id, attempt);
+        let cancelled =
+            cancel_token.load(Ordering::SeqCst) || self.rdp_connect_cancelled(&host.id, attempt);
+        if cancelled || superseded {
+            if connected {
+                if let Some(handle) = self
+                    .rdp_actors
+                    .write()
+                    .expect("lock rdp_actors")
+                    .remove(&session_id)
+                {
+                    handle.close();
+                }
+            }
+            let message = if cancelled {
+                "RDP 连接已取消"
+            } else {
+                "RDP 连接尝试已过期"
+            };
+            return (
+                SessionInfo {
+                    session_id,
+                    host_id: host.id.clone(),
+                    host_name: host.name.clone(),
+                    status: SessionStatus::Disconnected,
+                    connected_at_utc: None,
+                    last_activity_utc: now_utc,
+                    error_message: Some(message.to_string()),
+                    is_demo: false,
+                    pending_host_key_challenge: None,
+                    generation,
+                },
+                false,
+            );
+        }
+
+        let info = SessionInfo {
+            session_id: session_id.clone(),
+            host_id: host.id.clone(),
+            host_name: host.name.clone(),
+            status,
+            connected_at_utc: connected.then_some(now_utc),
+            last_activity_utc: now_utc,
+            error_message: error_message.clone(),
+            is_demo: false,
+            pending_host_key_challenge: pending_challenge,
+            generation,
+        };
+
+        {
+            let mut sessions = self.sessions.write().expect("lock sessions");
+            if is_reconnect {
+                if let Some(session) = sessions.get_mut(&session_id) {
+                    session.info = info.clone();
+                    session.lines.extend(initial_lines);
+                    if session.lines.len() > MAX_TERMINAL_BUFFER_LINES {
+                        let drain_count = session.lines.len() - MAX_TERMINAL_BUFFER_LINES;
+                        session.lines.drain(0..drain_count);
+                    }
+                }
+            } else {
+                sessions.insert(
+                    session_id.clone(),
+                    TerminalSessionState {
+                        info: info.clone(),
+                        lines: initial_lines,
+                        host_name: host.name.clone(),
+                        username: host.username.clone(),
+                        cols: 80,
+                        rows: 24,
+                    },
+                );
+            }
+        }
+
+        let _ = event_sink.emit_state(&TerminalStateEvent {
+            session_id,
+            generation,
+            sequence: 0,
+            state: if connected {
+                TerminalLifecycleState::Connected
+            } else {
+                TerminalLifecycleState::Error
+            },
+            exit_status: None,
+            error_message,
+            timestamp_utc: now_utc,
+        });
+
+        (info, connected)
+    }
+
+    /// Marks an RDP session closed after its session loop exits.
+    pub(crate) fn handle_rdp_actor_closed(
+        &self,
+        session_id: &str,
+        generation: u64,
+        error: Option<&str>,
+    ) {
+        let mut sessions = match self.sessions.write() {
+            Ok(sessions) => sessions,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut generations = match self.session_generations.write() {
+            Ok(generations) => generations,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        if generations.get(session_id).copied() != Some(generation) {
+            return;
+        }
+
+        let next_generation = generation + 1;
+        generations.insert(session_id.to_string(), next_generation);
+        if let Ok(mut actors) = self.rdp_actors.write() {
+            actors.remove(session_id);
+        }
+        if let Some(session) = sessions.get_mut(session_id) {
+            session.info.status = SessionStatus::Disconnected;
+            session.info.generation = next_generation;
+            if let Some(error) = error {
+                session.info.error_message = Some(error.to_string());
+                session.lines.push(TerminalLine {
+                    line_type: TerminalLineType::Error,
+                    content: error.to_string(),
+                    timestamp_utc: chrono::Utc::now().timestamp(),
+                });
+            }
+        }
+    }
+
+    /// Sends a batch of RDP input events to a live, generation-matched session.
+    pub fn send_rdp_input(
+        &self,
+        session_id: &str,
+        generation: u64,
+        events: Vec<crate::session::rdp::RdpInputEventDto>,
+        now_utc: i64,
+    ) -> Result<(), String> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        if events.len() > 64 {
+            return Err("RDP 输入事件批次过大".to_string());
+        }
+
+        {
+            let sessions = self
+                .sessions
+                .read()
+                .map_err(|_| "failed to acquire sessions lock".to_string())?;
+            let session = sessions
+                .get(session_id)
+                .ok_or_else(|| "未找到指定 RDP 会话".to_string())?;
+            if session.info.status != SessionStatus::Connected {
+                return Err("RDP 会话未处于已连接状态".to_string());
+            }
+            if session.info.generation != generation {
+                return Err("RDP 会话代次已失效".to_string());
+            }
+        }
+
+        let actors = self
+            .rdp_actors
+            .read()
+            .map_err(|_| "failed to acquire RDP actor lock".to_string())?;
+        let actor = actors
+            .get(session_id)
+            .ok_or_else(|| "RDP 会话已断开".to_string())?;
+        if actor.generation != generation {
+            return Err("RDP 会话代次已失效".to_string());
+        }
+        for event in events {
+            actor.send_input(event.into())?;
+        }
+        drop(actors);
+
+        if let Ok(mut sessions) = self.sessions.write() {
+            if let Some(session) = sessions.get_mut(session_id) {
+                session.info.last_activity_utc = now_utc;
+            }
+        }
+        Ok(())
+    }
+
+    /// Persists an RDP certificate pin after the native confirmation dialog.
+    pub fn revalidate_and_persist_rdp_challenge(
+        &self,
+        challenge_id: &str,
+        host_profile: &HostProfile,
+        now_utc: i64,
+    ) -> Result<(), String> {
+        if host_profile.protocol != crate::hosts::model::HostProtocol::Rdp {
+            return Err("该指纹挑战不属于 RDP 证书流程".to_string());
+        }
+
+        let mut challenges = self
+            .pending_host_key_challenges
+            .write()
+            .expect("lock challenges");
+        challenges.retain(|_, c| now_utc < c.expires_at_utc);
+
+        let challenge = challenges
+            .get_mut(challenge_id)
+            .ok_or_else(|| "未找到有效的指纹挑战或挑战已过期".to_string())?;
+
+        if challenge.state != HostKeyChallengeState::Prompting {
+            return Err("指纹挑战状态异常，无法完成信任持久化".to_string());
+        }
+        if challenge.key_type != crate::session::rdp::RDP_CERTIFICATE_KEY_TYPE {
+            return Err("该指纹挑战不是 RDP 证书挑战".to_string());
+        }
+
+        if host_profile.id != challenge.host_profile_id
+            || host_profile.host != challenge.host
+            || host_profile.port != challenge.port
+        {
+            challenge.state = HostKeyChallengeState::Rejected;
+            return Err("主机配置地址或端口发生变更，指纹信任挑战已失效".to_string());
+        }
+
+        let mut sessions = self.sessions.write().expect("lock sessions");
+        let gens = self.session_generations.read().expect("lock generations");
+
+        let current_gen = gens.get(&challenge.session_id).copied().unwrap_or(0);
+        if current_gen == 0 || current_gen != challenge.session_generation {
+            challenge.state = HostKeyChallengeState::Rejected;
+            return Err("会话代次已失效，指纹信任挑战已失效".to_string());
+        }
+
+        self.rdp_certificates
+            .trust(
+                &challenge.host,
+                challenge.port,
+                &challenge.fingerprint,
+                None,
+                None,
+                now_utc,
+            )
+            .inspect_err(|_| {
+                challenge.state = HostKeyChallengeState::Rejected;
+            })?;
+
+        challenge.state = HostKeyChallengeState::Accepted;
+        if let Some(session) = sessions.get_mut(&challenge.session_id) {
+            session.info.pending_host_key_challenge = None;
+        }
+
+        Ok(())
+    }
+
+    /// Connects a TIL host by spawning its allowlisted local shell in a PTY.
+    ///
+    /// Like Serial, a successful PTY/process spawn is the connection. The
+    /// session shares generation, cancellation, and event bookkeeping with SSH
+    /// and Serial sessions so the terminal UI is uniform.
+    pub async fn connect_til_host_detailed(
+        &self,
+        host: &HostProfile,
+        now_utc: i64,
+    ) -> (SessionInfo, bool) {
+        let (session_id, is_reconnect) = {
+            let mut sessions = self.sessions.write().expect("lock sessions");
+            if let Some(existing) = sessions.values_mut().find(|s| s.info.host_id == host.id) {
+                if existing.info.status == SessionStatus::Connected {
+                    existing.info.last_activity_utc = now_utc;
+                    return (existing.info.clone(), false);
+                }
+                (existing.info.session_id.clone(), true)
+            } else {
+                (format!("sess-{}", uuid::Uuid::new_v4()), false)
+            }
+        };
+
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        let generation = {
+            let mut gens = self.session_generations.write().expect("lock generations");
+            let next_gen = gens.get(&session_id).copied().unwrap_or(0) + 1;
+            gens.insert(session_id.clone(), next_gen);
+            next_gen
+        };
+
+        {
+            let mut tokens = self
+                .session_cancel_tokens
+                .write()
+                .expect("lock cancel tokens");
+            if let Some(old_token) = tokens.insert(session_id.clone(), cancel_token.clone()) {
+                old_token.store(true, Ordering::SeqCst);
+            }
+        }
+
+        self.invalidate_prior_challenges(&host.id, &session_id);
+
+        let sink = self.event_sink();
+        let manager = self.clone();
+        let actor_result = crate::session::til::open_til_session(
+            crate::session::til::TilSessionConfig {
+                session_id: session_id.clone(),
+                generation,
+                shell: host.host.clone(),
+                cancel_token,
+                sink: sink.clone(),
+                ring: self.pty_output.clone(),
+            },
+            move |sid, gen, reason| manager.handle_til_actor_closed(sid, gen, reason),
+        );
+
+        let initial_lines = vec![
+            TerminalLine {
+                line_type: TerminalLineType::System,
+                content: format!("已启动本地终端 ({})", host.host),
+                timestamp_utc: now_utc,
+            },
+            TerminalLine {
+                line_type: TerminalLineType::System,
+                content: "工作目录: 本地用户主目录 · 输入 exit 结束会话".to_string(),
+                timestamp_utc: now_utc,
+            },
+        ];
+
+        match actor_result {
+            Ok(actor) => {
+                self.til_actors
+                    .write()
+                    .expect("lock til_actors")
+                    .insert(session_id.clone(), actor);
+
+                // A shell can exit before publication completes. The actor
+                // callback advances the generation even if the session record
+                // was not inserted yet; do not emit a phantom Connected state.
+                let still_current = self
+                    .session_generations
+                    .read()
+                    .map(|generations| generations.get(&session_id).copied() == Some(generation))
+                    .unwrap_or(false);
+                if !still_current {
+                    if let Ok(mut actors) = self.til_actors.write() {
+                        actors.remove(&session_id);
+                    }
+                    let message = "本地终端在启动期间已退出".to_string();
+                    let error_info = SessionInfo {
+                        session_id: session_id.clone(),
+                        host_id: host.id.clone(),
+                        host_name: host.name.clone(),
+                        status: SessionStatus::Error,
+                        connected_at_utc: None,
+                        last_activity_utc: now_utc,
+                        error_message: Some(message.clone()),
+                        is_demo: false,
+                        pending_host_key_challenge: None,
+                        generation,
+                    };
+                    {
+                        let mut sessions = self.sessions.write().expect("lock sessions");
+                        let lines = vec![TerminalLine {
+                            line_type: TerminalLineType::Error,
+                            content: message.clone(),
+                            timestamp_utc: now_utc,
+                        }];
+                        if let Some(session) = sessions.get_mut(&session_id) {
+                            session.info = error_info.clone();
+                            session.lines.extend(lines);
+                        } else {
+                            sessions.insert(
+                                session_id.clone(),
+                                TerminalSessionState {
+                                    info: error_info.clone(),
+                                    lines,
+                                    host_name: host.name.clone(),
+                                    username: host.username.clone(),
+                                    cols: 80,
+                                    rows: 24,
+                                },
+                            );
+                        }
+                    }
+                    let _ = sink.emit_state(&TerminalStateEvent {
+                        session_id,
+                        generation,
+                        sequence: 0,
+                        state: TerminalLifecycleState::Error,
+                        exit_status: None,
+                        error_message: Some(message),
+                        timestamp_utc: now_utc,
+                    });
+                    return (error_info, false);
+                }
+
+                let info = SessionInfo {
+                    session_id: session_id.clone(),
+                    host_id: host.id.clone(),
+                    host_name: host.name.clone(),
+                    status: SessionStatus::Connected,
+                    connected_at_utc: Some(now_utc),
+                    last_activity_utc: now_utc,
+                    error_message: None,
+                    is_demo: false,
+                    pending_host_key_challenge: None,
+                    generation,
+                };
+
+                {
+                    let mut sessions = self.sessions.write().expect("lock sessions");
+                    if is_reconnect {
+                        if let Some(session) = sessions.get_mut(&session_id) {
+                            session.info = info.clone();
+                            session.lines.extend(initial_lines);
+                            if session.lines.len() > MAX_TERMINAL_BUFFER_LINES {
+                                let drain_count = session.lines.len() - MAX_TERMINAL_BUFFER_LINES;
+                                session.lines.drain(0..drain_count);
+                            }
+                        }
+                    } else {
+                        sessions.insert(
+                            session_id.clone(),
+                            TerminalSessionState {
+                                info: info.clone(),
+                                lines: initial_lines,
+                                host_name: host.name.clone(),
+                                username: host.username.clone(),
+                                cols: 80,
+                                rows: 24,
+                            },
+                        );
+                    }
+                }
+
+                let _ = sink.emit_state(&TerminalStateEvent {
+                    session_id,
+                    generation,
+                    sequence: 0,
+                    state: TerminalLifecycleState::Connected,
+                    exit_status: None,
+                    error_message: None,
+                    timestamp_utc: now_utc,
+                });
+
+                (info, true)
+            }
+            Err(error) => {
+                let message = crate::security::redaction::sanitize_error_message(&error);
+                let info = SessionInfo {
+                    session_id: session_id.clone(),
+                    host_id: host.id.clone(),
+                    host_name: host.name.clone(),
+                    status: SessionStatus::Error,
+                    connected_at_utc: None,
+                    last_activity_utc: now_utc,
+                    error_message: Some(message.clone()),
+                    is_demo: false,
+                    pending_host_key_challenge: None,
+                    generation,
+                };
+
+                {
+                    let mut sessions = self.sessions.write().expect("lock sessions");
+                    let lines = vec![TerminalLine {
+                        line_type: TerminalLineType::Error,
+                        content: message.clone(),
+                        timestamp_utc: now_utc,
+                    }];
+                    if let Some(session) = sessions.get_mut(&session_id) {
+                        session.info = info.clone();
+                        session.lines.extend(lines);
+                    } else {
+                        sessions.insert(
+                            session_id.clone(),
+                            TerminalSessionState {
+                                info: info.clone(),
+                                lines,
+                                host_name: host.name.clone(),
+                                username: host.username.clone(),
+                                cols: 80,
+                                rows: 24,
+                            },
+                        );
+                    }
+                }
+
+                let _ = sink.emit_state(&TerminalStateEvent {
+                    session_id,
+                    generation,
+                    sequence: 0,
+                    state: TerminalLifecycleState::Error,
+                    exit_status: None,
+                    error_message: Some(message),
+                    timestamp_utc: now_utc,
+                });
+
+                (info, false)
+            }
+        }
+    }
+
+    /// Marks a TIL session closed after its actor exits.
+    pub(crate) fn handle_til_actor_closed(
+        &self,
+        session_id: &str,
+        generation: u64,
+        error: Option<&str>,
+    ) {
+        let mut sessions = match self.sessions.write() {
+            Ok(sessions) => sessions,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut generations = match self.session_generations.write() {
+            Ok(generations) => generations,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        if generations.get(session_id).copied() != Some(generation) {
+            return;
+        }
+
+        let next_generation = generation + 1;
+        generations.insert(session_id.to_string(), next_generation);
+        if let Ok(mut actors) = self.til_actors.write() {
+            actors.remove(session_id);
+        }
+        if let Some(session) = sessions.get_mut(session_id) {
+            session.info.status = SessionStatus::Disconnected;
+            session.info.generation = next_generation;
+            if let Some(error) = error {
+                session.info.error_message = Some(error.to_string());
+                session.lines.push(TerminalLine {
+                    line_type: TerminalLineType::Error,
+                    content: error.to_string(),
+                    timestamp_utc: chrono::Utc::now().timestamp(),
+                });
+            }
+        }
+    }
+
+    /// Marks a serial session closed after its actor exits.
+    ///
+    /// The reader thread emits the terminal Error event before calling this;
+    /// here we advance the generation, drop the actor handle, and record the
+    /// failure so a later reconnect cannot inherit the dead generation.
+    pub(crate) fn handle_serial_actor_closed(
+        &self,
+        session_id: &str,
+        generation: u64,
+        error: Option<&str>,
+    ) {
+        let mut sessions = match self.sessions.write() {
+            Ok(sessions) => sessions,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut generations = match self.session_generations.write() {
+            Ok(generations) => generations,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        if generations.get(session_id).copied() != Some(generation) {
+            return;
+        }
+
+        let next_generation = generation + 1;
+        generations.insert(session_id.to_string(), next_generation);
+        if let Ok(mut actors) = self.serial_actors.write() {
+            actors.remove(session_id);
+        }
+        if let Some(session) = sessions.get_mut(session_id) {
+            session.info.status = SessionStatus::Disconnected;
+            session.info.generation = next_generation;
+            if let Some(error) = error {
+                session.info.error_message = Some(error.to_string());
+                session.lines.push(TerminalLine {
+                    line_type: TerminalLineType::Error,
+                    content: error.to_string(),
+                    timestamp_utc: chrono::Utc::now().timestamp(),
+                });
+            }
+        }
+    }
+
     pub async fn disconnect_session(&self, session_id: &str, now_utc: i64) -> Result<bool, String> {
         #[cfg(test)]
         self.test_hooks.on_disconnect_attempt.call();
@@ -1556,6 +2849,30 @@ impl SessionManager {
         };
         if let Some(actor) = actor_opt {
             let _ = actor.close();
+        }
+        let serial_actor = self
+            .serial_actors
+            .write()
+            .ok()
+            .and_then(|mut actors| actors.remove(session_id));
+        if let Some(actor) = serial_actor {
+            let _ = actor.close();
+        }
+        let til_actor = self
+            .til_actors
+            .write()
+            .ok()
+            .and_then(|mut actors| actors.remove(session_id));
+        if let Some(actor) = til_actor {
+            let _ = actor.close();
+        }
+        let rdp_actor = self
+            .rdp_actors
+            .write()
+            .ok()
+            .and_then(|mut actors| actors.remove(session_id));
+        if let Some(actor) = rdp_actor {
+            actor.close();
         }
 
         let _ = self.transport.disconnect_session(session_id).await;
@@ -1649,6 +2966,10 @@ impl SessionManager {
                 }
             }
             self.sftp.revoke_native_text_revisions(sid, gen);
+            // An SSH disconnect ends every forwarding rule bound to this
+            // generation, including idle listeners that would otherwise keep
+            // occupying a local port until another connection arrives.
+            self.port_forwards.stop_all_for_session(sid);
         }
     }
 
@@ -1724,6 +3045,30 @@ impl SessionManager {
         };
         if let Some(actor) = actor_opt {
             let _ = actor.close();
+        }
+        let serial_actor = self
+            .serial_actors
+            .write()
+            .ok()
+            .and_then(|mut actors| actors.remove(session_id));
+        if let Some(actor) = serial_actor {
+            let _ = actor.close();
+        }
+        let til_actor = self
+            .til_actors
+            .write()
+            .ok()
+            .and_then(|mut actors| actors.remove(session_id));
+        if let Some(actor) = til_actor {
+            let _ = actor.close();
+        }
+        let rdp_actor = self
+            .rdp_actors
+            .write()
+            .ok()
+            .and_then(|mut actors| actors.remove(session_id));
+        if let Some(actor) = rdp_actor {
+            actor.close();
         }
 
         Ok(self.connect_host(host, now_utc).await)
@@ -1984,6 +3329,14 @@ impl SessionManager {
     }
 
     pub fn resize_terminal(&self, session_id: &str, cols: u16, rows: u16) -> Result<(), String> {
+        if self
+            .rdp_actors
+            .read()
+            .map(|actors| actors.contains_key(session_id))
+            .unwrap_or(false)
+        {
+            return Err("RDP 会话不支持终端行列调整".to_string());
+        }
         if !(MIN_TERMINAL_COLS..=MAX_TERMINAL_COLS).contains(&cols)
             || !(MIN_TERMINAL_ROWS..=MAX_TERMINAL_ROWS).contains(&rows)
         {
@@ -2002,6 +3355,15 @@ impl SessionManager {
             session.rows = rows;
         }
 
+        let til_actor = self
+            .til_actors
+            .read()
+            .ok()
+            .and_then(|actors| actors.get(session_id).cloned());
+        if let Some(actor) = til_actor {
+            actor.resize(cols, rows)?;
+        }
+
         let actor_opt = {
             let actors = self.pty_actors.read().expect("lock pty_actors");
             actors.get(session_id).cloned()
@@ -2018,6 +3380,14 @@ impl SessionManager {
         raw_input: &str,
         now_utc: i64,
     ) -> Result<TerminalOutputChunk, String> {
+        if self
+            .rdp_actors
+            .read()
+            .map(|actors| actors.contains_key(session_id))
+            .unwrap_or(false)
+        {
+            return Err("RDP 会话不接受终端文本输入，请使用远程桌面输入".to_string());
+        }
         let is_demo = {
             let sessions = self.sessions.read().expect("lock sessions");
             let session = sessions
@@ -2025,6 +3395,44 @@ impl SessionManager {
                 .ok_or_else(|| "未找到指定会话".to_string())?;
             session.info.is_demo
         };
+
+        let til_actor = self
+            .til_actors
+            .read()
+            .ok()
+            .and_then(|actors| actors.get(session_id).cloned());
+        if let Some(actor) = til_actor {
+            actor.send_input(raw_input.as_bytes().to_vec())?;
+            if let Ok(mut sessions) = self.sessions.write() {
+                if let Some(session) = sessions.get_mut(session_id) {
+                    session.info.last_activity_utc = now_utc;
+                }
+            }
+            return Ok(TerminalOutputChunk {
+                session_id: session_id.to_string(),
+                lines: Vec::new(),
+                active_prompt: String::new(),
+            });
+        }
+
+        let serial_actor = self
+            .serial_actors
+            .read()
+            .ok()
+            .and_then(|actors| actors.get(session_id).cloned());
+        if let Some(actor) = serial_actor {
+            actor.send_input(raw_input.as_bytes().to_vec())?;
+            if let Ok(mut sessions) = self.sessions.write() {
+                if let Some(session) = sessions.get_mut(session_id) {
+                    session.info.last_activity_utc = now_utc;
+                }
+            }
+            return Ok(TerminalOutputChunk {
+                session_id: session_id.to_string(),
+                lines: Vec::new(),
+                active_prompt: String::new(),
+            });
+        }
 
         if !is_demo {
             // Production path: send raw bytes to dedicated SSH PTY actor
@@ -2251,6 +3659,22 @@ impl SessionManager {
         &self,
         mut rule: PortForwardRule,
     ) -> Result<PortForwardRule, String> {
+        let handle = self.resolve_forward_handle(&mut rule).await;
+        self.port_forwards.start_forward(rule, handle).await
+    }
+
+    pub(crate) async fn prepare_transient_remote_forward(
+        &self,
+        mut rule: PortForwardRule,
+    ) -> Result<PendingRemoteForward<'_>, String> {
+        let handle = self.resolve_forward_handle(&mut rule).await;
+        self.port_forwards.prepare_remote_forward(rule, handle)
+    }
+
+    async fn resolve_forward_handle(
+        &self,
+        rule: &mut PortForwardRule,
+    ) -> Option<Arc<SshSessionHandle>> {
         let generation = self.get_session_generation(&rule.session_id);
         if generation != 0 {
             // Bind to the authoritative generation, so a reconnect supersedes it.
@@ -2263,7 +3687,15 @@ impl SessionManager {
             self.get_ssh_handle(&rule.session_id).await
         };
 
-        self.port_forwards.start_forward(rule, handle).await
+        // Remote forwarding has no offline form; bind the live handle's
+        // authoritative generation when the caller did not supply one.
+        if rule.forward_type == PortForwardType::Remote && rule.session_generation == 0 {
+            if let Some(handle) = &handle {
+                rule.session_generation = handle.generation;
+            }
+        }
+
+        handle
     }
 
     /// Synchronously starts a port forward rule for a verified active SSH session.
@@ -2279,6 +3711,53 @@ impl SessionManager {
         expected_endpoint: &str,
         expected_generation: u64,
     ) -> Result<PortForwardRule, String> {
+        Self::validate_verified_forward_handle(
+            &rule,
+            &handle,
+            expected_host_id,
+            expected_endpoint,
+            expected_generation,
+        )?;
+
+        let session_id = rule.session_id.clone();
+        let outcome = self.with_active_session(
+            &session_id,
+            expected_host_id,
+            expected_generation,
+            |session_info| {
+                if session_info.is_demo {
+                    return Err("演示会话不支持端口转发".to_string());
+                }
+                if handle.cancel_token.load(Ordering::SeqCst)
+                    || handle.disconnected.load(Ordering::SeqCst)
+                {
+                    return Err("SSH 会话已断开或已取消".to_string());
+                }
+
+                rule.session_id = session_info.session_id.clone();
+                rule.session_generation = session_info.generation;
+
+                self.port_forwards.start_forward_sync(rule, Some(handle))
+            },
+        );
+
+        match outcome {
+            Some(res) => res,
+            None => Err(format!(
+                "当前会话不匹配或未处于已连接状态 (session_id: {}, host_id: {}, generation: {})",
+                session_id, expected_host_id, expected_generation
+            )),
+        }
+    }
+
+    /// Shared fail-closed identity checks for a pre-resolved SSH handle.
+    fn validate_verified_forward_handle(
+        rule: &PortForwardRule,
+        handle: &SshSessionHandle,
+        expected_host_id: &str,
+        expected_endpoint: &str,
+        expected_generation: u64,
+    ) -> Result<(), String> {
         if rule.session_id.is_empty()
             || expected_host_id.is_empty()
             || expected_endpoint.is_empty()
@@ -2320,8 +3799,29 @@ impl SessionManager {
             return Err("SSH 会话已断开或已取消".to_string());
         }
 
+        Ok(())
+    }
+
+    /// Reserves a remote (R) forward under the active session's read lock.
+    pub(crate) fn prepare_remote_forward_for_verified_host(
+        &self,
+        mut rule: PortForwardRule,
+        handle: Arc<SshSessionHandle>,
+        expected_host_id: &str,
+        expected_endpoint: &str,
+        expected_generation: u64,
+    ) -> Result<PendingRemoteForward<'_>, String> {
+        Self::validate_verified_forward_handle(
+            &rule,
+            &handle,
+            expected_host_id,
+            expected_endpoint,
+            expected_generation,
+        )?;
+
         let session_id = rule.session_id.clone();
-        let outcome = self.with_active_session(
+        rule.session_generation = expected_generation;
+        self.with_active_session(
             &session_id,
             expected_host_id,
             expected_generation,
@@ -2329,26 +3829,16 @@ impl SessionManager {
                 if session_info.is_demo {
                     return Err("演示会话不支持端口转发".to_string());
                 }
-                if handle.cancel_token.load(Ordering::SeqCst)
-                    || handle.disconnected.load(Ordering::SeqCst)
-                {
-                    return Err("SSH 会话已断开或已取消".to_string());
-                }
-
-                rule.session_id = session_info.session_id.clone();
-                rule.session_generation = session_info.generation;
-
-                self.port_forwards.start_forward_sync(rule, Some(handle))
+                self.port_forwards
+                    .prepare_remote_forward(rule, Some(handle))
             },
-        );
-
-        match outcome {
-            Some(res) => res,
-            None => Err(format!(
+        )
+        .unwrap_or_else(|| {
+            Err(format!(
                 "当前会话不匹配或未处于已连接状态 (session_id: {}, host_id: {}, generation: {})",
                 session_id, expected_host_id, expected_generation
-            )),
-        }
+            ))
+        })
     }
 
     pub fn pause_port_forward(&self, rule_id: &str) -> Result<bool, String> {
@@ -2397,6 +3887,562 @@ mod tests {
         assert_eq!(sessions[0].status, SessionStatus::Connected);
     }
 
+    /// A serial connect with an invalid device must create an honest Error
+    /// session, never a phantom connected terminal.
+    #[tokio::test]
+    async fn test_serial_invalid_device_records_error_session() {
+        let manager = SessionManager::default();
+        let host = HostProfile {
+            id: "serial-invalid".to_string(),
+            name: "serial-invalid".to_string(),
+            host: "/etc/passwd".to_string(),
+            port: 0,
+            protocol: HostProtocol::Serial,
+            username: "ops".to_string(),
+            auth_method: AuthMethod::Password,
+            key_path: None,
+            group: "test".to_string(),
+            os: "Serial".to_string(),
+            notes: String::new(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 0,
+            serial_baud_rate: 115_200,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        let (info, is_new) = manager
+            .connect_serial_host_detailed(&host, 115_200, 1_700_000_000)
+            .await;
+
+        assert!(!is_new);
+        assert_eq!(info.status, SessionStatus::Error);
+        assert!(
+            info.error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("串口设备"),
+            "unexpected error: {:?}",
+            info.error_message
+        );
+        let sessions = manager.list_sessions();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].status, SessionStatus::Error);
+    }
+
+    /// An RDP first-use confirmation must pin the certificate in the RDP store,
+    /// not the SSH known-hosts store, and clear the pending challenge.
+    #[test]
+    fn test_rdp_certificate_challenge_pins_the_rdp_store() {
+        let manager = SessionManager::default();
+        let session_id = "sess-rdp-cert-test";
+        let now = 1_700_000_000;
+        let fingerprint = "ab".repeat(32);
+
+        {
+            let mut sessions = manager.sessions.write().unwrap();
+            sessions.insert(
+                session_id.to_string(),
+                TerminalSessionState {
+                    info: SessionInfo {
+                        session_id: session_id.to_string(),
+                        host_id: "rdp-cert-host".to_string(),
+                        host_name: "rdp-cert-host".to_string(),
+                        status: SessionStatus::Error,
+                        connected_at_utc: None,
+                        last_activity_utc: now,
+                        error_message: Some("trust required".to_string()),
+                        is_demo: false,
+                        pending_host_key_challenge: None,
+                        generation: 3,
+                    },
+                    lines: Vec::new(),
+                    host_name: "rdp-cert-host".to_string(),
+                    username: "alice".to_string(),
+                    cols: 80,
+                    rows: 24,
+                },
+            );
+            manager
+                .session_generations
+                .write()
+                .unwrap()
+                .insert(session_id.to_string(), 3);
+        }
+
+        let challenge = manager
+            .create_host_key_challenge(
+                "rdp-cert-host",
+                "127.0.0.1",
+                3389,
+                &fingerprint,
+                crate::session::rdp::RDP_CERTIFICATE_KEY_TYPE,
+                session_id,
+                3,
+                now,
+            )
+            .expect("create RDP certificate challenge");
+
+        let host = HostProfile {
+            id: "rdp-cert-host".to_string(),
+            name: "rdp-cert-host".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 3389,
+            protocol: HostProtocol::Rdp,
+            username: "alice".to_string(),
+            auth_method: AuthMethod::Password,
+            key_path: None,
+            group: "test".to_string(),
+            os: "Windows".to_string(),
+            notes: String::new(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 0,
+            serial_baud_rate: 0,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        manager
+            .mark_challenge_prompting(&challenge.challenge_id, now)
+            .expect("mark challenge prompting");
+        manager
+            .revalidate_and_persist_rdp_challenge(&challenge.challenge_id, &host, now)
+            .expect("persist RDP certificate pin");
+
+        let record = manager
+            .rdp_certificates()
+            .get("127.0.0.1", 3389)
+            .unwrap()
+            .expect("pinned RDP certificate");
+        assert_eq!(record.fingerprint_sha256, fingerprint);
+        assert!(
+            manager
+                .known_hosts()
+                .get_host_record("127.0.0.1", 3389)
+                .unwrap()
+                .is_none(),
+            "the RDP pin must not leak into the SSH known-hosts store"
+        );
+
+        let sessions = manager.list_sessions();
+        assert!(sessions[0].pending_host_key_challenge.is_none());
+
+        // A non-RDP host cannot consume an RDP certificate challenge.
+        let mut ssh_host = host.clone();
+        ssh_host.protocol = HostProtocol::Ssh;
+        assert!(manager
+            .revalidate_and_persist_rdp_challenge(&challenge.challenge_id, &ssh_host, now)
+            .is_err());
+    }
+
+    /// An SSH EOF must release forwarding listeners bound to that session, so
+    /// an idle local/SOCKS listener cannot keep occupying a port afterwards.
+    #[tokio::test]
+    async fn test_ssh_eof_stops_forward_rules() {
+        let manager = SessionManager::default();
+        let session_id = "sess-eof-forward";
+        let generation = 1;
+        let now = 1_700_000_000;
+
+        {
+            let mut sessions = manager.sessions.write().unwrap();
+            sessions.insert(
+                session_id.to_string(),
+                TerminalSessionState {
+                    info: SessionInfo {
+                        session_id: session_id.to_string(),
+                        host_id: "eof-host".to_string(),
+                        host_name: "eof-host".to_string(),
+                        status: SessionStatus::Connected,
+                        connected_at_utc: Some(now),
+                        last_activity_utc: now,
+                        error_message: None,
+                        is_demo: false,
+                        pending_host_key_challenge: None,
+                        generation,
+                    },
+                    lines: Vec::new(),
+                    host_name: "eof-host".to_string(),
+                    username: "ops".to_string(),
+                    cols: 80,
+                    rows: 24,
+                },
+            );
+            manager
+                .session_generations
+                .write()
+                .unwrap()
+                .insert(session_id.to_string(), generation);
+        }
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("find port");
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        manager
+            .start_port_forward(PortForwardRule {
+                id: String::new(),
+                forward_type: PortForwardType::Local,
+                local_port: port,
+                remote_target: "127.0.0.1:3000".to_string(),
+                description: "eof cleanup".to_string(),
+                status: crate::session::port_forward::ForwardStatus::Paused,
+                error_message: None,
+                session_id: session_id.to_string(),
+                session_generation: generation,
+                is_tunnel: false,
+                active_connections: 0,
+                total_connections: 0,
+                bytes_sent: 0,
+                bytes_received: 0,
+            })
+            .await
+            .expect("reserve local port");
+        assert_eq!(manager.list_port_forwards().len(), 1);
+
+        manager.handle_pty_eof_closure_with_reason(
+            session_id,
+            generation,
+            Some("keepalive_timeout"),
+        );
+
+        assert!(
+            manager.list_port_forwards().is_empty(),
+            "SSH EOF must remove the session's forwarding rules"
+        );
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            "the local listener must be released on SSH EOF"
+        );
+    }
+
+    /// Closing a tab during an RDP handshake must cancel the pending attempt
+    /// and must not publish a session when it finishes late.
+    #[tokio::test]
+    async fn test_cancel_pending_rdp_connect_during_handshake() {
+        struct NoopFrameSink;
+        impl crate::session::rdp::RdpFrameSink for NoopFrameSink {
+            fn send_frame(&self, _frame: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("stalled RDP listener");
+        let port = listener.local_addr().unwrap().port();
+        let manager = SessionManager::default();
+        let host = HostProfile {
+            id: "rdp-cancel-host".to_string(),
+            name: "rdp-cancel-host".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Rdp,
+            username: "alice".to_string(),
+            auth_method: AuthMethod::Password,
+            key_path: None,
+            group: "test".to_string(),
+            os: "Windows".to_string(),
+            notes: String::new(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 0,
+            serial_baud_rate: 0,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        let connect = {
+            let manager = manager.clone();
+            let host = host.clone();
+            tokio::spawn(async move {
+                manager
+                    .connect_rdp_host_detailed(
+                        &host,
+                        800,
+                        600,
+                        "synthetic-password".to_string(),
+                        Arc::new(NoopFrameSink),
+                        7,
+                        1_700_000_000,
+                    )
+                    .await
+            })
+        };
+
+        let mut registered = false;
+        for _ in 0..100 {
+            if manager.pending_rdp_connect_registered(&host.id) {
+                registered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(registered, "the pending handshake must be registered");
+        assert!(
+            manager.cancel_pending_rdp_connect(&host.id, 7),
+            "an in-flight handshake must be marked cancelled"
+        );
+
+        let (info, connected) = tokio::time::timeout(Duration::from_secs(3), connect)
+            .await
+            .expect("cancelled connect must return promptly")
+            .expect("connect task");
+        assert!(!connected);
+        assert_eq!(info.status, SessionStatus::Disconnected);
+        assert!(info
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("取消"));
+        assert!(
+            manager.list_sessions().is_empty(),
+            "a cancelled handshake must not publish a session"
+        );
+        drop(listener);
+    }
+
+    /// A tab closed after the frontend sent connect but before Tauri polled the
+    /// command must be observed before any socket is opened.
+    #[tokio::test]
+    async fn test_rdp_cancel_before_connect_task_starts_skips_dial() {
+        struct NoopFrameSink;
+        impl crate::session::rdp::RdpFrameSink for NoopFrameSink {
+            fn send_frame(&self, _frame: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("stalled RDP listener");
+        let port = listener.local_addr().unwrap().port();
+        let manager = SessionManager::default();
+        let host = HostProfile {
+            id: "rdp-pre-cancel-host".to_string(),
+            name: "rdp-pre-cancel-host".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            protocol: HostProtocol::Rdp,
+            username: "alice".to_string(),
+            auth_method: AuthMethod::Password,
+            key_path: None,
+            group: "test".to_string(),
+            os: "Windows".to_string(),
+            notes: String::new(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 0,
+            serial_baud_rate: 0,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        assert!(
+            !manager.cancel_pending_rdp_connect(&host.id, 11),
+            "no native task has registered a pending token yet"
+        );
+        let (info, connected) = tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.connect_rdp_host_detailed(
+                &host,
+                800,
+                600,
+                uuid::Uuid::new_v4().to_string(),
+                Arc::new(NoopFrameSink),
+                11,
+                1_700_000_000,
+            ),
+        )
+        .await
+        .expect("pre-cancelled connect must return promptly");
+        assert!(!connected);
+        assert_eq!(info.status, SessionStatus::Disconnected);
+        assert!(info
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("取消"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), listener.accept())
+                .await
+                .is_err(),
+            "a pre-cancelled attempt must not dial the host"
+        );
+        assert!(manager.list_sessions().is_empty());
+        drop(listener);
+    }
+
+    #[test]
+    fn test_rdp_cancel_only_covers_its_attempt_and_older() {
+        let manager = SessionManager::default();
+        assert!(!manager.cancel_pending_rdp_connect("rdp-attempt-host", 4));
+        assert!(manager.rdp_connect_cancelled("rdp-attempt-host", 3));
+        assert!(manager.rdp_connect_cancelled("rdp-attempt-host", 4));
+        assert!(
+            !manager.rdp_connect_cancelled("rdp-attempt-host", 5),
+            "a reconnect after the closed tab must be allowed to dial"
+        );
+    }
+
+    /// A late request must be rejected before it can touch a newer handshake or
+    /// return the newer connected session to the old frontend.
+    #[tokio::test]
+    async fn test_stale_rdp_request_does_not_touch_newer_connect() {
+        struct NoopFrameSink;
+        impl crate::session::rdp::RdpFrameSink for NoopFrameSink {
+            fn send_frame(&self, _frame: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let manager = SessionManager::default();
+        let host = HostProfile {
+            id: "rdp-stale-host".to_string(),
+            name: "rdp-stale-host".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            protocol: HostProtocol::Rdp,
+            username: "alice".to_string(),
+            auth_method: AuthMethod::Password,
+            key_path: None,
+            group: "test".to_string(),
+            os: "Windows".to_string(),
+            notes: String::new(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 0,
+            serial_baud_rate: 0,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+        let newer_token = Arc::new(AtomicBool::new(false));
+        manager
+            .pending_rdp_connects
+            .write()
+            .expect("lock pending")
+            .insert(
+                host.id.clone(),
+                PendingRdpConnect {
+                    token: newer_token.clone(),
+                    attempt: 9,
+                },
+            );
+        manager
+            .rdp_connect_attempts
+            .write()
+            .expect("lock attempts")
+            .insert(host.id.clone(), 9);
+        let live_info = SessionInfo {
+            session_id: "sess-newer-live".to_string(),
+            host_id: host.id.clone(),
+            host_name: host.name.clone(),
+            status: SessionStatus::Connected,
+            connected_at_utc: Some(1_700_000_000),
+            last_activity_utc: 1_700_000_000,
+            error_message: None,
+            is_demo: false,
+            pending_host_key_challenge: None,
+            generation: 9,
+        };
+        manager.sessions.write().expect("lock sessions").insert(
+            live_info.session_id.clone(),
+            TerminalSessionState {
+                info: live_info,
+                lines: Vec::new(),
+                host_name: host.name.clone(),
+                username: host.username.clone(),
+                cols: 80,
+                rows: 24,
+            },
+        );
+
+        let (info, connected) = manager
+            .connect_rdp_host_detailed(
+                &host,
+                800,
+                600,
+                uuid::Uuid::new_v4().to_string(),
+                Arc::new(NoopFrameSink),
+                8,
+                1_700_000_001,
+            )
+            .await;
+
+        assert!(!connected);
+        assert_eq!(info.status, SessionStatus::Disconnected);
+        assert!(
+            info.error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("过期"),
+            "a stale attempt must report that it lost the host"
+        );
+        assert!(
+            !newer_token.load(Ordering::SeqCst),
+            "the late request must not cancel the newer handshake"
+        );
+        assert!(
+            manager.pending_rdp_connect_registered(&host.id),
+            "the newer pending handshake must remain registered"
+        );
+        assert_eq!(
+            manager
+                .sessions
+                .read()
+                .expect("lock sessions")
+                .get("sess-newer-live")
+                .expect("newer session")
+                .info
+                .status,
+            SessionStatus::Connected,
+            "the newer live session must not be returned as disconnected or closed"
+        );
+    }
+
+    /// A TIL host with a non-allowlisted shell must fail before spawning.
+    #[tokio::test]
+    async fn test_til_invalid_shell_records_error_session() {
+        let manager = SessionManager::default();
+        let host = HostProfile {
+            id: "til-invalid".to_string(),
+            name: "til-invalid".to_string(),
+            host: "calc.exe".to_string(),
+            port: 0,
+            protocol: HostProtocol::Til,
+            username: String::new(),
+            auth_method: AuthMethod::Password,
+            key_path: None,
+            group: "test".to_string(),
+            os: String::new(),
+            notes: String::new(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 0,
+            serial_baud_rate: 115_200,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+
+        let (info, is_new) = manager
+            .connect_til_host_detailed(&host, 1_700_000_000)
+            .await;
+
+        assert!(!is_new);
+        assert_eq!(info.status, SessionStatus::Error);
+        assert!(
+            info.error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("TIL"),
+            "unexpected error: {:?}",
+            info.error_message
+        );
+        assert_eq!(manager.list_sessions().len(), 1);
+    }
+
     #[test]
     fn test_sanitize_terminal_output() {
         let malicious = "\x1b[31mRedText\x1b[0m\x1b[2J\x1b[HHello\x00World\nNew line\r";
@@ -2418,6 +4464,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "生产".to_string(),
             os: "Ubuntu".to_string(),
@@ -2454,6 +4501,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "测试".to_string(),
             os: "Linux".to_string(),
@@ -2528,6 +4576,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "opsuser".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Real".to_string(),
             os: "Linux".to_string(),
@@ -2645,6 +4694,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "user_a".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "G1".to_string(),
             os: "Linux".to_string(),
@@ -2664,6 +4714,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "user_b".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "G2".to_string(),
             os: "Linux".to_string(),
@@ -2751,6 +4802,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -3227,6 +5279,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "tester".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -3410,6 +5463,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -3429,6 +5483,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),
@@ -3661,6 +5716,7 @@ mod tests {
             protocol: HostProtocol::Ssh,
             username: "root".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "".to_string(),
             os: "Linux".to_string(),

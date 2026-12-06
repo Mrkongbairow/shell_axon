@@ -640,7 +640,7 @@ describe('uiRedesignConnectionForm - Phase 2 Focused Host Form', () => {
     }
   });
 
-  it('10. editing legacy unsupported protocol record while advanced remains closed renders visible protocol warning outside closed details', async () => {
+  it('10. editing an RDP record shows its certificate and password requirements outside advanced options', async () => {
     const legacyRdpHost: HostItem = {
       id: 'legacy-rdp-01',
       name: 'win-rdp-01',
@@ -674,14 +674,10 @@ describe('uiRedesignConnectionForm - Phase 2 Focused Host Form', () => {
       expect(advDetails).not.toBeNull();
       expect(advDetails.open).toBe(false);
 
-      // Visible protocol warning outside closed details
-      const protoWarning = target.querySelector('[data-testid="form-mode-protocol-warning"]');
-      expect(protoWarning).not.toBeNull();
-      expect(protoWarning?.textContent).toContain('RDP');
-      expect(protoWarning?.textContent).toContain('尚未接入');
-
-      // Assert warning node is outside a closed details ancestor
-      expect(protoWarning?.closest('details')).toBeNull();
+      const authNote = target.querySelector('[data-testid="rdp-auth-note"]');
+      expect(authNote?.textContent).toContain('证书 SHA-256 指纹');
+      expect(authNote?.closest('details')).toBeNull();
+      expect(target.textContent).not.toContain('尚未接入 RDP');
 
       // Original record values preserved without silent protocol rewrite
       const hostInput = target.querySelector('[data-testid="input-host-address"]') as HTMLInputElement;

@@ -19,6 +19,7 @@
     type TerminalPreferences,
   } from '../services/terminalPreferences';
   import RemoteLogPanel from './RemoteLogPanel.svelte';
+  import RdpViewer from './RdpViewer.svelte';
 
   interface Props {
     activeHost?: HostItem | null;
@@ -110,6 +111,7 @@
   let resizeObserver: ResizeObserver | null = null;
 
   const pendingChallenge = $derived(activeSession?.pendingHostKeyChallenge || null);
+  const isRdpHost = $derived(activeHost?.protocol === 'RDP');
 
   async function handleTrustChallenge(challengeId: string) {
     if (trustingHost) return;
@@ -946,13 +948,17 @@
         </div>
       {/if}
 
-      <!-- Real xterm.js Display Container (Active for real sessions) -->
-      <div
-        class="xterm-host-container"
-        class:hidden={activeHost?.isDemo === true}
-        bind:this={xtermContainerEl}
-        data-testid="xterm-screen-container"
-      ></div>
+      <!-- Real xterm.js Display Container (Active for real terminal sessions) -->
+      {#if isRdpHost}
+        <RdpViewer {activeHost} {activeSession} />
+      {:else}
+        <div
+          class="xterm-host-container"
+          class:hidden={activeHost?.isDemo === true}
+          bind:this={xtermContainerEl}
+          data-testid="xterm-screen-container"
+        ></div>
+      {/if}
 
       <!-- Demo Simulation Terminal View (Active only for demo hosts) -->
       {#if activeHost?.isDemo === true}
@@ -1015,7 +1021,11 @@
       {:else}
         <div class="command-input-dock terminal-hint-dock" data-testid="terminal-input-hint">
           <span class="terminal-hint">
-            请直接在上方终端中输入。填入终端只会把命令放到提示符处，需由你按 Enter 执行。
+            {#if isRdpHost}
+              远程桌面画布会捕获键盘与鼠标输入；点击画布获取输入焦点。
+            {:else}
+              请直接在上方终端中输入。填入终端只会把命令放到提示符处，需由你按 Enter 执行。
+            {/if}
           </span>
         </div>
       {/if}
@@ -1087,7 +1097,7 @@
     {/if}
 
     <!-- Right Pane: Real Remote Log Viewer (Strictly gated behind activeHost.isDemo !== true && isRemoteLogOpen) -->
-    {#if activeHost && activeHost.isDemo !== true && isRemoteLogOpen}
+    {#if activeHost && activeHost.isDemo !== true && !isRdpHost && isRemoteLogOpen}
       <div class="terminal-pane right-pane real-log-pane" data-testid="real-remote-log-viewer">
         <RemoteLogPanel
           {activeHost}
@@ -1099,27 +1109,29 @@
     {/if}
   </div>
 
-  <!-- Bottom AI Command Generation Prompt Bar -->
-  <form class="terminal-ai-bar" onsubmit={handleAiPromptSubmit}>
-    <div class="sparkle-icon">
-      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
-        <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z" />
-      </svg>
-    </div>
-    <input
-      type="text"
-      placeholder="描述操作需求 (如「启动上游应用服务」或「排查 502」)，AI 提出受控提议..."
-      bind:value={aiPromptText}
-      aria-label="AI 生成命令输入框"
-      data-testid="input-ai-terminal-prompt"
-    />
-    <button type="submit" class="send-btn" title="向 AI 提问" aria-label="生成命令">
-      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
-        <line x1="22" y1="2" x2="11" y2="13" />
-        <polygon points="22 2 15 22 11 13 2 9 22 2" />
-      </svg>
-    </button>
-  </form>
+  <!-- Bottom AI Command Generation Prompt Bar (terminal sessions only) -->
+  {#if !isRdpHost}
+    <form class="terminal-ai-bar" onsubmit={handleAiPromptSubmit}>
+      <div class="sparkle-icon">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z" />
+        </svg>
+      </div>
+      <input
+        type="text"
+        placeholder="描述操作需求 (如「启动上游应用服务」或「排查 502」)，AI 提出受控提议..."
+        bind:value={aiPromptText}
+        aria-label="AI 生成命令输入框"
+        data-testid="input-ai-terminal-prompt"
+      />
+      <button type="submit" class="send-btn" title="向 AI 提问" aria-label="生成命令">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+          <line x1="22" y1="2" x2="11" y2="13" />
+          <polygon points="22 2 15 22 11 13 2 9 22 2" />
+        </svg>
+      </button>
+    </form>
+  {/if}
 </div>
 
 <style>
