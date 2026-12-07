@@ -2,6 +2,12 @@
 
 Shellaxon is an AI-assisted remote operations desktop application built with Tauri 2, Rust, Svelte 5, and TypeScript.
 
+Shellaxon is still in trial use for now. It's meant for trying the built-in Demo workflow, or for supervised tests on an SSH host you can throw away — not for a production server you can't afford to lose.
+
+The AI can suggest what to run, but it can't run anything on its own. Anything real has to be confirmed by a person, one operation at a time, in the native review flow. Passwords and API keys stay in the native Rust layer and your OS credential store.
+
+Built with Tauri 2, Rust, Svelte 5, and TypeScript. Apache-2.0 licensed.
+
 ---
 
 ## Architecture & Security Invariants
