@@ -52,7 +52,7 @@ Tauri Native API Layer (`src-tauri/src/api.rs` + `src-tauri/src/api/`)
 
 ---
 
-## Current Implementation Status (2026-11-24)
+## Current Implementation Status (2026-12-16)
 
 | Area | Status | Notes |
 | --- | --- | --- |
