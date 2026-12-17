@@ -20,6 +20,7 @@
     onSelectTab?: (hostId: string) => void;
     onCloseTab?: (hostId: string) => void;
     onReconnectTab?: (hostId: string) => void;
+    reconnectBlock?: string | null;
     onNewTab?: () => void;
   }
 
@@ -32,12 +33,23 @@
     onSelectTab,
     onCloseTab,
     onReconnectTab,
+    reconnectBlock,
     onNewTab,
   }: Props = $props();
 
   const activeDisplay = $derived(
     activeHost ? getHostDisplayState(activeHost.id, sessions, lifecycles, pendingHosts, activeHost) : null
   );
+
+  const endpoint = $derived.by(() => {
+    if (!activeHost) return '';
+    const { protocol, host, port, username, serialBaudRate } = activeHost;
+    if (protocol === 'TIL') {
+      return host === 'local' || host === 'default' ? '本机 · 默认 Shell' : `本机 · ${host}`;
+    }
+    if (protocol === 'Serial') return `串口 · ${host} · ${serialBaudRate ?? 115200} 波特`;
+    return `${protocol} ${port} · ${username ? username + '@' : ''}${host}`;
+  });
 </script>
 
 <div class="host-tab-container">
@@ -115,10 +127,8 @@
 
   <div class="endpoint-status-wrap">
     {#if activeHost && activeDisplay}
-      <div class="endpoint-capsule" title={`${activeHost.protocol} ${activeHost.port} · ${activeHost.username}@${activeHost.host}`}>
-        <span class="endpoint-specs">
-          {activeHost.protocol} {activeHost.port} · {activeHost.username}@{activeHost.host}
-        </span>
+      <div class="endpoint-capsule" title={endpoint}>
+        <span class="endpoint-specs">{endpoint}</span>
         <span
           class="status-badge"
           class:badge-error={!activeDisplay.isBenign}
@@ -148,8 +158,8 @@
         type="button"
         class="sub-btn reconnect-btn"
         onclick={() => activeHost && onReconnectTab?.(activeHost.id)}
-        title={activeDisplay?.isIdle ? '连接会话' : '重新连接会话'}
-        disabled={!activeHost}
+        title={reconnectBlock ?? (activeDisplay?.isIdle ? '连接会话' : '重新连接会话')}
+        disabled={!activeHost || Boolean(reconnectBlock)}
         data-testid="btn-reconnect-session"
       >
         <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">

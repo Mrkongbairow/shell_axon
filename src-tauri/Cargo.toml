@@ -36,10 +36,49 @@ base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false }
+serialport = { version = "4.10", default-features = false }
+portable-pty = "0.9"
+# IronRDP 0.6/0.5 generation. The CredSSP stack pins pre-release crypto crates
+# that cannot coexist with russh's stable crypto versions; `picky` is pinned to
+# the matching release to keep both in one dependency graph.
+ironrdp-async = "0.6"
+ironrdp-connector = "0.6"
+ironrdp-graphics = "0.4"
+ironrdp-input = "0.3"
+ironrdp-pdu = "0.5"
+ironrdp-session = "0.5"
+ironrdp-tokio = "0.6"
+picky = "=7.0.0-rc.15"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+x509-cert = { version = "0.2", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+anyhow = "1"
+rcgen = "0.13"
+ironrdp-server = { version = "0.7.0", default-features = false }
 
 [features]
 default = []
 custom-protocol = ["tauri/custom-protocol"]
+
+# The CredSSP/NTLM stack performs key derivation and big-integer work on every
+# handshake. Optimize those dependencies even in dev/test builds; the
+# application crate keeps the normal debug profile.
+[profile.dev.package.sspi]
+opt-level = 3
+
+[profile.dev.package.picky]
+opt-level = 3
+
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+
+[profile.dev.package.des]
+opt-level = 3
+
+[profile.dev.package.md4]
+opt-level = 3
+
+[profile.dev.package.md-5]
+opt-level = 3

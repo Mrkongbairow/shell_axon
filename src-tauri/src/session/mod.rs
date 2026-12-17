@@ -8,12 +8,16 @@ pub mod output_ring;
 pub mod port_forward;
 pub(crate) mod port_forward_store;
 pub mod pty;
+pub mod rdp;
+pub mod rdp_cert;
+pub mod serial;
 pub mod sftp;
 pub(crate) mod sftp_atomic;
 pub(crate) mod sftp_atomic_runtime;
 pub(crate) mod sftp_text_revision;
 pub(crate) mod socks5;
 pub(crate) mod socks5_io;
+pub mod til;
 pub mod tools;
 pub mod transport;
 
@@ -34,7 +38,9 @@ pub use pty::{
     EVENT_TERMINAL_OUTPUT, EVENT_TERMINAL_STATE, MAX_TERMINAL_CHUNK_BYTES, MAX_TERMINAL_COLS,
     MAX_TERMINAL_ROWS, MIN_TERMINAL_COLS, MIN_TERMINAL_ROWS, PTY_COMMAND_QUEUE_LIMIT,
 };
+pub use serial::{SerialSessionHandle, SERIAL_INPUT_QUEUE_LIMIT, SERIAL_MAX_INPUT_BYTES};
 pub use sftp::{SftpEntry, SftpManager};
+pub use til::{TilSessionHandle, TIL_INPUT_QUEUE_LIMIT, TIL_MAX_INPUT_BYTES};
 pub use transport::{
     ConnectionAttemptOutcome, SshTransportHandler, TransportConfig, TransportError,
 };

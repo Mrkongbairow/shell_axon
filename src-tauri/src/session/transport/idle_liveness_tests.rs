@@ -319,6 +319,7 @@ where
             auth_reached: None,
             auth_pause: None,
             auth_delay: None,
+            forwarded_listeners: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let gate = Arc::new(AtomicBool::new(false));

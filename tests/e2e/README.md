@@ -53,13 +53,11 @@ report to `tests/e2e/reports/YYYY-MM-DD-HHMM.md` containing the date, the tested
 commit, the image, per-case results, raw output on failure, and the list of items
 that are deliberately **not** automated.
 
-The suite is gated so it never breaks a Docker-less `cargo test`, yet is never
-skipped by default:
-
-* fixture reachable -> the tests run (the default whenever the container is up);
-* fixture down, `SHELLAXON_E2E` unset -> the tests skip with a printed reason;
-* fixture down, `SHELLAXON_E2E=1` -> the tests run and fail loudly (the runner
-  sets this, so a fixture that failed to start is an error, not a silent pass).
+An ordinary `cargo test` reports the Docker cases as ignored and does not probe
+any fixture port. The runner sets `SHELLAXON_E2E=1` and passes `--ignored`.
+It uses `127.0.0.1` and an unprivileged port. A missing fixture fails the run.
+The main suite filters out the two phase-specific tests and runs each separately
+with its required phase and host key.
 
 The host-key-change scenario is a three-phase dance driven by the runner: pin the
 fingerprint, `down -v` to regenerate keys, then require the pinned fingerprint to

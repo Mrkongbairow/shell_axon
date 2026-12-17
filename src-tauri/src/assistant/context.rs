@@ -56,6 +56,12 @@ pub fn assemble_and_redact_context_with_log_path(
     }
 
     let mut full_body = String::new();
+    let mut snippet_redactions = 0;
+    let mut safe_excerpt = |filename: Option<&str>, text: &str| {
+        let filtered = redact_and_limit_context(filename, text, DEFAULT_MAX_TOTAL_BYTES, 500);
+        snippet_redactions += filtered.redaction_count;
+        truncate_lines(&filtered.clean_text, MAX_SNIPPET_LINES, MAX_SNIPPET_BYTES)
+    };
 
     let host_id_opt = req
         .host_id
@@ -77,7 +83,7 @@ pub fn assemble_and_redact_context_with_log_path(
     if req.include_terminal_buffer {
         if let Some(tb) = terminal_excerpt {
             full_body.push_str("【当前终端活动历史片断 (最新 50 行)】:\n");
-            let truncated_tb = truncate_lines(tb, MAX_SNIPPET_LINES, MAX_SNIPPET_BYTES);
+            let truncated_tb = safe_excerpt(None, tb);
             full_body.push_str(&truncated_tb);
             full_body.push_str("\n\n");
         }
@@ -91,7 +97,7 @@ pub fn assemble_and_redact_context_with_log_path(
                 None => "【系统错误日志流片断 (/var/log/nginx/error.log)】:\n".to_string(),
             };
             full_body.push_str(&label);
-            let truncated_log = truncate_lines(log, MAX_SNIPPET_LINES, MAX_SNIPPET_BYTES);
+            let truncated_log = safe_excerpt(log_path, log);
             full_body.push_str(&truncated_log);
             full_body.push_str("\n\n");
         }
@@ -100,7 +106,7 @@ pub fn assemble_and_redact_context_with_log_path(
     // 4. User-provided custom context snippets
     for snippet in &req.custom_context {
         full_body.push_str(&format!("【上下文: {}】:\n", snippet.title));
-        let truncated = truncate_lines(&snippet.content, MAX_SNIPPET_LINES, MAX_SNIPPET_BYTES);
+        let truncated = safe_excerpt(snippet.filename.as_deref(), &snippet.content);
         full_body.push_str(&truncated);
         full_body.push_str("\n\n");
     }
@@ -119,7 +125,7 @@ pub fn assemble_and_redact_context_with_log_path(
         included_logs: req.include_nginx_log || log_excerpt.is_some(),
         custom_snippet_count: req.custom_context.len(),
         total_clean_bytes: redaction_result.clean_byte_size,
-        redacted_secret_count: redaction_result.redaction_count,
+        redacted_secret_count: snippet_redactions + redaction_result.redaction_count,
     };
 
     Ok(AssembledContext {

@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, tick } from 'svelte';
+  import { dialogFocus } from '../services/dialogFocus';
   import {
-    readSftpEditorText, releaseSftpEditorRevision, prepareSftpWriteText,
+    readSftpEditorText, releaseSftpEditorRevision, prepareSftpWriteText, isTauriEnvironment,
     type SftpEditorDocument,
     validateSftpTextSaveResult,
   } from '../services/tauriClient';
@@ -34,22 +35,28 @@
   let pending = $state(false);
   let executing = $state(false);
   let refreshRequired = $state(false);
+  let ownerRevision = 0;
+  let ownerReadRequired = $state(false);
   let reconnectRequired = $state(false);
+  let readNotice = $state<string | null>(null);
   let notice = $state<string | null>(null);
   let showServerVersion = $state(false);
   let draftUsesCrlf = $state(false);
   let error = $state<string | null>(null);
   let confirmDiscard = $state(false);
+  let windowCloseRequested = $state(false);
+  let closeGuardFailed = $state(false);
   let destroyed = false;
   let request = 0;
   let panel: HTMLDivElement;
+  let draftField = $state<HTMLTextAreaElement>();
   const bytes = $derived(new TextEncoder().encode(draft).length);
   const changed = $derived(document !== null && draft !== document.content);
   const connectionChanged = $derived(Boolean(document && (sessionId !== document.sessionId
     || (currentGeneration !== undefined && currentGeneration !== document.generation))));
   const canReload = $derived(ownerActive && !pending && !loading && (!reconnectRequired || connectionChanged));
   const canSave = $derived(Boolean(document?.saveSupported && (document.isDemo || document.revisionToken)
-    && ownerActive && !connectionChanged && !refreshRequired && !reconnectRequired && !loading && !pending && onReview));
+    && ownerActive && !connectionChanged && !ownerReadRequired && !refreshRequired && !reconnectRequired && !loading && !pending && onReview));
   const unsupportedNewlines = $derived(Boolean(document?.content.replaceAll('\r\n', '').includes('\r'))
     || Boolean(document?.content.includes('\r\n') && document.content.replaceAll('\r\n', '').includes('\n')));
 
@@ -58,7 +65,12 @@
   }
 
   $effect(() => {
-    if (!ownerActive || connectionChanged) refreshRequired = true;
+    // The same session can be selected again before a read or preparation
+    // finishes. Returning to the tab must not make that old response current.
+    if (!ownerActive || connectionChanged) {
+      ownerRevision++;
+      ownerReadRequired = true;
+    }
   });
 
   async function load(preserveDraft = false) {
@@ -70,7 +82,9 @@
     const retainedDraft = draft;
     const keepDraft = preserveDraft && changed;
     const requestedSession = sessionId;
+    const readOwner = ownerRevision;
     const id = ++request;
+    if (preserveDraft) panel.focus();
     loading = true;
     error = null;
     try {
@@ -80,30 +94,94 @@
         release(doc);
         throw new Error('文件所属主机或目录已变化，请重新打开');
       }
-      if (!ownerActive || sessionId !== requestedSession || (currentGeneration !== undefined && doc.generation !== currentGeneration)) {
+      if (readOwner !== ownerRevision || !ownerActive || sessionId !== requestedSession ||
+          (currentGeneration !== undefined && doc.generation !== currentGeneration)) {
         release(doc);
-        throw new Error('文件所属会话已变化，草稿已保留；请重新连接后读取');
+        throw new Error('文件所属会话已变化，请重新读取。已有草稿会保留。');
       }
       release(oldDocument);
       document = doc;
       draft = keepDraft ? retainedDraft : doc.content;
       if (!keepDraft) draftUsesCrlf = doc.content.includes('\r\n') && !doc.content.replaceAll('\r\n', '').includes('\n');
       refreshRequired = false;
+      ownerReadRequired = false;
       reconnectRequired = false;
-      notice = keepDraft ? (oldDocument?.content !== doc.content
+      notice = null;
+      readNotice = keepDraft ? (oldDocument?.content !== doc.content
         ? '服务器文件已变化，草稿已保留。请对照服务器版本后再审查保存。'
         : '已重新读取服务器版本，草稿已保留。') : null;
       showServerVersion = keepDraft && oldDocument?.content !== doc.content;
     } catch (e) {
       if (!destroyed && id === request) error = e instanceof Error ? e.message : String(e);
     } finally {
-      if (!destroyed && id === request) loading = false;
+      if (!destroyed && id === request) {
+        loading = false;
+        if (preserveDraft) {
+          await tick();
+          if (!destroyed && id === request && panel.ownerDocument.activeElement === panel) {
+            draftField?.focus();
+          }
+        }
+      }
     }
   }
 
+  // Only a dirty editor owns the window close request. Consuming the gesture
+  // keeps the main window alive until the user explicitly discards or saves.
+  // A subsequent close then follows the normal native path, without granting
+  // the webview permission to destroy windows.
+  $effect(() => {
+    if (!changed) {
+      windowCloseRequested = false;
+      closeGuardFailed = false;
+      return;
+    }
+    function beforeUnload(event: BeforeUnloadEvent) {
+      event.preventDefault();
+      event.returnValue = true;
+    }
+    window.addEventListener('beforeunload', beforeUnload);
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    if (isTauriEnvironment()) {
+      void import('@tauri-apps/api/window').then(async ({ getCurrentWindow }) => {
+        if (disposed) return;
+        const release = await getCurrentWindow().onCloseRequested(event => {
+          event.preventDefault();
+          if (disposed || destroyed || !changed) return;
+          windowCloseRequested = true;
+          if (!pending && !loading) confirmDiscard = true;
+        });
+        if (disposed) await release();
+        else unlisten = release;
+      }).catch(() => {
+        if (!disposed) closeGuardFailed = true;
+      });
+    }
+    return () => {
+      disposed = true;
+      window.removeEventListener('beforeunload', beforeUnload);
+      if (unlisten) void Promise.resolve().then(unlisten).catch(() => {
+        console.warn('未能解除文本草稿的关闭保护');
+      });
+    };
+  });
+
   function close() {
-    if (changed && !confirmDiscard) { confirmDiscard = true; return; }
+    // Repeating a close gesture is never consent to discard unsaved edits.
+    if (pending) return;
+    if (changed) { confirmDiscard = true; return; }
     onClose();
+  }
+
+  function focusResume(button: HTMLButtonElement) {
+    button.focus();
+  }
+
+  function continueEditing() {
+    confirmDiscard = false;
+    windowCloseRequested = false;
+    (draftField ?? panel).focus({ preventScroll: true });
   }
 
   async function save() {
@@ -113,16 +191,21 @@
       return;
     }
     const id = request;
+    const reviewOwner = ownerRevision;
     const originDocument = document;
     const content = draft;
     let outcomeHandled = false;
+    panel.focus();
     pending = true;
     error = null;
+    readNotice = null;
     try {
       const proposal = await prepareSftpWriteText(originDocument.sessionId, path, content, originDocument.revisionToken ?? undefined);
       if (destroyed || id !== request) return;
       if (proposal.hostId !== hostId || proposal.sessionId !== originDocument.sessionId) throw new Error('保存提案的主机或会话不匹配');
-      if (!ownerActive || connectionChanged) throw new Error('文件所属会话已变化，草稿已保留');
+      if (reviewOwner !== ownerRevision || !ownerActive || connectionChanged) {
+        throw new Error('文件所属会话已变化，草稿已保留。请重新读取后再审查保存。');
+      }
       const alive = () => !destroyed && id === request;
       const unknownResult = (message: string) => {
         if (!alive() || outcomeHandled) return;
@@ -154,7 +237,9 @@
             if (saved.status === 'confirmed') {
               release(originDocument);
               document = { ...originDocument, content, revisionToken: null };
-              notice = '保存已确认。继续保存前请重新读取服务器版本。';
+              notice = reviewOwner === ownerRevision
+                ? '保存已确认。继续保存前请重新读取服务器版本。'
+                : '原会话保存已确认。继续保存前请重新读取服务器版本。';
               error = null;
               onSaved(document);
             } else {
@@ -181,20 +266,25 @@
     }
   }
 
-  onMount(() => { panel.focus(); void load(); });
+  onMount(() => { void load(); });
   onDestroy(() => { destroyed = true; ++request; release(document); document = null; });
 </script>
 
 <div class="text-overlay">
-  <button class="text-backdrop" tabindex="-1" aria-label="关闭文本窗口" onclick={close}></button>
+  <button class="text-backdrop" tabindex="-1" aria-label="关闭文本窗口" disabled={pending} onclick={close}></button>
   <div class="text-panel" role="dialog" aria-modal="true" aria-label="文件文本" tabindex="-1"
-    bind:this={panel} onkeydown={(event) => {
+    bind:this={panel} use:dialogFocus onkeydown={(event) => {
       // Escape belongs to the review dialog while it is above this drawer.
-      if (event.key === 'Escape' && !event.defaultPrevented && !pending) { event.preventDefault(); close(); }
+      if (event.key === 'Escape' && !event.defaultPrevented && !pending && !event.isComposing) {
+        event.preventDefault();
+        if (event.repeat) return;
+        if (confirmDiscard) continueEditing();
+        else close();
+      }
     }}>
     <header>
       <div><h2>文件文本</h2><p title={`${hostLabel} · ${path}`}>{hostLabel} · {path}</p></div>
-      <button type="button" aria-label="关闭文本" onclick={close}>×</button>
+      <button type="button" aria-label="关闭文本" disabled={pending} onclick={close}>×</button>
     </header>
     {#if loading}
       <p class="message" role="status">正在读取完整文本…</p>
@@ -204,29 +294,43 @@
         <span>{bytes.toLocaleString()} / 524,288 字节</span>
       </div>
       {#if !document.saveSupported}
-        <p class="message">已校验原始文件版本。真实文件的覆盖保存尚未开放，当前可查看完整内容。</p>
+        <p class="message">当前会话或文件不支持审查保存，可以查看和复制完整内容。</p>
       {/if}
       {#if unsupportedNewlines}<p class="message">该文件含混合或特殊换行符，当前仅支持查看。</p>{/if}
-      {#if !ownerActive || connectionChanged}<p class="message" role="status">原主机会话当前不可用或已重连，草稿已保留；请回到原主机并重新读取后再保存。</p>{/if}
-      <textarea aria-label="文件内容" value={draft} readonly={!document.saveSupported || unsupportedNewlines || pending || !ownerActive || connectionChanged}
+      {#if !ownerActive || connectionChanged}
+        <p class="message" role="status">原主机会话当前不可用或已重连。请回到原主机重新读取，已有草稿会保留。</p>
+      {:else if ownerReadRequired && !pending && !reconnectRequired && !error && !notice}
+        <p class="message" role="status">已返回原主机，请重新读取服务器版本。已有草稿会保留。</p>
+      {/if}
+      <textarea bind:this={draftField} aria-label="文件内容" value={draft} readonly={!document.saveSupported || unsupportedNewlines || pending || !ownerActive || connectionChanged}
         spellcheck="false" oninput={(event) => {
           draft = draftUsesCrlf ? event.currentTarget.value.replaceAll('\n', '\r\n') : event.currentTarget.value;
           confirmDiscard = false;
+          windowCloseRequested = false;
         }}></textarea>
       {#if showServerVersion}<label class="server-label" for="server-original">服务器版本（用于对照）</label>
         <textarea id="server-original" aria-label="服务器版本" value={document.content} readonly spellcheck="false"></textarea>{/if}
     {/if}
     {#if error}<p class="message error" role="alert">{error}</p>{/if}
-    {#if notice}<p class="message" role="status">{notice}</p>{/if}
+    {#if changed && closeGuardFailed}
+      <p class="message error" role="alert">无法启用应用关闭提醒。请先保存或复制草稿，再关闭应用。</p>
+    {:else if changed && windowCloseRequested && !confirmDiscard}
+      <p class="message" role="status">已取消关闭应用。{loading || pending ? '请等待当前操作结束。' : '请先核对未保存的草稿。'}</p>
+    {/if}
+    {#if notice}
+      <p class="message" role="status">{notice}</p>
+    {:else if readNotice && !ownerReadRequired && !loading && !error}
+      <p class="message" role="status">{readNotice}</p>
+    {/if}
     <footer>
       {#if confirmDiscard}
-        <span>放弃未保存的修改？</span>
-        <button onclick={() => confirmDiscard = false}>继续编辑</button>
+        <span>放弃未保存的修改？{windowCloseRequested ? '处理完草稿后，请再次关闭应用。' : ''}</span>
+        <button use:focusResume onclick={continueEditing}>继续编辑</button>
         <button onclick={onClose}>放弃修改</button>
       {:else}
         {#if !loading}<button onclick={() => void load(true)} disabled={!canReload}>重新读取</button>{/if}
         {#if document && !loading}<button onclick={() => showServerVersion = !showServerVersion}>{showServerVersion ? '收起服务器版本' : '对照服务器版本'}</button>{/if}
-        <button onclick={close}>关闭</button>
+        <button onclick={close} disabled={pending}>关闭</button>
         {#if document?.saveSupported}
           <button class="primary" onclick={() => void save()} disabled={!changed || !canSave || unsupportedNewlines || bytes > 512 * 1024}>
             {pending ? '等待审查完成…' : '审查并保存'}

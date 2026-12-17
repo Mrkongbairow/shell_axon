@@ -188,6 +188,12 @@ impl LogContextStore {
             return (None, Some(format!("excluded: {}", reason)));
         }
 
+        // Without the original prefix, this window could start inside a private-key block.
+        // The log viewer can still show the requested tail or follow update.
+        if raw_truncated || read_bytes < total_bytes {
+            return (None, Some("ineligible_incomplete_context".to_string()));
+        }
+
         if raw_content.len() > crate::security::redaction::DEFAULT_MAX_CHUNK_BYTES {
             return (None, Some("ineligible_exceeds_redactor_limit".to_string()));
         }
@@ -209,7 +215,7 @@ impl LogContextStore {
         }
 
         let (sanitized_excerpt, excerpt_truncated, excerpt_bytes, excerpt_lines) =
-            select_newest_sanitized_tail(&redaction.clean_text, raw_truncated);
+            select_newest_sanitized_tail(&redaction.clean_text, false);
 
         let now_utc = chrono::Utc::now().timestamp();
         self.prune_expired(now_utc);
@@ -337,8 +343,8 @@ impl LogContextStore {
         Ok(approval_token)
     }
 
-    /// Atomically validates and consumes an approval token.
-    /// Replay, expiration, provider config modification, or mismatch will fail, ensuring one-time execution.
+    /// Claims the immutable preview for native confirmation. A preview token
+    /// alone does not authorize a send.
     #[allow(clippy::too_many_arguments)]
     pub fn consume_approval(
         &mut self,
@@ -353,7 +359,7 @@ impl LogContextStore {
         provider_id: &str,
         provider_config_fingerprint: &str,
         now_utc: i64,
-    ) -> Result<String, String> {
+    ) -> Result<LogApproval, String> {
         self.prune_expired(now_utc);
 
         let approval = self
@@ -402,7 +408,7 @@ impl LogContextStore {
             return Err("底层日志快照已过期，请重新读取日志".to_string());
         }
 
-        Ok(approval.approved_body)
+        Ok(approval)
     }
 
     /// Prunes expired snapshots and approval records.
@@ -423,6 +429,26 @@ impl LogContextStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_log_read_is_not_eligible_for_ai() {
+        let mut store = LogContextStore::new();
+        let (snapshot, status) = store.record_snapshot_if_eligible(
+            "host",
+            "session",
+            1,
+            "/var/log/app.log",
+            "placeholder\n",
+            24,
+            12,
+            false,
+            false,
+            1,
+            1000,
+        );
+        assert!(snapshot.is_none());
+        assert_eq!(status.as_deref(), Some("ineligible_incomplete_context"));
+    }
     use crate::settings::{AiProviderConfig, GenerationParams, ProviderStatus};
 
     fn make_test_provider_config(id: &str, model: &str, url: &str) -> AiProviderConfig {
@@ -701,7 +727,10 @@ mod tests {
             now + 10,
         );
 
-        assert_eq!(consumed.unwrap(), "Exact approved body with redactions");
+        assert_eq!(
+            consumed.unwrap().approved_body,
+            "Exact approved body with redactions"
+        );
         // Atomically removed
         assert_eq!(store.approval_count(), 0);
 

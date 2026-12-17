@@ -81,8 +81,15 @@ exists today:
 - **Guarded SFTP** (`src-tauri/src/session/sftp.rs`): list, read, mkdir, rename, delete,
   upload and download, with atomic no-replace commits and `.part` staging.
 - **Local (L) port forwarding** (`src-tauri/src/session/port_forward.rs`): a loopback
-  listener relays each accepted connection over an SSH `direct-tcpip` channel. Remote (R)
-  and dynamic/SOCKS (D) forwarding are intentionally not implemented.
+  listener relays each accepted connection over an SSH `direct-tcpip` channel.
+- **Dynamic (D) SOCKS5 forwarding**: a loopback-only CONNECT/no-auth proxy; the client
+  chooses each target and the rule is host-bound.
+- **Remote (R) forwarding**: the SSH server listens on its loopback and calls back to a
+  local `127.0.0.1` target; the bind address is fixed natively and the target is
+  loopback-validated. See `docs/security/remote-forward-threat-design.md`.
+- **Restricted RDP viewer** (`src-tauri/src/session/rdp*.rs`): direct NLA-only desktop
+  over a pinned certificate. It has no `OperationProposal` path, no terminal text input,
+  and is excluded from AI log context; clipboard/audio/drive redirection is not attached.
 - **Host-key pinning** (`src-tauri/src/session/known_hosts.rs`): first trust is an explicit
   user act; a changed key is refused by default.
 - **Credential vaulting** (`src-tauri/src/settings/secrets.rs`): the OS credential store

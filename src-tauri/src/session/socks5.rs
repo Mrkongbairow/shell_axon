@@ -1,5 +1,6 @@
-// Protocol core is wired to the dynamic-forward runtime in a later phase; keep the
-// unused-surface lint off until that integration lands (see SOCKS5 progress doc).
+// The dynamic-forward runtime now consumes this parser/encoder surface. A few
+// inspection helpers are exercised only by tests, so keep the unused-surface
+// lint off for those items (see SOCKS5 progress doc).
 #![allow(dead_code)]
 
 //! Private side-effect-free SOCKS5 protocol core (RFC 1928 subset).

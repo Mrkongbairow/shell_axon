@@ -16,6 +16,7 @@
     stopSavedPortForward,
     deleteSavedPortForward,
   } from '../services/portForwardPersistenceClient';
+  import { StartCancelTokens } from '../services/startCancelTokens';
 
   interface Props {
     activeHostId?: string;
@@ -43,12 +44,23 @@
   let actionError = $state<string | null>(null);
   let syncError = $state<string | null>(null);
   let rowLocks = $state<Record<string, number>>({});
+  /** Rules with a start request owned by this panel, keyed to that start's token. */
+  let startingIds = $state<Record<string, number>>({});
+  /** Rules whose in-flight start is being cancelled from the same row. */
+  let cancelingStartIds = $state<Record<string, boolean>>({});
+  /**
+   * Cancellation/expected-failure markers are tied to one start token, never to
+   * the rule id alone, so an old start cannot hide or stop a later one.
+   */
+  const startCancelTokens = new StartCancelTokens();
+  let startTokenSequence = 0;
   let showCreateForm = $state(false);
 
   let editingRuleId = $state<string | null>(null);
   let editingOwner = $state<SavedPortForwardOwner | null>(null);
   let editingHostName = $state<string | null>(null);
 
+  let draftForwardType = $state<'local' | 'dynamic' | 'remote'>('local');
   let draftLocalPort = $state(8081);
   let draftRemoteTarget = $state('127.0.0.1:3000');
   let draftDesc = $state('API 后端服务代理');
@@ -104,6 +116,7 @@
         editingOwner = null;
         editingHostName = null;
         draftVersion++;
+        draftForwardType = 'local';
         draftLocalPort = 8081;
         draftRemoteTarget = '127.0.0.1:3000';
         draftDesc = 'API 后端服务代理';
@@ -127,6 +140,7 @@
     if (editingRuleId !== null) {
       cancelEdit();
       showCreateForm = true;
+      draftForwardType = 'local';
       draftLocalPort = 8081;
       draftRemoteTarget = '127.0.0.1:3000';
       draftDesc = 'API 后端服务代理';
@@ -186,6 +200,7 @@
     editingHostName = row.hostName ?? null;
 
     draftLocalPort = row.definition.localPort;
+    draftForwardType = row.definition.forwardType;
     draftRemoteTarget = row.definition.remoteTarget;
     draftDesc = row.definition.description;
 
@@ -200,6 +215,7 @@
     editingRuleId = null;
     editingOwner = null;
     editingHostName = null;
+    draftForwardType = 'local';
     draftLocalPort = 8081;
     draftRemoteTarget = '127.0.0.1:3000';
     draftDesc = 'API 后端服务代理';
@@ -210,8 +226,23 @@
   }
 
   function selectOwnerKind(kind: 'host' | 'reservation') {
+    if (draftForwardType !== 'local' && kind === 'reservation') {
+      return;
+    }
     draftOwnerKind = kind;
     draftOwnerHostId = kind === 'host' ? activeHostId : undefined;
+    draftVersion++;
+  }
+
+  function selectForwardType(kind: 'local' | 'dynamic' | 'remote') {
+    if (kind !== 'local' && editingOwner?.kind === 'reservation') {
+      return;
+    }
+    draftForwardType = kind;
+    if (kind !== 'local' && draftOwnerKind !== 'host' && activeHostId) {
+      draftOwnerKind = 'host';
+      draftOwnerHostId = activeHostId;
+    }
     draftVersion++;
   }
 
@@ -369,6 +400,11 @@
       }
     }
 
+    if (draftForwardType !== 'local' && owner.kind !== 'host') {
+      actionError = '动态/远程转发必须绑定 SSH 主机';
+      return;
+    }
+
     isSaving = true;
     actionError = null;
     const thisMutationRev = ++mutationRevision;
@@ -383,9 +419,9 @@
     const def: SavedPortForwardDefinition = {
       id: isEditing ? targetRuleId : '',
       owner,
-      forwardType: 'local',
+      forwardType: draftForwardType,
       localPort: draftLocalPort,
-      remoteTarget: draftRemoteTarget.trim(),
+      remoteTarget: draftForwardType === 'dynamic' ? '' : draftRemoteTarget.trim(),
       description: draftDesc.trim(),
     };
 
@@ -431,6 +467,7 @@
                 editingRuleId = null;
                 editingOwner = null;
                 editingHostName = null;
+                draftForwardType = 'local';
                 draftLocalPort = 8081;
                 draftRemoteTarget = '127.0.0.1:3000';
                 draftDesc = 'API 后端服务代理';
@@ -440,6 +477,7 @@
             } else {
               if (showCreateForm) {
                 showCreateForm = false;
+                draftForwardType = 'local';
                 draftLocalPort = 8081;
                 draftRemoteTarget = '127.0.0.1:3000';
                 draftDesc = 'API 后端服务代理';
@@ -498,6 +536,8 @@
     }
 
     rowLocks = { ...rowLocks, [ruleId]: Date.now() };
+    const startToken = ++startTokenSequence;
+    startingIds = { ...startingIds, [ruleId]: startToken };
     actionError = null;
     const thisMutationRev = ++mutationRevision;
     const capturedEpoch = contextEpoch;
@@ -505,10 +545,27 @@
 
     let startFailed = false;
     let startErrorMessage = '';
+    let cancelFailed = false;
+    let cancelErrorMessage = '';
 
     try {
       await startSavedPortForward(req, row.definition);
       confirmedMutationRevision = Math.max(confirmedMutationRevision, thisMutationRev);
+
+      // The stop clicked while this start was still in flight can arrive
+      // before the native rule is registered (stop then returns false). Once
+      // the start resolves the rule exists, so fulfil the cancellation now.
+      // Only this start's own marker may trigger the follow-up stop.
+      if (startCancelTokens.takeCancellation(ruleId, startToken)) {
+        const cancelRev = ++mutationRevision;
+        try {
+          await stopSavedPortForward(ruleId);
+          confirmedMutationRevision = Math.max(confirmedMutationRevision, cancelRev);
+        } catch (err) {
+          cancelFailed = true;
+          cancelErrorMessage = err instanceof Error ? err.message : String(err);
+        }
+      }
     } catch (err) {
       confirmedMutationRevision = Math.max(confirmedMutationRevision, thisMutationRev);
       startFailed = true;
@@ -519,13 +576,26 @@
       } catch {}
 
       if (!isDestroyed) {
+        const settled = startCancelTokens.settle(ruleId, startToken);
+        const wasCanceled = settled.canceled;
+        const wasCanceledFulfilled = settled.fulfilled;
+        const nextStarting = { ...startingIds };
+        if (nextStarting[ruleId] === startToken) delete nextStarting[ruleId];
+        startingIds = nextStarting;
+        const nextCanceling = { ...cancelingStartIds };
+        delete nextCanceling[ruleId];
+        cancelingStartIds = nextCanceling;
         const nextLocks = { ...rowLocks };
         delete nextLocks[ruleId];
         rowLocks = nextLocks;
 
-        if (startFailed) {
+        if (startFailed && !wasCanceled && !wasCanceledFulfilled) {
           if (contextEpoch === capturedEpoch) {
             actionError = `启动规则 '${row.definition.description || ruleId}' 失败: ${startErrorMessage}`;
+          }
+        } else if (cancelFailed) {
+          if (contextEpoch === capturedEpoch) {
+            actionError = `取消规则 '${row.definition.description || ruleId}' 失败: ${cancelErrorMessage}`;
           }
         }
         await loadSnapshot();
@@ -535,17 +605,29 @@
 
   async function handleStop(row: SavedPortForwardRuleItem) {
     const ruleId = row.definition.id;
+    const isStarting =
+      row.runtime?.status === 'starting' || Boolean(startingIds[ruleId]);
     if (editingRuleId === ruleId) {
       actionError = '正在编辑此配置，无法停止';
       return;
     }
-    if (isDestroyed || Boolean(rowLocks[ruleId]) || loading) return;
+    if (isDestroyed || loading) return;
+    if (!isStarting && Boolean(rowLocks[ruleId])) return;
     if (!snapshotConfirmed) {
       actionError = '配置状态未确认，无法执行停止操作';
       return;
     }
-
-    rowLocks = { ...rowLocks, [ruleId]: Date.now() };
+    let cancelStartToken: number | undefined;
+    if (isStarting) {
+      if (cancelingStartIds[ruleId]) return;
+      // An orphan `starting` runtime has no panel start token; 0 never matches
+      // a future panel start, so its marker cannot hide that start's failure.
+      cancelStartToken = startingIds[ruleId];
+      startCancelTokens.request(ruleId, cancelStartToken ?? 0);
+      cancelingStartIds = { ...cancelingStartIds, [ruleId]: true };
+    } else {
+      rowLocks = { ...rowLocks, [ruleId]: Date.now() };
+    }
     actionError = null;
     const thisMutationRev = ++mutationRevision;
     const capturedEpoch = contextEpoch;
@@ -553,9 +635,19 @@
 
     let stopFailed = false;
     let stopErrorMessage = '';
+    let stopped = false;
 
     try {
-      await stopSavedPortForward(ruleId);
+      stopped = await stopSavedPortForward(ruleId);
+      if (stopped && isStarting) {
+        // The cancellation has been fulfilled. Remember it for this exact start
+        // token only (so its expected failure is not reported) but drop the
+        // pending cancel marker so no later start of this rule is stopped.
+        const activeStartToken = cancelStartToken;
+        if (activeStartToken !== undefined) {
+          startCancelTokens.fulfill(ruleId, activeStartToken);
+        }
+      }
       confirmedMutationRevision = Math.max(confirmedMutationRevision, thisMutationRev);
     } catch (err) {
       confirmedMutationRevision = Math.max(confirmedMutationRevision, thisMutationRev);
@@ -567,13 +659,28 @@
       } catch {}
 
       if (!isDestroyed) {
-        const nextLocks = { ...rowLocks };
-        delete nextLocks[ruleId];
-        rowLocks = nextLocks;
+        if (isStarting) {
+          // Before native registers the rule, stop returns false. If this
+          // panel owns the start, keep the cancelling state and let the start
+          // path stop the published rule; otherwise surface the uncertainty.
+          if (stopFailed || stopped || !startingIds[ruleId]) {
+            const nextCanceling = { ...cancelingStartIds };
+            delete nextCanceling[ruleId];
+            cancelingStartIds = nextCanceling;
+          }
+        } else {
+          const nextLocks = { ...rowLocks };
+          delete nextLocks[ruleId];
+          rowLocks = nextLocks;
+        }
 
         if (stopFailed) {
           if (contextEpoch === capturedEpoch) {
             actionError = `停止规则 '${row.definition.description || ruleId}' 失败: ${stopErrorMessage}`;
+          }
+        } else if (!stopped && isStarting && !startingIds[ruleId]) {
+          if (contextEpoch === capturedEpoch) {
+            actionError = '规则仍在启动，取消尚未生效，请稍后重试';
           }
         }
         await loadSnapshot();
@@ -636,6 +743,9 @@
     if (!snapshotConfirmed) return '配置状态未确认';
     if (!snapshot || !snapshot.isReady) return '配置存储处于未就绪或错误状态';
     if (row.definition.owner.kind === 'reservation') {
+      if (row.definition.forwardType !== 'local') {
+        return '动态/远程转发必须绑定 SSH 主机';
+      }
       return undefined;
     }
     if (!row.ownerAvailable) {
@@ -743,7 +853,40 @@
       {/if}
       <div class="saved-form-row">
         <label>
-          本地端口:
+          转发类型:
+          <select
+            value={draftForwardType}
+            onchange={(e) => selectForwardType((e.target as HTMLSelectElement).value as 'local' | 'dynamic' | 'remote')}
+            data-testid="saved-form-type"
+          >
+            <option value="local">Local (L) — 固定远端目标</option>
+            <option
+              value="dynamic"
+              disabled={!activeHostId || editingOwner?.kind === 'reservation'}
+            >
+              Dynamic (D) — 本地 SOCKS5 代理
+            </option>
+            <option
+              value="remote"
+              disabled={!activeHostId || editingOwner?.kind === 'reservation'}
+            >
+              Remote (R) — 服务端监听回连本地
+            </option>
+          </select>
+        </label>
+        {#if draftForwardType === 'dynamic'}
+          <span class="font-xs" style="color: var(--text-muted, #9ca3af);">
+            仅绑定当前 SSH 主机；目标由 SOCKS5 客户端逐连接指定。
+          </span>
+        {:else if draftForwardType === 'remote'}
+          <span class="font-xs" style="color: #fcd34d;" data-testid="saved-form-remote-warning">
+            仅请求服务端监听 127.0.0.1；本地目标仅允许 127.0.0.1。远端主机上的本地用户可访问该端口。
+          </span>
+        {/if}
+      </div>
+      <div class="saved-form-row">
+        <label>
+          {draftForwardType === 'remote' ? '远端监听端口:' : '本地端口:'}
           <input
             type="number"
             bind:value={draftLocalPort}
@@ -754,17 +897,36 @@
             data-testid="saved-form-port"
           />
         </label>
-        <label>
-          远端目标:
-          <input
-            type="text"
-            bind:value={draftRemoteTarget}
-            placeholder="127.0.0.1:3000"
-            required
-            oninput={() => { draftVersion++; }}
-            data-testid="saved-form-target"
-          />
-        </label>
+        {#if draftForwardType === 'local'}
+          <label>
+            远端目标:
+            <input
+              type="text"
+              bind:value={draftRemoteTarget}
+              placeholder="127.0.0.1:3000"
+              required
+              oninput={() => { draftVersion++; }}
+              data-testid="saved-form-target"
+            />
+          </label>
+        {:else if draftForwardType === 'dynamic'}
+          <div class="saved-form-static-field">
+            远端目标:
+            <span class="mono font-xs" data-testid="saved-form-target-dynamic">由 SOCKS5 客户端指定</span>
+          </div>
+        {:else}
+          <label>
+            本地目标:
+            <input
+              type="text"
+              bind:value={draftRemoteTarget}
+              placeholder="127.0.0.1:3000"
+              required
+              oninput={() => { draftVersion++; }}
+              data-testid="saved-form-remote-target"
+            />
+          </label>
+        {/if}
         <label>
           描述:
           <input
@@ -828,10 +990,14 @@
               type="radio"
               name="savedOwnerKind"
               value="reservation"
+              disabled={draftForwardType !== 'local'}
               checked={draftOwnerKind === 'reservation'}
               onchange={() => selectOwnerKind('reservation')}
             />
             仅保留本地端口
+            {#if draftForwardType !== 'local'}
+              <span class="font-xs" style="color: #888;">(动态/远程转发不支持)</span>
+            {/if}
           </label>
           <div style="flex: 1;"></div>
           <button
@@ -851,7 +1017,7 @@
       <thead>
         <tr>
           <th>模式</th>
-          <th>本地端口</th>
+          <th>监听端口</th>
           <th>目标地址</th>
           <th>描述 & 所有者</th>
           <th>状态</th>
@@ -875,9 +1041,23 @@
         {:else}
           {#each snapshot?.rules ?? [] as row (row.definition.id)}
             <tr>
-              <td><span class="saved-badge-type">Local (L)</span></td>
+              <td>
+                <span class="saved-badge-type" data-testid={`saved-pf-type-${row.definition.id}`}>
+                  {row.definition.forwardType === 'dynamic'
+                    ? 'Dynamic (D)'
+                    : row.definition.forwardType === 'remote'
+                      ? 'Remote (R)'
+                      : 'Local (L)'}
+                </span>
+              </td>
               <td class="mono font-bold">{row.definition.localPort}</td>
-              <td class="mono target-cell">{row.definition.remoteTarget}</td>
+              <td class="mono target-cell">
+                {row.definition.forwardType === 'dynamic'
+                  ? 'SOCKS5 客户端动态指定'
+                  : row.definition.forwardType === 'remote'
+                    ? `本地目标 ${row.definition.remoteTarget}`
+                    : row.definition.remoteTarget}
+              </td>
               <td>
                 <div class="rule-desc">{row.definition.description || '未命名'}</div>
                 <div class="pf-owner-meta font-xs mono">
@@ -907,6 +1087,8 @@
                     <span class="saved-status-tag" data-testid={`saved-pf-state-${row.definition.id}`}>
                       端口已预留（未转发）
                     </span>
+                  {:else if row.runtime.status === 'starting'}
+                    <span class="saved-status-tag" data-testid={`saved-pf-state-${row.definition.id}`}>正在启动</span>
                   {:else if row.runtime.status === 'paused'}
                     <span class="saved-status-tag" data-testid={`saved-pf-state-${row.definition.id}`}>已暂停</span>
                   {:else if row.runtime.status === 'error' || row.runtime.errorMessage}
@@ -932,16 +1114,22 @@
               </td>
               <td>
                 <div class="row-actions">
-                  {#if row.runtime}
+                  {#if row.runtime || startingIds[row.definition.id]}
+                    {@const starting =
+                      row.runtime?.status === 'starting' || Boolean(startingIds[row.definition.id])}
+                    {@const canceling = Boolean(cancelingStartIds[row.definition.id])}
                     <button
                       class="saved-action-btn saved-action-stop"
                       onclick={() => handleStop(row)}
-                      disabled={Boolean(rowLocks[row.definition.id]) || loading || !snapshotConfirmed || editingRuleId === row.definition.id}
+                      disabled={(starting ? canceling : Boolean(rowLocks[row.definition.id])) || loading || !snapshotConfirmed || editingRuleId === row.definition.id}
                       title={editingRuleId === row.definition.id
                         ? '正在编辑此配置，无法停止'
-                        : (!snapshotConfirmed ? '配置状态未确认' : '停止正在运行的转发或预留')}
+                        : (!snapshotConfirmed ? '配置状态未确认' : (starting ? '取消本次启动' : '停止正在运行的转发或预留'))}
+                      data-testid={starting ? `saved-pf-cancel-start-${row.definition.id}` : undefined}
                     >
-                      {rowLocks[row.definition.id] ? '正在停止...' : '停止'}
+                      {starting
+                        ? (canceling ? '正在取消...' : '取消启动')
+                        : (rowLocks[row.definition.id] ? '正在停止...' : '停止')}
                     </button>
                   {:else}
                     <button

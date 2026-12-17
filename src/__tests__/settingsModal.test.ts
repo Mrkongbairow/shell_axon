@@ -133,13 +133,14 @@ describe('SettingsModal Security Policies, Provider Management & Audit Chain', (
     expect(capList).not.toBeNull();
     const capText = capList?.textContent ?? '';
     expect(capText).toContain('process:terminate');
-    expect(capText).toContain('生产可执行 (需单次人工确认');
     expect(capText).toContain('docker:restart');
-    expect(capText).toContain('生产可执行 (需单次人工确认');
     expect(capText).toContain('service:control');
-    expect(capText).toContain('仅供审查 (生产通道暂不支持自动执行)');
     expect(capText).toContain('service:inspect');
     expect(capText).toContain('file:read');
+    const statuses = [...capList!.querySelectorAll('.cap-status')];
+    expect(statuses).toHaveLength(authoritativeSummary.allowedCapabilities.length);
+    for (const status of statuses) expect(status.textContent).toContain('可提交审查，执行前需单次人工确认');
+    expect(confirmCard?.textContent).not.toContain('终止指定进程、重启容器');
     // Absent capabilities must never be presented as allowed
     expect(capText).not.toContain('shell:execute');
 
@@ -179,6 +180,7 @@ describe('SettingsModal Security Policies, Provider Management & Audit Chain', (
     const cards = target.querySelectorAll('.mode-card');
     const suggestCard = cards[1];
     expect(suggestCard?.classList.contains('selected')).toBe(true);
+    expect(target.querySelector('.cap-status')?.textContent).toContain('仅建议，禁止执行');
     expect(suggestCard?.textContent).toContain('●');
     expect(suggestCard?.textContent).toContain('当前模式 (强制锁定)');
 

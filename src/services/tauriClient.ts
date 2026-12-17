@@ -14,6 +14,8 @@ import type {
   DockerContainerItem,
   CronTaskItem,
   KnownHostRecord,
+  RdpCertificateEntry,
+  RdpInputEvent,
   HostCredentialStatus,
   SetHostCredentialPayload,
   TerminalOutputEvent,
@@ -799,7 +801,19 @@ export async function getAuditEvents(): Promise<AuditEventItem[]> {
 // ---------------------------------------------------------------------------
 
 let browserHostsCache: HostItem[] = [...DEMO_HOSTS];
-let browserHostCredentials: Record<string, { hasPassword?: boolean; hasPrivateKey?: boolean; hasPassphrase?: boolean; keyPath?: string | null }> = {};
+const browserHostCredentials: Record<string, {
+  passwordEndpoint?: string;
+  hasPrivateKey?: boolean;
+  hasPassphrase?: boolean;
+  keyPath?: string | null;
+}> = {};
+
+// Mirrors the endpoint fields of the native binding for the same host ID.
+// The form and the preview compare metadata only. Rust owns the actual password.
+export function passwordEndpoint(protocol: HostItem['protocol'], host: string, port: number, username: string) {
+  const address = host.trim().replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+  return JSON.stringify([protocol, address, port, username]);
+}
 
 export async function listHosts(): Promise<HostItem[]> {
   if (isTauriEnvironment()) {
@@ -819,6 +833,7 @@ export async function listHosts(): Promise<HostItem[]> {
       username: h.username,
       authMethod: h.authMethod ?? h.auth_method,
       keyPath: h.keyPath ?? h.key_path ?? null,
+      serialBaudRate: h.serialBaudRate ?? h.serial_baud_rate ?? 115200,
       isDemo: Boolean(h.isDemo ?? h.is_demo),
       notes: h.notes,
     }));
@@ -892,7 +907,7 @@ export async function saveHost(
   host: Partial<HostItem> & { name: string; host: string }
 ): Promise<HostSaveOutcome> {
   const protocol = host.protocol ?? 'SSH';
-  const port = host.port ?? (protocol === 'TIL' ? 0 : 22);
+  const port = protocol === 'TIL' || protocol === 'Serial' ? 0 : (host.port ?? 22);
 
   if (isTauriEnvironment()) {
     const { invoke } = await import('@tauri-apps/api/core');
@@ -906,6 +921,7 @@ export async function saveHost(
         username: host.username ?? 'root',
         auth_method: host.authMethod ?? 'key_file',
         key_path: host.keyPath ?? null,
+        serial_baud_rate: host.serialBaudRate ?? 115200,
         is_demo: Boolean(host.isDemo),
         group: host.group ?? '未分组',
         os: host.os ?? 'Linux',
@@ -933,6 +949,7 @@ export async function saveHost(
         username: saved.username,
         authMethod: saved.authMethod ?? saved.auth_method,
         keyPath: saved.keyPath ?? saved.key_path ?? null,
+        serialBaudRate: saved.serialBaudRate ?? saved.serial_baud_rate ?? 115200,
         isDemo: Boolean(saved.isDemo ?? saved.is_demo),
         notes: saved.notes,
       },
@@ -957,6 +974,7 @@ export async function saveHost(
     username: host.username ?? 'root',
     authMethod: host.authMethod ?? 'key_file',
     keyPath: host.keyPath ?? null,
+    serialBaudRate: host.serialBaudRate ?? 115200,
     isDemo: Boolean(host.isDemo),
     notes: host.notes ?? '',
   };
@@ -1355,7 +1373,8 @@ export async function getHostCredentialStatus(hostId: string): Promise<HostCrede
   const host = browserHostsCache.find((h) => h.id === hostId);
   return {
     hostId,
-    hasPassword: Boolean(cred.hasPassword),
+    hasPassword: Boolean(host && cred.passwordEndpoint ===
+      passwordEndpoint(host.protocol, host.host, host.port, host.username ?? 'root')),
     hasPrivateKey: Boolean(cred.hasPrivateKey),
     hasPassphrase: Boolean(cred.hasPassphrase),
     keyPath: cred.keyPath ?? host?.keyPath ?? null,
@@ -1379,9 +1398,12 @@ export async function setHostCredentials(
 
   const current = { ...(browserHostCredentials[payload.hostId] || {}) };
   if (payload.clearPassword) {
-    current.hasPassword = false;
+    delete current.passwordEndpoint;
   } else if (payload.password) {
-    current.hasPassword = true;
+    const host = browserHostsCache.find((h) => h.id === payload.hostId);
+    if (host && (host.protocol === 'SSH' || host.protocol === 'RDP')) {
+      current.passwordEndpoint = passwordEndpoint(host.protocol, host.host, host.port, host.username ?? 'root');
+    }
   }
   if (payload.clearPrivateKey) {
     current.hasPrivateKey = false;
@@ -1397,14 +1419,7 @@ export async function setHostCredentials(
     current.keyPath = payload.keyPath;
   }
   browserHostCredentials[payload.hostId] = current;
-
-  return {
-    hostId: payload.hostId,
-    hasPassword: Boolean(current.hasPassword),
-    hasPrivateKey: Boolean(current.hasPrivateKey),
-    hasPassphrase: Boolean(current.hasPassphrase),
-    keyPath: current.keyPath ?? null,
-  };
+  return getHostCredentialStatus(payload.hostId);
 }
 
 export async function deleteHostCredentials(hostId: string): Promise<boolean> {
@@ -1421,6 +1436,9 @@ export async function deleteHostCredentials(hostId: string): Promise<boolean> {
 // Sessions & Terminal
 // ---------------------------------------------------------------------------
 
+// Multiple tabs can open in the same clock tick. The per-preview sequence
+// also keeps a reopened tab from inheriting a closed tab's buffer.
+let browserSessionSequence = 0;
 let browserSessions: SessionInfo[] = [
   {
     sessionId: 'sess-demo-01',
@@ -1473,16 +1491,19 @@ export function normalizeSessionInfo(raw: any): SessionInfo {
   };
 }
 
-export async function connectSession(hostId: string): Promise<SessionInfo> {
+export async function connectSession(hostId: string, localTerminal = false): Promise<SessionInfo> {
   if (isTauriEnvironment()) {
     const { invoke } = await import('@tauri-apps/api/core');
-    const raw = await invoke<any>('connect_session', { hostId });
+    const command = localTerminal ? 'open_local_terminal' : 'connect_session';
+    const raw = await invoke<any>(command, { hostId });
     return normalizeSessionInfo(raw);
   }
 
   const host = browserHostsCache.find((h) => h.id === hostId);
   const hostName = host ? host.name : hostId;
-  const isDemo = Boolean(host?.isDemo);
+  const protocol = localTerminal ? 'TIL' : host?.protocol ?? 'SSH';
+  const isDemo = protocol === 'SSH' && Boolean(host?.isDemo);
+  const protocolName = { TIL: '本地终端', Serial: '串口', RDP: '远程桌面', SSH: '真实 SSH' }[protocol];
 
   // Mirror the native contract: at most one session per host, and every
   // connect/reconnect advances the generation so stale consumers can be dropped.
@@ -1490,13 +1511,13 @@ export async function connectSession(hostId: string): Promise<SessionInfo> {
   const generation = (existing?.generation ?? 0) + 1;
 
   const sess: SessionInfo = {
-    sessionId: existing?.sessionId ?? `sess-${Date.now()}`,
+    sessionId: existing?.sessionId ?? `sess-preview-${++browserSessionSequence}`,
     hostId,
     hostName,
     status: isDemo ? 'connected' : 'error',
     connectedAtUtc: isDemo ? Math.floor(Date.now() / 1000) : null,
     lastActivityUtc: Math.floor(Date.now() / 1000),
-    errorMessage: isDemo ? null : `连接失败: 目标主机 ${hostName} 外部认证凭据未配置或网络不可达。请前往设置配置私钥。`,
+    errorMessage: isDemo ? null : `浏览器预览仅支持 SSH 演示。请在桌面应用中打开${protocolName}连接。`,
     isDemo,
     generation,
   };
@@ -1512,11 +1533,229 @@ export async function connectSession(hostId: string): Promise<SessionInfo> {
   return sess;
 }
 
+// ---------------------------------------------------------------------------
+// RDP desktop streaming
+// ---------------------------------------------------------------------------
+
+export interface RdpFrame {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  desktopWidth: number;
+  desktopHeight: number;
+  pixels: Uint8ClampedArray<ArrayBuffer>;
+}
+
+type RdpFrameListener = (frame: RdpFrame | null) => void;
+
+const RDP_FRAME_HEADER_BYTES = 20;
+const RDP_MAX_WIDTH = 1920;
+const RDP_MAX_HEIGHT = 1200;
+const RDP_MAX_FRAME_BYTES = RDP_FRAME_HEADER_BYTES + RDP_MAX_WIDTH * RDP_MAX_HEIGHT * 4;
+const rdpFrameStreams = new Map<string, { snapshot: RdpFrame | null }>();
+const rdpFrameListeners = new Map<string, Set<RdpFrameListener>>();
+
+function normalizeRdpFrameMessage(message: unknown): ArrayBuffer | null {
+  if (message instanceof ArrayBuffer) return message;
+  if (message instanceof Uint8Array) {
+    if (message.byteLength > RDP_MAX_FRAME_BYTES) return null;
+    const copy = new ArrayBuffer(message.byteLength);
+    new Uint8Array(copy).set(message);
+    return copy;
+  }
+  if (Array.isArray(message)) {
+    if (message.length > RDP_MAX_FRAME_BYTES) return null;
+    return new Uint8Array(message).buffer;
+  }
+  return null;
+}
+
+function decodeRdpFrame(message: unknown): RdpFrame | null {
+  const buffer = normalizeRdpFrameMessage(message);
+  if (!buffer || buffer.byteLength < RDP_FRAME_HEADER_BYTES) return null;
+  const view = new DataView(buffer);
+  const x = view.getUint16(4, true);
+  const y = view.getUint16(6, true);
+  const width = view.getUint16(8, true);
+  const height = view.getUint16(10, true);
+  const desktopWidth = view.getUint16(12, true);
+  const desktopHeight = view.getUint16(14, true);
+  const bytes = width * height * 4;
+  if (!width || !height || desktopWidth > RDP_MAX_WIDTH || desktopHeight > RDP_MAX_HEIGHT
+      || x + width > desktopWidth || y + height > desktopHeight
+      || buffer.byteLength !== RDP_FRAME_HEADER_BYTES + bytes) {
+    return null;
+  }
+  return { x, y, width, height, desktopWidth, desktopHeight,
+    pixels: new Uint8ClampedArray(buffer, RDP_FRAME_HEADER_BYTES, bytes) };
+}
+
+function updateRdpSnapshot(snapshot: RdpFrame | null, frame: RdpFrame): RdpFrame {
+  const { x, y, width, height, desktopWidth, desktopHeight, pixels } = frame;
+  const desktop = snapshot?.desktopWidth === desktopWidth && snapshot?.desktopHeight === desktopHeight
+    ? snapshot
+    : { x: 0, y: 0, width: desktopWidth, height: desktopHeight, desktopWidth, desktopHeight,
+        pixels: new Uint8ClampedArray(desktopWidth * desktopHeight * 4) };
+  const rowBytes = width * 4;
+  for (let row = 0; row < height; row++) {
+    const offset = row * rowBytes;
+    desktop.pixels.set(pixels.subarray(offset, offset + rowBytes), ((y + row) * desktopWidth + x) * 4);
+  }
+  return desktop;
+}
+
+function deliverRdpFrame(listener: RdpFrameListener, frame: RdpFrame | null): void {
+  try {
+    listener(frame);
+  } catch (error) {
+    console.error('RDP frame listener failed', error);
+  }
+}
+
+/** Registers the viewer independently of when the native frame stream starts. */
+export function subscribeRdpFrames(hostId: string, listener: RdpFrameListener): () => void {
+  const listeners = rdpFrameListeners.get(hostId) ?? new Set<RdpFrameListener>();
+  rdpFrameListeners.set(hostId, listeners);
+  listeners.add(listener);
+  const snapshot = rdpFrameStreams.get(hostId)?.snapshot;
+  if (snapshot) deliverRdpFrame(listener, snapshot);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0 && rdpFrameListeners.get(hostId) === listeners) {
+      rdpFrameListeners.delete(hostId);
+    }
+  };
+}
+
+/** Drops the frame stream for a host (tab closed, host deleted, disconnect). */
+export function releaseRdpFrames(hostId: string): void {
+  const stream = rdpFrameStreams.get(hostId);
+  if (!stream) return;
+  rdpFrameStreams.delete(hostId);
+  stream.snapshot = null;
+  for (const listener of rdpFrameListeners.get(hostId) ?? []) {
+    deliverRdpFrame(listener, null);
+  }
+}
+
+/** Cancels an RDP handshake owned by `attempt` (or an older one). */
+export async function cancelRdpConnect(hostId: string, attempt: number): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('cancel_rdp_connect', { hostId, attempt });
+  } catch {
+    // Closing a tab must never be blocked by a cancellation failure; the
+    // attempt guard in App.svelte still ignores any late result.
+  }
+}
+
+/** Connects an RDP host and registers its raw frame channel. */
+export async function connectRdpSession(
+  hostId: string,
+  desktopWidth: number,
+  desktopHeight: number,
+  attempt: number
+): Promise<SessionInfo> {
+  if (!isTauriEnvironment()) {
+    const host = browserHostsCache.find((h) => h.id === hostId);
+    const hostName = host ? host.name : hostId;
+    const existing = browserSessions.find((item) => item.hostId === hostId);
+    const generation = (existing?.generation ?? 0) + 1;
+    const sess: SessionInfo = {
+      sessionId: existing?.sessionId ?? `sess-preview-${++browserSessionSequence}`,
+      hostId,
+      hostName,
+      status: 'error',
+      connectedAtUtc: null,
+      lastActivityUtc: Math.floor(Date.now() / 1000),
+      errorMessage: 'RDP 远程桌面需要桌面应用与真实网络连接，浏览器预览不提供模拟画面。',
+      isDemo: false,
+      generation,
+    };
+    browserSessions = [...browserSessions.filter((item) => item.hostId !== hostId), sess];
+    return sess;
+  }
+
+  releaseRdpFrames(hostId);
+  const stream: { snapshot: RdpFrame | null } = { snapshot: null };
+  rdpFrameStreams.set(hostId, stream);
+
+  try {
+    const { invoke, Channel } = await import('@tauri-apps/api/core');
+    if (rdpFrameStreams.get(hostId) !== stream) throw new Error('RDP 连接已取消');
+    const channel = new Channel<ArrayBuffer>();
+    channel.onmessage = (message) => {
+      if (rdpFrameStreams.get(hostId) !== stream) return;
+      const frame = decodeRdpFrame(message);
+      if (!frame) return;
+      stream.snapshot = updateRdpSnapshot(stream.snapshot, frame);
+      for (const listener of rdpFrameListeners.get(hostId) ?? []) {
+        deliverRdpFrame(listener, frame);
+      }
+    };
+    const raw = await invoke<any>('connect_rdp_session', {
+      hostId,
+      frameChannel: channel,
+      desktopWidth,
+      desktopHeight,
+      attempt,
+    });
+    const session = normalizeSessionInfo(raw);
+    if (rdpFrameStreams.get(hostId) !== stream) {
+      // The tab was closed while the native handshake was still running. If it
+      // completed just before the close became visible, close that session
+      // explicitly instead of discarding a live connection.
+      if (session.status === 'connected' && session.sessionId) {
+        await closeSession(session.sessionId).catch(() => {});
+      }
+      throw new Error('RDP 连接已取消');
+    }
+    if (session.status !== 'connected') {
+      releaseRdpFrames(hostId);
+    }
+    return session;
+  } catch (error) {
+    if (rdpFrameStreams.get(hostId) === stream) releaseRdpFrames(hostId);
+    throw error;
+  }
+}
+
+/** Sends a generation-bound batch of keyboard/mouse events. */
+export async function sendRdpInput(
+  sessionId: string,
+  generation: number,
+  events: RdpInputEvent[],
+  isStillWanted?: () => boolean
+): Promise<boolean> {
+  if (!isTauriEnvironment()) return false;
+  const { invoke } = await import('@tauri-apps/api/core');
+  // Re-check after the dynamic import: a viewer that retired while the module
+  // was loading must not deliver its queued batch.
+  if (isStillWanted && !isStillWanted()) return false;
+  await invoke('send_rdp_input', { sessionId, generation, events });
+  return true;
+}
+
+/** Lists pinned RDP server certificates (read-only). */
+export async function listRdpCertificates(): Promise<RdpCertificateEntry[]> {
+  if (!isTauriEnvironment()) return [];
+  const { invoke } = await import('@tauri-apps/api/core');
+  return await invoke<RdpCertificateEntry[]>('list_rdp_certificates');
+}
+
+/** Removes a pinned RDP certificate after native confirmation. */
+export async function removeRdpCertificate(host: string, port: number): Promise<boolean> {
+  if (!isTauriEnvironment()) return false;
+  const { invoke } = await import('@tauri-apps/api/core');
+  return await invoke<boolean>('remove_rdp_certificate', { host, port });
+}
+
 export async function disconnectSession(sessionId: string): Promise<boolean> {
   if (isTauriEnvironment()) {
     const { invoke } = await import('@tauri-apps/api/core');
-    return await invoke<boolean>('disconnect_session', { sessionId });
-  }
+    return await invoke<boolean>('disconnect_session', { sessionId });  }
 
   const s = browserSessions.find((item) => item.sessionId === sessionId);
   if (s) {
@@ -1555,6 +1794,7 @@ export async function closeSession(sessionId: string): Promise<SessionCloseRepor
 
   const existed = browserSessions.some((item) => item.sessionId === sessionId);
   browserSessions = browserSessions.filter((item) => item.sessionId !== sessionId);
+  delete browserTerminalLines[sessionId];
   return {
     sessionId,
     closed: existed,
@@ -1596,11 +1836,13 @@ export async function sendTerminalInput(
   const prompt = 'ops@web-prod-01:~$';
   const now = Date.now();
 
-  lines.push({ lineType: 'input', content: `${prompt} ${input}`, timestampUtc: now });
-
   if (input === 'clear') {
     browserTerminalLines[sessionId] = [];
-  } else if (input === 'help') {
+    return { sessionId, lines: [], activePrompt: prompt };
+  }
+  lines.push({ lineType: 'input', content: `${prompt} ${input}`, timestampUtc: now });
+
+  if (input === 'help') {
     lines.push({
       lineType: 'output',
       content: 'Shellaxon 安全受控终端辅助命令:\n  help    - 显示帮助\n  status  - 状态检查\n  clear   - 清屏\n  uptime  - 运行时间\n  systemctl is-active [service] - 查询状态',
@@ -1790,6 +2032,7 @@ export async function listSftpFiles(sessionId: string, path: string): Promise<Sf
     return rawList.map((e) => ({
       name: e.name,
       isDirectory: Boolean(e.is_directory ?? e.is_dir ?? e.isDirectory),
+      isSymlink: Boolean(e.is_symlink ?? e.isSymlink),
       size: e.formatted_size ?? (typeof e.size_bytes === 'number' ? (e.size_bytes > 1024 ? `${(e.size_bytes / 1024).toFixed(1)} KB` : `${e.size_bytes} B`) : String(e.size ?? '0 B')),
       permissions: e.permissions ?? 'rw-r--r--',
       modifiedAt: e.modified_at ?? e.modifiedAt ?? '',

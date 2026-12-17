@@ -6,6 +6,7 @@
 //! 3. All dialog inputs and texts are authoritative, bounded, and sanitized.
 //! 4. Deterministic fake implementations for testing without GUI dependencies.
 
+use crate::security::capability::Capability;
 use serde::{Deserialize, Serialize};
 
 /// Request context shown in an OS-native confirmation dialog for production operations.
@@ -17,6 +18,7 @@ pub struct OperationConfirmationRequest {
     pub session_id: String,
     pub capability: String,
     pub command: String,
+    pub exact_fields: Vec<(String, String)>,
     pub risk_level: String,
     pub summary: String,
 }
@@ -32,6 +34,16 @@ pub struct HostKeyConfirmationRequest {
     pub key_type: String,
 }
 
+pub struct LogDisclosureConfirmationRequest {
+    pub endpoint: String,
+    pub path: String,
+    pub provider: String,
+    pub provider_endpoint: String,
+    pub includes_terminal: bool,
+    pub body_bytes: usize,
+    pub body_sha256: String,
+}
+
 /// Asynchronous native confirmation abstraction.
 #[async_trait::async_trait]
 pub trait NativeConfirmator: Send + Sync {
@@ -41,6 +53,17 @@ pub trait NativeConfirmator: Send + Sync {
     ) -> Result<bool, String>;
 
     async fn confirm_host_key(&self, request: &HostKeyConfirmationRequest) -> Result<bool, String>;
+
+    async fn confirm_log_disclosure(
+        &self,
+        _request: &LogDisclosureConfirmationRequest,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    async fn confirm_local_terminal(&self, _name: &str, _shell: &str) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 /// Default confirmator that fails closed by denying all confirmation attempts.
@@ -132,6 +155,13 @@ impl FakeConfirmator {
 
 #[async_trait::async_trait]
 impl NativeConfirmator for FakeConfirmator {
+    async fn confirm_log_disclosure(
+        &self,
+        _request: &LogDisclosureConfirmationRequest,
+    ) -> Result<bool, String> {
+        Ok(self.default_allow)
+    }
+
     async fn confirm_operation(
         &self,
         request: &OperationConfirmationRequest,
@@ -219,6 +249,82 @@ pub fn sanitize_dialog_text(input: &str, max_chars: usize) -> String {
     }
 }
 
+/// Displays values without collapsing whitespace or abbreviating identities.
+fn exact_dialog_value(input: &str) -> Result<String, String> {
+    let mut display = String::from("\"");
+    for ch in input.chars() {
+        if ch == ' ' {
+            display.push_str("\\x20");
+        } else if ch.is_whitespace() {
+            display.extend(ch.escape_unicode());
+        } else {
+            display.extend(ch.escape_debug());
+        }
+        if display.chars().count() > 512 {
+            return Err("目标字段过长，系统确认窗口无法完整显示".to_string());
+        }
+    }
+    display.push('"');
+    Ok(display)
+}
+
+pub(crate) fn operation_review_fields(capability: &Capability) -> Vec<(String, String)> {
+    let field = |label: &str, value: &str| (label.to_string(), value.to_string());
+    match capability {
+        Capability::SftpRename {
+            source_path,
+            destination_path,
+        } => vec![
+            field("源路径", source_path),
+            field("目标路径", destination_path),
+        ],
+        Capability::SftpCreateFile { path }
+        | Capability::SftpCreateDir { path }
+        | Capability::FileRead { path } => vec![field("路径", path)],
+        Capability::SftpDelete { path, is_dir } => vec![
+            field("路径", path),
+            field("对象类型", if *is_dir { "目录" } else { "文件" }),
+        ],
+        Capability::SftpWriteText {
+            path,
+            size_bytes,
+            content_hash,
+        } => vec![
+            field("目标路径", path),
+            field("字节数", &size_bytes.to_string()),
+            field("内容 SHA-256", content_hash),
+        ],
+        Capability::SftpUpload {
+            display_filename,
+            remote_path,
+            size_bytes,
+            file_hash,
+        } => vec![
+            field("本地文件名", display_filename),
+            field("目标路径", remote_path),
+            field("字节数", &size_bytes.to_string()),
+            field("内容 SHA-256", file_hash),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn exact_operation(request: &OperationConfirmationRequest) -> Result<String, String> {
+    if request.exact_fields.is_empty() {
+        return exact_dialog_value(&request.command);
+    }
+
+    let mut lines = Vec::with_capacity(request.exact_fields.len());
+    for (label, value) in &request.exact_fields {
+        lines.push(format!("{}: {}", label, exact_dialog_value(value)?));
+    }
+    let display = lines.join("\n");
+    if display.chars().count() > 1100 {
+        return Err("操作目标过长，系统确认窗口无法完整显示".to_string());
+    }
+    Ok(display)
+}
+
 /// Production OS-native dialog confirmation using `tauri-plugin-dialog`.
 pub struct TauriDialogConfirmator {
     app: tauri::AppHandle,
@@ -230,67 +336,9 @@ impl TauriDialogConfirmator {
     }
 }
 
-#[async_trait::async_trait]
-impl NativeConfirmator for TauriDialogConfirmator {
-    async fn confirm_operation(
-        &self,
-        request: &OperationConfirmationRequest,
-    ) -> Result<bool, String> {
+impl TauriDialogConfirmator {
+    async fn show_warning(&self, title: &str, message: String) -> Result<bool, String> {
         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-
-        let title = "【Shellaxon】高风险生产操作确认";
-        let message = format!(
-            "安全审计与执行授权提示：\n\n\
-            目标主机: {} ({})\n\
-            受控能力: {}\n\
-            风险等级: {}\n\
-            具体操作: {}\n\n\
-            操作摘要: {}\n\n\
-            警告: 此操作将在远程主机上实际执行且不可撤销。\n\
-            是否确认授权并立即执行？",
-            sanitize_dialog_text(&request.host_id, 64),
-            sanitize_dialog_text(&request.endpoint, 128),
-            sanitize_dialog_text(&request.capability, 64),
-            sanitize_dialog_text(&request.risk_level, 32),
-            sanitize_dialog_text(&request.command, 512),
-            sanitize_dialog_text(&request.summary, 256),
-        );
-
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.app
-            .dialog()
-            .message(message)
-            .title(title)
-            .kind(MessageDialogKind::Warning)
-            .buttons(MessageDialogButtons::OkCancel)
-            .show(move |confirmed| {
-                let _ = tx.send(confirmed);
-            });
-
-        match tokio::time::timeout(std::time::Duration::from_secs(60), rx).await {
-            Ok(Ok(confirmed)) => Ok(confirmed),
-            Ok(Err(_)) => Err("dialog_channel_closed".to_string()),
-            Err(_) => Err("dialog_timeout".to_string()),
-        }
-    }
-
-    async fn confirm_host_key(&self, request: &HostKeyConfirmationRequest) -> Result<bool, String> {
-        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-
-        let title = "【Shellaxon】首次连接未信任主机密钥确认";
-        let message = format!(
-            "SSH 安全握手信任提示：\n\n\
-            目标主机: {}:{}\n\
-            密钥类型: {}\n\
-            主机指纹: {}\n\n\
-            警告: 首次连接未在 known_hosts 记录的主机。\n\
-            为防止中间人攻击 (MITM)，请核对上述指纹是否与服务器管理员提供的一致。\n\
-            是否确认信任并写入本地已知主机记录？",
-            sanitize_dialog_text(&request.host, 128),
-            request.port,
-            sanitize_dialog_text(&request.key_type, 64),
-            sanitize_dialog_text(&request.fingerprint, 128),
-        );
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.app
@@ -311,9 +359,104 @@ impl NativeConfirmator for TauriDialogConfirmator {
     }
 }
 
+#[async_trait::async_trait]
+impl NativeConfirmator for TauriDialogConfirmator {
+    async fn confirm_operation(
+        &self,
+        request: &OperationConfirmationRequest,
+    ) -> Result<bool, String> {
+        let message = format!(
+            "安全审计与执行授权提示：\n\n\
+            目标主机: {} ({})\n\
+            受控能力: {}\n\
+            风险等级: {}\n\
+            具体操作:\n{}\n\
+            操作摘要: {}\n\n\
+            是否授权在该远端主机上执行上述操作？",
+            exact_dialog_value(&request.host_id)?,
+            exact_dialog_value(&request.endpoint)?,
+            sanitize_dialog_text(&request.capability, 64),
+            sanitize_dialog_text(&request.risk_level, 32),
+            exact_operation(request)?,
+            sanitize_dialog_text(&request.summary, 256),
+        );
+        self.show_warning("【Shellaxon】生产操作确认", message)
+            .await
+    }
+
+    async fn confirm_host_key(&self, request: &HostKeyConfirmationRequest) -> Result<bool, String> {
+        let message = format!(
+            "连接身份信任提示：\n\n\
+            目标主机: {}:{}\n\
+            密钥类型: {}\n\
+            主机指纹: {}\n\n\
+            请通过可信来源核对端点及指纹。是否应用这次信任变更？",
+            exact_dialog_value(&request.host)?,
+            request.port,
+            sanitize_dialog_text(&request.key_type, 64),
+            sanitize_dialog_text(&request.fingerprint, 128),
+        );
+        self.show_warning("【Shellaxon】主机信任确认", message)
+            .await
+    }
+
+    async fn confirm_log_disclosure(
+        &self,
+        request: &LogDisclosureConfirmationRequest,
+    ) -> Result<bool, String> {
+        let message = format!(
+            "来源: {}\n日志: {}\n接收方: {} ({})\n\
+            同时包含终端上下文: {}\n正文大小: {} 字节\n正文 SHA-256: {}\n\n\
+            是否将这份脱敏上下文发送给上述 AI 服务？",
+            exact_dialog_value(&request.endpoint)?,
+            exact_dialog_value(&request.path)?,
+            exact_dialog_value(&request.provider)?,
+            exact_dialog_value(&request.provider_endpoint)?,
+            if request.includes_terminal {
+                "是"
+            } else {
+                "否"
+            },
+            request.body_bytes,
+            request.body_sha256,
+        );
+        self.show_warning("【Shellaxon】确认发送日志", message)
+            .await
+    }
+
+    async fn confirm_local_terminal(&self, name: &str, shell: &str) -> Result<bool, String> {
+        let message = format!(
+            "连接名称: {}\n本地 Shell: {}\n\n是否以当前用户权限打开独立终端窗口？",
+            exact_dialog_value(name)?,
+            exact_dialog_value(shell)?,
+        );
+        self.show_warning("【Shellaxon】打开本地终端", message)
+            .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_review_preserves_path_identity_and_refuses_oversize_values() {
+        assert_eq!(
+            exact_dialog_value("/logs/main file").unwrap(),
+            r#""/logs/main\x20file""#
+        );
+        assert_eq!(
+            exact_dialog_value("/logs/main  file").unwrap(),
+            r#""/logs/main\x20\x20file""#
+        );
+        assert!(exact_dialog_value(&"x".repeat(600)).is_err());
+        let fields = operation_review_fields(&Capability::SftpRename {
+            source_path: "/logs/source".into(),
+            destination_path: "/logs/target".into(),
+        });
+        assert_eq!(fields[0].1, "/logs/source");
+        assert_eq!(fields[1].1, "/logs/target");
+    }
 
     #[test]
     fn test_sanitize_dialog_text_collapses_controls_and_whitespace() {
@@ -347,6 +490,7 @@ mod tests {
             session_id: "s1".to_string(),
             capability: "cap".to_string(),
             command: "cmd".to_string(),
+            exact_fields: Vec::new(),
             risk_level: "high".to_string(),
             summary: "sum".to_string(),
         };

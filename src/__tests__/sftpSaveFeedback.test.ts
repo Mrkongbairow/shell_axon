@@ -244,7 +244,7 @@ describe('Native text save feedback and editor recovery', () => {
     op.onResult(result(feedback({ status: 'confirmed' }))); await flush();
     expect(cb.onSaved).toHaveBeenCalledTimes(1);
     expect(cb.onSaved).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'sess-alpha', generation: 3, content: 'my draft\n' }));
-    expect(target.textContent).toContain('保存已确认'); expect(target.textContent).not.toContain('归属不一致');
+    expect(target.textContent).toContain('原会话保存已确认'); expect(target.textContent).not.toContain('归属不一致');
     expect(button('审查并保存').disabled).toBe(true); expect(draft()).toBe('my draft\n');
     invokeMock.mockResolvedValueOnce(nativeDoc({ sessionId: 'sess-replaced', generation: 1, content: 'my draft\n', revisionToken: 'fresh-replacement' }));
     button('重新读取').click(); await flush();

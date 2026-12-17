@@ -73,7 +73,7 @@ execution primitives. Protected assets:
   - Bounded file size, line count and record count
 ───────────────────────────────── [ Boundary 7: Execution Boundary ]
 [ Operating System & Remote Target ]
-  - PTY channels; SFTP subsystem; local port forwards; gated remote exec
+  - PTY channels; SFTP subsystem; local/dynamic/remote port forwards; local serial console; local TIL shell; gated remote exec; pinned-certificate RDP desktop (no clipboard/audio/drive redirection)
 ```
 
 ---
@@ -335,6 +335,19 @@ used.
 **Verified by code inspection only** — the guarantee is enforced in the code path but has
 not been exercised against real infrastructure:
 
+- **Dynamic (D) and remote (R) forwarding**: both are exercised end-to-end against an
+  in-process SSH test server (real `direct-tcpip` / `forwarded-tcpip` channels), not
+  against a real OpenSSH server. Remote-forward restrictions are documented in
+  `docs/security/remote-forward-threat-design.md`.
+- **Serial and TIL local transports**: exercised against an in-process TCP-loopback
+  serial actor and a real local PTY on the build host. Physical serial hardware,
+  packaged GUI acceptance, and Unix openpty were not run.
+- **RDP viewer**: exercised against an in-process IronRDP server with a self-signed
+  certificate, proving first-use fingerprint surfacing, changed-pin rejection before
+  authentication, NLA completion, exact RGBA frame delivery, and keyboard/mouse
+  delivery. No Microsoft Windows RDP host, RDP gateway, or packaged desktop has been
+  used; the pin is trust-on-first-use and depends on the user comparing the displayed
+  fingerprint. See `docs/security/rdp-threat-design.md`.
 - **Session-teardown cascade**: the cascade from a session ending into AI-request
   cancellation, proposal invalidation and PTY/SFTP/port-forward teardown is exercised
   against in-process fakes as *call sequencing*. The real-transport suite above observes

@@ -26,6 +26,7 @@ export interface PaletteModelInput {
   activeHostId: string | null;
   hostPanelVisible: boolean;
   sftpPanelVisible: boolean;
+  sftpEditorOpen?: boolean;
   aiPanelVisible: boolean;
   demoLogAvailable: boolean;
   demoLogVisible: boolean;
@@ -77,9 +78,9 @@ export function buildCommandPaletteItems(input: PaletteModelInput): PaletteItem[
     panelItem(
       'panel:sftp',
       input.sftpPanelVisible,
-      '显示 SFTP 与主机工具',
-      '隐藏 SFTP 与主机工具',
-      '只打开或收起面板',
+      input.sftpEditorOpen ? '取消隐藏 SFTP 与主机工具' : '显示 SFTP 与主机工具',
+      input.sftpEditorOpen ? '关闭编辑器后隐藏 SFTP 与主机工具' : '隐藏 SFTP 与主机工具',
+      input.sftpEditorOpen ? '不关闭当前文件，保留未保存的修改' : '只打开或收起面板',
       'sftp',
     ),
     panelItem(
@@ -90,15 +91,18 @@ export function buildCommandPaletteItems(input: PaletteModelInput): PaletteItem[
       '只打开或收起面板',
       'ai',
     ),
-    {
+  ];
+
+  if (!input.sftpEditorOpen) {
+    workspace.push({
       id: 'focus:ai-search',
       group: '工作区',
       label: '聚焦 AI 提问框',
       detail: '光标进入顶栏提问框，不会发送内容',
       keywords: 'AI 提问 Ctrl K',
       action: { type: 'focus-ai-search' },
-    },
-  ];
+    });
+  }
 
   if (input.demoLogAvailable) {
     workspace.push(

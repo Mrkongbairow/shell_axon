@@ -2151,30 +2151,96 @@ impl<'a> Drop for PartFileGuard<'a> {
     }
 }
 
+/// One terminal event per registered transfer, including early returns and dropped futures.
+/// Keep the last confirmed chunk counters; never include a local path in a broadcast error.
 struct TransferGuard<'a> {
     manager: &'a TransferManager,
-    transfer_id: String,
-    armed: bool,
+    sink: Arc<dyn SftpEventSink>,
+    cancel: Arc<AtomicBool>,
+    event: SftpTransferProgressEvent,
+    phase: TransferPhase,
+}
+
+enum TransferPhase {
+    Streaming,
+    Committing,
+    Complete,
 }
 
 impl<'a> TransferGuard<'a> {
-    fn new(manager: &'a TransferManager, transfer_id: String) -> Self {
-        Self {
+    fn register(
+        manager: &'a TransferManager,
+        sink: Arc<dyn SftpEventSink>,
+        transfer_id: &str,
+        session_id: &str,
+        generation: u64,
+        direction: &str,
+        filename: &str,
+    ) -> Result<Self, String> {
+        let cancel = manager.register_transfer(transfer_id, session_id, generation)?;
+        Ok(Self {
             manager,
-            transfer_id,
-            armed: true,
-        }
+            sink,
+            cancel,
+            phase: TransferPhase::Streaming,
+            event: SftpTransferProgressEvent {
+                transfer_id: transfer_id.to_string(),
+                session_id: session_id.to_string(),
+                generation,
+                direction: direction.to_string(),
+                filename: filename.to_string(),
+                bytes_completed: 0,
+                bytes_total: 0,
+                progress_percent: 0,
+                speed_formatted: String::new(),
+                status: "in_progress".to_string(),
+                error_message: None,
+            },
+        })
     }
-    fn disarm(&mut self) {
-        self.armed = false;
+
+    fn progress(&mut self, bytes: u64, total: u64, start: std::time::Instant) {
+        let elapsed = start.elapsed().as_secs_f64();
+        self.event.bytes_completed = bytes;
+        self.event.bytes_total = total;
+        self.event.progress_percent = bytes
+            .saturating_mul(100)
+            .checked_div(total)
+            .unwrap_or(0)
+            .min(100) as u8;
+        self.event.speed_formatted = if elapsed > 0.1 {
+            format_file_size((bytes as f64 / elapsed) as u64) + "/s"
+        } else {
+            "计算中...".to_string()
+        };
+        let _ = self.sink.emit_transfer_progress(&self.event);
+    }
+
+    fn complete(mut self, total: u64) {
+        self.phase = TransferPhase::Complete;
+        self.event.bytes_completed = total;
+        self.event.bytes_total = total;
+        self.event.progress_percent = 100;
+        self.event.speed_formatted = "完成".to_string();
     }
 }
 
-impl<'a> Drop for TransferGuard<'a> {
+impl Drop for TransferGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            self.manager.remove_transfer(&self.transfer_id);
+        self.manager.remove_transfer(&self.event.transfer_id);
+        // Once publication starts, a late cancellation cannot prove the target was unchanged.
+        let (status, message) = match self.phase {
+            TransferPhase::Complete => ("completed", None),
+            TransferPhase::Committing => ("failed", Some("提交结果未确认，请核对目标文件")),
+            TransferPhase::Streaming if self.cancel.load(Ordering::SeqCst) => ("cancelled", None),
+            TransferPhase::Streaming => ("failed", Some("传输未完成，请检查连接及文件状态")),
+        };
+        self.event.status = status.to_string();
+        self.event.error_message = message.map(str::to_string);
+        if status != "completed" {
+            self.event.speed_formatted = "0 B/s".to_string();
         }
+        let _ = self.sink.emit_transfer_progress(&self.event);
     }
 }
 
@@ -2742,23 +2808,25 @@ impl SftpManager {
         let norm = canonicalize_remote_path(&ticket.remote_path)?;
         let transfer_id = format!("xfer-up-{}", ticket.ticket_id);
 
+        let start_upload = || {
+            TransferGuard::register(
+                &self.transfers,
+                self.event_sink(),
+                &transfer_id,
+                &ticket.session_id,
+                ticket.session_generation,
+                "upload",
+                &ticket.display_filename,
+            )
+        };
         if is_demo {
-            let sink = self.event_sink();
-            let _ = sink.emit_transfer_progress(&SftpTransferProgressEvent {
-                transfer_id: transfer_id.clone(),
-                session_id: ticket.session_id.clone(),
-                generation: ticket.session_generation,
-                direction: "upload".to_string(),
-                filename: ticket.display_filename.clone(),
-                bytes_completed: ticket.size_bytes,
-                bytes_total: ticket.size_bytes,
-                progress_percent: 100,
-                speed_formatted: "10.0 MB/s".to_string(),
-                status: "completed".to_string(),
-                error_message: None,
-            });
+            let guard = start_upload()?;
+            let result = self.demo.create_file(&norm);
             let _ = std::fs::remove_file(&ticket.staging_path);
-            return self.demo.create_file(&norm);
+            if matches!(result, Ok(true)) {
+                guard.complete(ticket.size_bytes);
+            }
+            return result;
         }
 
         let handle = Self::validate_production_handle(
@@ -2812,13 +2880,8 @@ impl SftpManager {
             .await
             .map_err(|_| "暂存文件校验任务异常终止".to_string())??;
 
-        let cancel_token = self.transfers.register_transfer(
-            &transfer_id,
-            &ticket.session_id,
-            ticket.session_generation,
-        )?;
-
-        let mut xfer_guard = TransferGuard::new(&self.transfers, transfer_id.clone());
+        let mut xfer_guard = start_upload()?;
+        let cancel_token = xfer_guard.cancel.clone();
 
         let mut local_file = tokio::fs::File::from_std(verified_file);
 
@@ -2859,27 +2922,10 @@ impl SftpManager {
         let mut buffer = vec![0u8; CHUNK_SIZE];
         let mut transferred = 0u64;
         let total = ticket.size_bytes;
-        let sink = self.event_sink();
         let start_time = std::time::Instant::now();
 
         loop {
             if cancel_token.load(Ordering::SeqCst) || handle.is_disconnected() {
-                let _ = sink.emit_transfer_progress(&SftpTransferProgressEvent {
-                    transfer_id: transfer_id.clone(),
-                    session_id: ticket.session_id.clone(),
-                    generation: ticket.session_generation,
-                    direction: "upload".to_string(),
-                    filename: ticket.display_filename.clone(),
-                    bytes_completed: transferred,
-                    bytes_total: total,
-                    progress_percent: (transferred.saturating_mul(100))
-                        .checked_div(total)
-                        .unwrap_or(100)
-                        .min(100) as u8,
-                    speed_formatted: "0 B/s".to_string(),
-                    status: "cancelled".to_string(),
-                    error_message: Some("上传已被取消或连接断开".to_string()),
-                });
                 drop(remote_file);
                 remove_remote_temp_best_effort(&sftp, &remote_temp).await;
                 return Err("上传已被取消或连接断开".to_string());
@@ -2925,30 +2971,7 @@ impl SftpManager {
                 return Err(error);
             }
 
-            let elapsed = start_time.elapsed().as_secs_f64();
-            let speed = if elapsed > 0.1 {
-                format_file_size((transferred as f64 / elapsed) as u64) + "/s"
-            } else {
-                "计算中...".to_string()
-            };
-            let percent = (transferred.saturating_mul(100))
-                .checked_div(total)
-                .unwrap_or(100)
-                .min(100) as u8;
-
-            let _ = sink.emit_transfer_progress(&SftpTransferProgressEvent {
-                transfer_id: transfer_id.clone(),
-                session_id: ticket.session_id.clone(),
-                generation: ticket.session_generation,
-                direction: "upload".to_string(),
-                filename: ticket.display_filename.clone(),
-                bytes_completed: transferred,
-                bytes_total: total,
-                progress_percent: percent,
-                speed_formatted: speed,
-                status: "in_progress".to_string(),
-                error_message: None,
-            });
+            xfer_guard.progress(transferred, total, start_time);
         }
 
         if transferred != total || cancel_token.load(Ordering::SeqCst) || handle.is_disconnected() {
@@ -3010,6 +3033,11 @@ impl SftpManager {
             }
         }
 
+        if cancel_token.load(Ordering::SeqCst) || handle.is_disconnected() {
+            remove_remote_temp_best_effort(&sftp, &remote_temp).await;
+            return Err("上传在最终提交前被取消或连接断开".to_string());
+        }
+        xfer_guard.phase = TransferPhase::Committing;
         match bounded_remote(
             sftp.hardlink(&remote_temp, &norm),
             "原子提交远端上传文件失败",
@@ -3028,23 +3056,7 @@ impl SftpManager {
         }
         remove_remote_temp_best_effort(&sftp, &remote_temp).await;
 
-        xfer_guard.disarm();
-        self.transfers.remove_transfer(&transfer_id);
-
-        let _ = sink.emit_transfer_progress(&SftpTransferProgressEvent {
-            transfer_id: transfer_id.clone(),
-            session_id: ticket.session_id.clone(),
-            generation: ticket.session_generation,
-            direction: "upload".to_string(),
-            filename: ticket.display_filename.clone(),
-            bytes_completed: total,
-            bytes_total: total,
-            progress_percent: 100,
-            speed_formatted: "完成".to_string(),
-            status: "completed".to_string(),
-            error_message: None,
-        });
-
+        xfer_guard.complete(total);
         Ok(true)
     }
 
@@ -3102,11 +3114,16 @@ impl SftpManager {
         let part_path = parent_dir.join(part_filename);
 
         let mut part_guard = PartFileGuard::new(&part_path);
-        let cancel_token =
-            self.transfers
-                .register_transfer(&transfer_id, session_id, generation)?;
-        let mut xfer_guard = TransferGuard::new(&self.transfers, transfer_id.clone());
-        let sink = self.event_sink();
+        let mut xfer_guard = TransferGuard::register(
+            &self.transfers,
+            self.event_sink(),
+            &transfer_id,
+            session_id,
+            generation,
+            "download",
+            &filename,
+        )?;
+        let cancel_token = xfer_guard.cancel.clone();
 
         let part_path_for_open = part_path.clone();
         let part_std =
@@ -3130,24 +3147,13 @@ impl SftpManager {
                 .await
                 .map_err(|_| "同步本地临时下载文件失败".to_string())?;
             drop(local_part);
+            if cancel_token.load(Ordering::SeqCst) {
+                return Err("下载在最终提交前被取消".to_string());
+            }
+            xfer_guard.phase = TransferPhase::Committing;
             atomic_replace_or_fail(&part_path, dest_path)?;
             part_guard.disarm();
-            xfer_guard.disarm();
-            self.transfers.remove_transfer(&transfer_id);
-
-            let _ = sink.emit_transfer_progress(&SftpTransferProgressEvent {
-                transfer_id: transfer_id.clone(),
-                session_id: session_id.to_string(),
-                generation,
-                direction: "download".to_string(),
-                filename,
-                bytes_completed: content.len() as u64,
-                bytes_total: content.len() as u64,
-                progress_percent: 100,
-                speed_formatted: "完成".to_string(),
-                status: "completed".to_string(),
-                error_message: None,
-            });
+            xfer_guard.complete(content.len() as u64);
             return Ok(transfer_id);
         }
 
@@ -3180,23 +3186,6 @@ impl SftpManager {
         loop {
             if cancel_token.load(Ordering::SeqCst) || handle.is_disconnected() {
                 drop(local_part);
-                let _ = sink.emit_transfer_progress(&SftpTransferProgressEvent {
-                    transfer_id: transfer_id.clone(),
-                    session_id: session_id.to_string(),
-                    generation,
-                    direction: "download".to_string(),
-                    filename: filename.clone(),
-                    bytes_completed: transferred,
-                    bytes_total: if total_size > 0 {
-                        total_size
-                    } else {
-                        transferred
-                    },
-                    progress_percent: 0,
-                    speed_formatted: "0 B/s".to_string(),
-                    status: "cancelled".to_string(),
-                    error_message: Some("下载已被取消或连接已断开".to_string()),
-                });
                 return Err("下载已被取消或连接已断开".to_string());
             }
 
@@ -3237,31 +3226,7 @@ impl SftpManager {
                 return Err("写入本地下载文件失败或超时".to_string());
             }
 
-            let elapsed = start_time.elapsed().as_secs_f64();
-            let speed = if elapsed > 0.1 {
-                format_file_size((transferred as f64 / elapsed) as u64) + "/s"
-            } else {
-                "计算中...".to_string()
-            };
-
-            let percent = (transferred.saturating_mul(100))
-                .checked_div(total_size)
-                .unwrap_or(0)
-                .min(100) as u8;
-
-            let _ = sink.emit_transfer_progress(&SftpTransferProgressEvent {
-                transfer_id: transfer_id.clone(),
-                session_id: session_id.to_string(),
-                generation,
-                direction: "download".to_string(),
-                filename: filename.clone(),
-                bytes_completed: transferred,
-                bytes_total: total_size,
-                progress_percent: percent,
-                speed_formatted: speed,
-                status: "in_progress".to_string(),
-                error_message: None,
-            });
+            xfer_guard.progress(transferred, total_size, start_time);
         }
 
         if transferred != total_size {
@@ -3301,29 +3266,10 @@ impl SftpManager {
             return Err("下载在最终提交前被取消或连接断开".to_string());
         }
 
+        xfer_guard.phase = TransferPhase::Committing;
         atomic_replace_or_fail(&part_path, dest_path)?;
         part_guard.disarm();
-        xfer_guard.disarm();
-        self.transfers.remove_transfer(&transfer_id);
-
-        let _ = sink.emit_transfer_progress(&SftpTransferProgressEvent {
-            transfer_id: transfer_id.clone(),
-            session_id: session_id.to_string(),
-            generation,
-            direction: "download".to_string(),
-            filename,
-            bytes_completed: transferred,
-            bytes_total: if total_size > 0 {
-                total_size
-            } else {
-                transferred
-            },
-            progress_percent: 100,
-            speed_formatted: "完成".to_string(),
-            status: "completed".to_string(),
-            error_message: None,
-        });
-
+        xfer_guard.complete(transferred);
         Ok(transfer_id)
     }
 }
@@ -4558,6 +4504,7 @@ mod native_revision_tests {
                     protocol: crate::hosts::model::HostProtocol::Ssh,
                     username: "fixture".into(),
                     auth_method: crate::hosts::model::AuthMethod::Password,
+                    serial_baud_rate: 115_200,
                     key_path: None,
                     group: String::new(),
                     os: "Linux".into(),
@@ -5483,13 +5430,126 @@ mod tests {
     }
 
     #[test]
+    fn transfer_guard_keeps_last_progress_and_emits_one_final_state() {
+        let mgr = TransferManager::new();
+        for (is_cancelled, committing, completed, expected) in [
+            (false, false, false, "failed"),
+            (true, false, false, "cancelled"),
+            (true, true, false, "failed"),
+            (true, true, true, "completed"),
+        ] {
+            let sink = Arc::new(InMemorySftpEventSink::new());
+            let mut guard = TransferGuard::register(
+                &mgr,
+                sink.clone(),
+                "transfer",
+                "session",
+                7,
+                "upload",
+                "test.txt",
+            )
+            .unwrap();
+            guard.progress(40, 100, std::time::Instant::now());
+            if committing {
+                guard.phase = TransferPhase::Committing;
+            }
+            if is_cancelled {
+                assert!(mgr.cancel_transfer("session", "transfer"));
+            }
+            if completed {
+                guard.complete(100);
+            } else {
+                drop(guard);
+            }
+            assert!(!mgr.cancel_transfer("session", "transfer"));
+            let events = sink.recorded_events();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].status, "in_progress");
+            let last = &events[1];
+            assert_eq!(last.status, expected);
+            assert_eq!(last.session_id, "session");
+            assert_eq!(last.generation, 7);
+            assert_eq!(last.direction, "upload");
+            assert_eq!(last.filename, "test.txt");
+            assert_eq!(last.transfer_id, "transfer");
+            assert_eq!(last.bytes_completed, if completed { 100 } else { 40 });
+            assert_eq!(last.bytes_total, 100);
+            assert_eq!(last.progress_percent, if completed { 100 } else { 40 });
+            assert_eq!(last.error_message.is_some(), expected == "failed");
+            if committing && !completed {
+                assert!(last
+                    .error_message
+                    .as_ref()
+                    .unwrap()
+                    .contains("核对目标文件"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn transfer_events_follow_actual_download_and_demo_upload_results() {
+        let mgr = SftpManager::new();
+        let sink = Arc::new(InMemorySftpEventSink::new());
+        mgr.set_event_sink(sink.clone());
+        let dest = mgr.staging_dir().join("transfer-test.txt");
+        let _cleanup = OwnedFileGuard::new(dest.clone());
+        let remote = "/var/www/nginx.conf";
+        let id = mgr
+            .execute_download(None, true, "s1", 4, remote, &dest)
+            .await
+            .unwrap();
+        let bytes = std::fs::read(&dest).unwrap();
+        assert!(!bytes.is_empty());
+        // Missing production handle fails after registration. A previous local file survives.
+        assert!(mgr
+            .execute_download(None, false, "s1", 4, remote, &dest)
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+        let ticket = UploadTicket {
+            ticket_id: "duplicate".into(),
+            proposal_id: ProposalId::new("demo-duplicate"),
+            session_id: "s1".into(),
+            session_generation: 4,
+            remote_path: remote.into(),
+            staging_path: dest.clone(),
+            size_bytes: bytes.len() as u64,
+            file_hash: hex::encode(sha2::Sha256::digest(&bytes)),
+            display_filename: "nginx.conf".into(),
+            created_at_utc: 1000,
+        };
+        assert!(mgr.execute_upload(None, true, &ticket).await.is_err());
+        assert!(!dest.exists());
+        let events = sink.recorded_events();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].transfer_id, id);
+        assert_eq!(events[0].status, "completed");
+        assert_eq!(events[0].bytes_completed, bytes.len() as u64);
+        assert_eq!(events[1].direction, "download");
+        assert_eq!(events[1].status, "failed");
+        assert_eq!(events[2].direction, "upload");
+        assert_eq!(events[2].status, "failed");
+    }
+
+    #[test]
     fn test_transfer_guard_cleanup_on_drop() {
         let mgr = TransferManager::new();
-        let _tok = mgr.register_transfer("guard-xfer", "s1", 1).unwrap();
+        let sink = Arc::new(InMemorySftpEventSink::new());
         {
-            let _guard = TransferGuard::new(&mgr, "guard-xfer".to_string());
-            // guard is armed; on drop, it removes the transfer record
+            let _guard = TransferGuard::register(
+                &mgr,
+                sink.clone(),
+                "guard-xfer",
+                "s1",
+                1,
+                "download",
+                "name.txt",
+            )
+            .unwrap();
         }
+        let events = sink.recorded_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].status, "failed");
         // Transfer slot freed: registering new one on same session works
         // even if 3 more are filled
         let _t2 = mgr.register_transfer("g2", "s1", 1).unwrap();

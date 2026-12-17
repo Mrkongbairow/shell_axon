@@ -165,6 +165,19 @@ impl PersistedPortForward {
             PortForwardOwner::Reservation => {}
         }
 
+        // Dynamic and remote forwarding need a live SSH channel, so an offline
+        // port reservation cannot represent either of them.
+        if self.forward_type == PortForwardType::Dynamic
+            && self.owner == PortForwardOwner::Reservation
+        {
+            return Err("动态 (SOCKS5) 转发必须绑定 SSH 主机，不能作为本地预留".to_string());
+        }
+        if self.forward_type == PortForwardType::Remote
+            && self.owner == PortForwardOwner::Reservation
+        {
+            return Err("远程 (Remote) 转发必须绑定 SSH 主机，不能作为本地预留".to_string());
+        }
+
         let temp_rule = self.to_validation_template();
         PortForwardManager::validate_rule(&temp_rule)?;
         Ok(())
@@ -701,6 +714,76 @@ mod tests {
         }
     }
 
+    /// Dynamic definitions are host-only and carry no fixed target.
+    #[test]
+    fn test_dynamic_forward_definition_rules() {
+        let dir = test_fixture_dir("dynamic-validation");
+        let mut store = PortForwardStore::new(Some(StorageManager::new(&dir)));
+
+        let mut dynamic = make_valid_rule("pf-dyn-1", "host-1");
+        dynamic.forward_type = PortForwardType::Dynamic;
+        dynamic.remote_target = String::new();
+        dynamic.validate().expect("dynamic host rule is valid");
+        store
+            .upsert(dynamic, 100)
+            .expect("dynamic host rule must persist");
+
+        let mut fixed_target = make_valid_rule("pf-dyn-2", "host-1");
+        fixed_target.forward_type = PortForwardType::Dynamic;
+        assert!(
+            fixed_target.validate().is_err(),
+            "dynamic rule must not carry a fixed target"
+        );
+
+        let mut reservation = make_reservation_rule("pf-dyn-3", 8090);
+        reservation.forward_type = PortForwardType::Dynamic;
+        reservation.remote_target = String::new();
+        assert!(
+            reservation.validate().is_err(),
+            "dynamic rule must not be an offline reservation"
+        );
+
+        let mut empty_local = make_valid_rule("pf-dyn-4", "host-1");
+        empty_local.remote_target = String::new();
+        assert!(
+            empty_local.validate().is_err(),
+            "local rule still requires a target"
+        );
+    }
+
+    /// Remote definitions are host-only, with a loopback-only local target.
+    #[test]
+    fn test_remote_forward_definition_rules() {
+        let dir = test_fixture_dir("remote-validation");
+        let mut store = PortForwardStore::new(Some(StorageManager::new(&dir)));
+
+        let mut remote = make_valid_rule("pf-rem-1", "host-1");
+        remote.forward_type = PortForwardType::Remote;
+        remote.remote_target = "127.0.0.1:3000".to_string();
+        remote.validate().expect("remote host rule is valid");
+        store
+            .upsert(remote, 100)
+            .expect("remote host rule must persist");
+
+        for target in ["localhost:3000", "0.0.0.0:3000", "10.0.0.5:3000", ""] {
+            let mut invalid = make_valid_rule("pf-rem-2", "host-1");
+            invalid.forward_type = PortForwardType::Remote;
+            invalid.remote_target = target.to_string();
+            assert!(
+                invalid.validate().is_err(),
+                "remote target {target:?} must be rejected"
+            );
+        }
+
+        let mut reservation = make_reservation_rule("pf-rem-3", 8090);
+        reservation.forward_type = PortForwardType::Remote;
+        reservation.remote_target = "127.0.0.1:3000".to_string();
+        assert!(
+            reservation.validate().is_err(),
+            "remote rule must not be an offline reservation"
+        );
+    }
+
     /// CORE01: Safe private validation template helper returns Paused with empty session/zero counters.
     #[test]
     fn test_safe_validation_template_status_and_counters() {
@@ -827,9 +910,10 @@ mod tests {
         let dir = test_fixture_dir("validation");
         let mut store = PortForwardStore::new(Some(StorageManager::new(&dir)));
 
-        // Remote forward type rejected
+        // Remote forwarding rejects a non-loopback local target
         let mut invalid_rule = make_valid_rule("pf-bad-1", "host-1");
         invalid_rule.forward_type = PortForwardType::Remote;
+        invalid_rule.remote_target = "10.0.0.5:80".to_string();
         assert!(store.upsert(invalid_rule, 100).is_err());
 
         // Low port rejected

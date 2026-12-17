@@ -170,8 +170,10 @@ describe('Jump route form clarity and discoverability', () => {
     expect(helpId).toBe('f-jump-help');
     const helpEl = target.querySelector(`#${helpId}`);
     expect(helpEl).not.toBeNull();
-    expect(helpEl?.textContent).toContain('直连由本电脑直接访问；配置跳板机时由跳板机解析并连接目标地址。');
-    expect(helpEl?.textContent).toContain('首次使用请先单独连接跳板机并信任其主机密钥。');
+    expect(helpEl?.textContent).toContain('直连由本电脑直接访问');
+    expect(helpEl?.textContent).toContain('最多 8 级 SSH 链');
+    expect(helpEl?.textContent).toContain('每一级都会独立校验主机密钥');
+    expect(helpEl?.textContent).toContain('首次使用请先单独连接每台跳板机并确认指纹。');
 
     // Advanced environment group note has truthful wording without direct connection claim
     const advSummary = target.querySelector('[data-testid="advanced-settings-summary"]') as HTMLElement;

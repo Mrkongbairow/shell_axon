@@ -18,19 +18,16 @@ use crate::hosts::model::{AuthMethod, HostProfile, HostProtocol};
 use crate::security::confirmation::FakeConfirmator;
 use crate::security::ids::ProposalId;
 use crate::session::transport::{SshExecOutput, SshSessionHandle};
-use crate::settings::secrets::{host_password_key, InMemorySecretStore, SecretStore};
+use crate::settings::secrets::{InMemorySecretStore, SecretStore};
 use crate::storage::StorageManager;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-const EXPECTED_TARGET_JOB: &str = "sftp-real-text-save-enable-20261109-14";
 const EXPECTED_IMAGE: &str = "shellaxon-e2e-sshd:sftp-atomic-20261109-08";
 const EXPECTED_IMAGE_ID: &str =
     "sha256:ca08efa03bc372433437d7a7c3b11ac6d61aaba53fb482eea76afdd0e3be7427";
-const EXPECTED_CANONICAL_FIXTURES_PREFIX: &str =
-    r"D:\irain\shell_axon\.agy-worker-state\sftp-real-text-save-enable-20261109-14.fixtures";
 const FIXED_FIXTURE_USER: &str = "shellaxon";
 const FIXED_FIXTURE_PASSWORD: &str = "shellaxon-e2e";
 
@@ -63,6 +60,46 @@ struct DockerFixtureConfig {
     fixtures_dir: PathBuf,
 }
 
+fn fixture_job(root: &Path, manifest: &Path) -> Option<String> {
+    let state = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()?
+        .join(".agy-worker-state");
+    let job = root.file_name()?.to_str()?.strip_suffix(".fixtures")?;
+    if job.is_empty()
+        || !job.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || !job
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+        || root.as_os_str() != state.join(format!("{job}.fixtures")).as_os_str()
+        || manifest.as_os_str() != root.join("docker-fixture-manifest.json").as_os_str()
+    {
+        return None;
+    }
+    Some(job.to_owned())
+}
+
+#[test]
+fn docker_manifest_is_scoped_to_the_current_fixture() {
+    let state = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join(".agy-worker-state");
+    let root = state.join("native-ci-1.fixtures");
+    let path = root.join("docker-fixture-manifest.json");
+    assert_eq!(fixture_job(&root, &path).as_deref(), Some("native-ci-1"));
+    assert!(fixture_job(&state.join("other.fixtures"), &path).is_none());
+    assert!(fixture_job(&root, &root.join("other.json")).is_none());
+    for bad in [
+        "..",
+        "bad.name.fixtures",
+        "nested/other.fixtures",
+        "x/../y.fixtures",
+    ] {
+        let dir = state.join(bad);
+        assert!(fixture_job(&dir, &dir.join("docker-fixture-manifest.json")).is_none());
+    }
+}
+
 impl DockerFixtureConfig {
     fn load_or_fail() -> Self {
         let manifest_env = std::env::var("SHELLAXON_DOCKER_MANIFEST").unwrap_or_else(|_| {
@@ -73,6 +110,15 @@ impl DockerFixtureConfig {
         });
 
         let manifest_path = PathBuf::from(manifest_env.trim());
+        let root = PathBuf::from(
+            std::env::var_os("SHELLAXON_TEST_FIXTURES_DIR")
+                .expect("DOCKER FIXTURE REFUSAL: Missing SHELLAXON_TEST_FIXTURES_DIR"),
+        );
+        let job = fixture_job(&root, &manifest_path).expect(
+            "DOCKER FIXTURE REFUSAL: Expected the current job's manifest in .agy-worker-state",
+        );
+        crate::runtime_profile::check_path_and_ancestors_for_links(&manifest_path)
+            .expect("DOCKER FIXTURE REFUSAL: Linked fixture path");
         if !manifest_path.is_file() {
             panic!(
                 "DOCKER FIXTURE REFUSAL: Manifest file does not exist or is not a file: {:?}",
@@ -95,43 +141,22 @@ impl DockerFixtureConfig {
                 );
             });
 
-        // 1. Exact target job and labels
-        if manifest.target_job != EXPECTED_TARGET_JOB || manifest.job_label != EXPECTED_TARGET_JOB {
+        // Bind the manifest to the runner's directory, independently of its contents.
+        if manifest.target_job != job || manifest.job_label != job {
             panic!(
                 "DOCKER FIXTURE REFUSAL: Target job mismatch. Expected '{}', got target_job='{}', job_label='{}'.",
-                EXPECTED_TARGET_JOB, manifest.target_job, manifest.job_label
+                job, manifest.target_job, manifest.job_label
             );
         }
 
         // 2. Absolute canonical fixture root under this project
-        let raw_fixture_root = PathBuf::from(&manifest.fixture_root);
-        if !raw_fixture_root.is_dir() {
-            panic!(
-                "DOCKER FIXTURE REFUSAL: Fixture root '{:?}' is not an existing directory.",
-                raw_fixture_root
-            );
-        }
-        let canonical_fixture_root = std::fs::canonicalize(&raw_fixture_root).unwrap_or_else(|e| {
-            panic!(
-                "DOCKER FIXTURE REFUSAL: Failed to canonicalize fixture root '{:?}': {}",
-                raw_fixture_root, e
-            );
-        });
-        let expected_canonical_root = std::fs::canonicalize(Path::new(
-            EXPECTED_CANONICAL_FIXTURES_PREFIX,
-        ))
-        .unwrap_or_else(|e| {
-            panic!(
-                "DOCKER FIXTURE REFUSAL: Failed to canonicalize expected fixture root '{}': {}",
-                EXPECTED_CANONICAL_FIXTURES_PREFIX, e
-            );
-        });
-        if canonical_fixture_root != expected_canonical_root {
-            panic!(
-                "DOCKER FIXTURE REFUSAL: Fixture root mismatch. Expected '{:?}', got '{:?}'.",
-                expected_canonical_root, canonical_fixture_root
-            );
-        }
+        assert_eq!(
+            Path::new(&manifest.fixture_root).as_os_str(),
+            root.as_os_str(),
+            "DOCKER FIXTURE REFUSAL: Fixture root mismatch"
+        );
+        let canonical_fixture_root = std::fs::canonicalize(&root)
+            .expect("DOCKER FIXTURE REFUSAL: Cannot canonicalize fixture root");
 
         // 3. Container ID and Image
         if manifest.container_id.len() != 64
@@ -359,10 +384,6 @@ where
         let host_id = format!("docker-{test_name}-{}", config.nonce);
         tracker.set_host_id(host_id.clone());
 
-        secrets
-            .set_secret(&host_password_key(&host_id), &config.password)
-            .expect("store fixture password");
-
         let now = chrono::Utc::now().timestamp();
 
         state
@@ -384,6 +405,7 @@ where
             protocol: HostProtocol::Ssh,
             username: config.user.clone(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "docker-e2e".to_string(),
             os: "Linux".to_string(),
@@ -394,6 +416,12 @@ where
             created_at_utc: now,
             updated_at_utc: now,
         };
+        crate::settings::secrets::set_bound_host_password(
+            secrets.as_ref(),
+            &host_profile,
+            &config.password,
+        )
+        .unwrap();
         state
             .hosts
             .lock()

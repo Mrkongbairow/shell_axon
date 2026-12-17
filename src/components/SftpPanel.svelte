@@ -2,8 +2,9 @@
   import { onMount, onDestroy } from 'svelte';
   import SftpTextEditor from './SftpTextEditor.svelte';
   import SavedPortForwardPanel from './SavedPortForwardPanel.svelte';
+  import { downloadableFiles, MAX_DOWNLOAD_SELECTION, TransferHistory } from '../services/sftpTransfers';
   import type { DemoApprovalResult } from '../types/security';
-  import type { SftpFileItem, TransferQueueItem, PortForwardRule, HostProcessItem, DockerContainerItem, CronTaskItem, SessionStatus, HostToolTab } from '../types/workspace';
+  import type { SftpFileItem, TransferQueueItem, PortForwardRule, HostProcessItem, DockerContainerItem, CronTaskItem, SessionStatus, HostToolTab, HostProtocol } from '../types/workspace';
   import { normalizeHostToolTab } from '../types/workspace';
   import {
     listPortForwards,
@@ -52,6 +53,7 @@
       onApprovalError?: (message: string) => void;
     }) => void;
     activeHostId?: string;
+    activeHostProtocol?: HostProtocol;
     activeHostName?: string;
     activeSessionId?: string;
     activeSessionStatus?: SessionStatus;
@@ -70,9 +72,10 @@
     onPrefillCommand,
     onReviewCommand,
     activeHostId,
+    activeHostProtocol,
     activeHostName,
-    activeSessionId,
-    activeSessionStatus,
+    activeSessionId: selectedSessionId,
+    activeSessionStatus: selectedSessionStatus,
     activeSessionGeneration,
     restoredPath,
     onPathConfirmed,
@@ -82,6 +85,11 @@
     onTabChange,
   }: Props = $props();
 
+  // A live local terminal, serial port or RDP viewer is not an SSH tool
+  // session. Keep the editor mounted, but retire its active owner until return.
+  const supportsSshTools = $derived(activeHostProtocol === undefined || activeHostProtocol === 'SSH');
+  const activeSessionId = $derived(supportsSshTools ? selectedSessionId : undefined);
+  const activeSessionStatus = $derived(supportsSshTools ? selectedSessionStatus : undefined);
   let showToolsMenu = $state(false);
   /**
    * Current remote directory.
@@ -92,8 +100,10 @@
    */
   let confirmedPath = $state<string | null>(null);
   let currentPath = $state('');
-  /** No file is selected until the user selects one. */
-  let selectedFile = $state<string | null>(null);
+  let selectedFiles = $state(new Set<string>());
+  let downloadStep = $state<{ index: number; total: number; name: string; stopping: boolean } | null>(null);
+  let selectionFeedback = $state<{ text: string; error: boolean } | null>(null);
+  let selectionRevision = 0;
   let sftpFiles = $state<SftpFileItem[]>([]);
   let sftpLoading = $state(false);
   let sftpError = $state<string | null>(null);
@@ -127,7 +137,14 @@
       canonicalizeRemotePath(currentPath) === confirmedPath
   );
   let firstTransfer = $derived(transfers[0]);
-  let selectedEntry = $derived(sftpFiles.find((file) => file.name === selectedFile) ?? null);
+  const downloadPaths = $derived(downloadableFiles(confirmedPath, sftpFiles));
+  // Only explicit picks may follow a link. The header checkbox covers direct files.
+  const bulkNames = $derived(sftpFiles
+    .filter(file => !file.isSymlink && downloadPaths.has(file.name))
+    .map(file => file.name));
+  const canSelectAll = $derived(bulkNames.length > 0 && bulkNames.length <= MAX_DOWNLOAD_SELECTION);
+  const allSelected = $derived(canSelectAll && bulkNames.every(name => selectedFiles.has(name)));
+  const canDownload = $derived(isActionTargetValid && !downloadStep && selectedFiles.size > 0);
 
   // ---------------------------------------------------------------------------
   // Transfer queue (driven by real native progress events)
@@ -136,31 +153,25 @@
   /** Transfers observed for the current session, newest first. */
   let liveTransfers = $state<SftpTransferProgressEvent[]>([]);
   let unlistenTransferProgress: (() => void) | null = null;
-  /** Session id the queue belongs to, so a switch clears stale rows. */
-  let transferQueueSessionId: string | null = null;
-
-  /** Maximum rows kept, so a long transfer history cannot grow without bound. */
-  const MAX_TRANSFER_ROWS = 50;
+  let transferHistory = new TransferHistory();
+  let cancelRequests = $state<string[]>([]);
+  let cancelFeedback = $state<{ id: string; message: string } | null>(null);
+  const sftpOwner = $derived(sftpReady
+    ? JSON.stringify([activeHostId, activeSessionId, activeSessionGeneration])
+    : null);
+  let transferOwner: string | null = null;
 
   function applyTransferProgress(event: SftpTransferProgressEvent) {
-    // Ignore anything not belonging to the session on screen. Without this check a
-    // transfer from a previous connection would keep animating after a reconnect.
-    if (activeSessionId && event.sessionId && event.sessionId !== activeSessionId) {
-      return;
+    if (isHostToolsDestroyed || !sftpOwner || transferOwner !== sftpOwner ||
+        event.sessionId !== activeSessionId || !Number.isSafeInteger(event.generation) || event.generation < 1 ||
+        (activeSessionGeneration !== undefined && activeSessionGeneration !== event.generation)) return;
+    const next = transferHistory.update(liveTransfers, event);
+    if (next === liveTransfers) return;
+    liveTransfers = next;
+    if (event.status !== 'in_progress') {
+      cancelRequests = cancelRequests.filter(id => id !== event.transferId);
+      if (cancelFeedback?.id === event.transferId) cancelFeedback = null;
     }
-
-    const existingIndex = liveTransfers.findIndex((t) => t.transferId === event.transferId);
-    if (existingIndex >= 0) {
-      const existing = liveTransfers[existingIndex]!;
-      // A superseded generation must not overwrite the current row.
-      if (event.generation < existing.generation) return;
-      const next = [...liveTransfers];
-      next[existingIndex] = event;
-      liveTransfers = next;
-      return;
-    }
-
-    liveTransfers = [event, ...liveTransfers].slice(0, MAX_TRANSFER_ROWS);
   }
 
   function clearFinishedTransfers() {
@@ -169,17 +180,30 @@
 
   /** Requests cancellation of an in-flight transfer. */
   async function handleCancelTransfer(transferId: string) {
-    if (!activeSessionId) return;
+    const pending = () => liveTransfers.find(t => t.transferId === transferId && t.status === 'in_progress');
+    const row = pending();
+    if (!row || !activeSessionId || !sftpOwner || transferOwner !== sftpOwner ||
+        cancelRequests.includes(transferId)) return;
+    const owner = transferHistory;
+    cancelRequests = [...cancelRequests, transferId];
+    cancelFeedback = null;
+    let message = '未找到正在进行的传输，请核对传输结果';
     try {
-      await cancelSftpTransfer(activeSessionId, transferId);
+      // Acknowledgement means the request was delivered. Only a native event can end the row.
+      if (await cancelSftpTransfer(activeSessionId, transferId)) return;
     } catch (err) {
-      sftpError = err instanceof Error ? err.message : String(err);
+      message = err instanceof Error ? err.message : String(err);
     }
+    if (isHostToolsDestroyed || owner !== transferHistory || !pending()) return;
+    cancelRequests = cancelRequests.filter(id => id !== transferId);
+    cancelFeedback = { id: transferId, message: `${row.filename} 取消失败：${message}` };
   }
 
   onMount(async () => {
     try {
-      unlistenTransferProgress = await listenSftpTransferProgress(applyTransferProgress);
+      const release = await listenSftpTransferProgress(applyTransferProgress);
+      if (isHostToolsDestroyed) release();
+      else unlistenTransferProgress = release;
     } catch {
       // Event subsystem unavailable; the queue simply stays empty.
     }
@@ -219,12 +243,14 @@
     }
   });
 
-  // A new session owns a new queue.
+  // A reconnect can reuse the previous session ID with a new generation.
   $effect(() => {
-    const sessionId = activeSessionId ?? null;
-    if (sessionId !== transferQueueSessionId) {
-      transferQueueSessionId = sessionId;
+    if (sftpOwner !== transferOwner) {
+      transferOwner = sftpOwner;
+      transferHistory = new TransferHistory();
       liveTransfers = [];
+      cancelRequests = [];
+      cancelFeedback = null;
     }
   });
 
@@ -430,6 +456,10 @@
   // browser alert and keeps the active host/path visible to the user.
   let previewFileName = $state<string | null>(null);
   let editorTarget = $state<{ hostId: string; hostName: string; sessionId: string; path: string; epoch: number; directory: number } | null>(null);
+
+  export function hasOpenTextEditor(): boolean {
+    return editorTarget !== null;
+  }
   let previewContent = $state('');
   let previewLoading = $state(false);
   let previewError = $state<string | null>(null);
@@ -503,7 +533,7 @@
   }
 
   async function reloadPorts(options?: { isReconciliation?: boolean; isRetry?: boolean }) {
-    if (activeToolTab !== 'ports' || isPortDestroyed) {
+    if (!supportsSshTools || activeToolTab !== 'ports' || isPortDestroyed) {
       portRegistryDirty = true;
       return;
     }
@@ -937,6 +967,7 @@
     const requestToken = ++sftpRequestId;
     const capturedEpoch = sftpContextEpoch;
     const capturedDirRevision = ++sftpDirectoryRevision;
+    resetSelection();
     closePreview();
     const capturedHostId = hostId;
     const capturedSessionId = sessionId;
@@ -972,7 +1003,6 @@
         snapshotEpoch = capturedEpoch;
         snapshotDirRevision = capturedDirRevision;
         snapshotPath = canonicalStored;
-        if (!sftpFiles.some((f) => f.name === selectedFile)) selectedFile = null;
         sftpLoading = false;
         capturedCallback?.(canonicalStored);
         return;
@@ -1008,7 +1038,6 @@
       snapshotEpoch = capturedEpoch;
       snapshotDirRevision = capturedDirRevision;
       snapshotPath = fallbackPath;
-      if (!sftpFiles.some((f) => f.name === selectedFile)) selectedFile = null;
       sftpLoading = false;
       capturedCallback?.(fallbackPath);
     } catch (err) {
@@ -1029,6 +1058,7 @@
     const requestToken = ++sftpRequestId;
     const capturedEpoch = sftpContextEpoch;
     const capturedDirRevision = ++sftpDirectoryRevision;
+    resetSelection();
     closePreview();
     const capturedHostId = activeHostId;
     const capturedSessionId = sessionId;
@@ -1061,7 +1091,6 @@
       snapshotEpoch = capturedEpoch;
       snapshotDirRevision = capturedDirRevision;
       snapshotPath = path;
-      if (!sftpFiles.some((f) => f.name === selectedFile)) selectedFile = null;
       capturedCallback?.(path);
     } catch (err) {
       if (isStale()) return;
@@ -1198,46 +1227,90 @@
     }
   }
 
-  async function handleDownload() {
-    if (!isActionTargetValid || !activeSessionId || !confirmedPath || !selectedEntry || selectedEntry.isDirectory) {
-      sftpError = '请选择一个文件后再下载';
-      return;
-    }
-    const capturedHostId = activeHostId;
-    const capturedSessionId = activeSessionId;
-    const capturedEpoch = sftpContextEpoch;
-    const capturedDirRevision = sftpDirectoryRevision;
-    const capturedDir = confirmedPath;
-    const capturedFileName = selectedEntry.name;
-    const targetPath = remoteChildPath(capturedFileName, capturedDir);
+  function resetSelection() {
+    // Invalidates the remaining dialogs, including after navigating away and back.
+    selectionRevision++;
+    selectedFiles = new Set();
+    downloadStep = null;
+    selectionFeedback = null;
+  }
 
+  function selectFile(name: string, additive: boolean) {
+    if (!isActionTargetValid || downloadStep || !downloadPaths.has(name)) return;
+    const next = additive ? new Set(selectedFiles) : new Set<string>();
+    if (next.has(name)) next.delete(name);
+    else if (next.size < MAX_DOWNLOAD_SELECTION) next.add(name);
+    else return;
+    resetSelection();
+    selectedFiles = next;
+    sftpNotice = null;
+  }
+
+  function toggleAllFiles() {
+    if (!isActionTargetValid || downloadStep || !canSelectAll) return;
+    const clear = allSelected;
+    resetSelection();
+    if (!clear) selectedFiles = new Set(bulkNames);
+    sftpNotice = null;
+  }
+
+  function captureSelection() {
+    if (!canDownload || !activeSessionId || !sftpOwner || activeToolTab !== 'sftp') return;
+    const targets = [...downloadPaths].filter(([name]) => selectedFiles.has(name));
+    if (targets.length !== selectedFiles.size || targets.length > MAX_DOWNLOAD_SELECTION) return;
+    const revision = ++selectionRevision;
+    const owner = sftpOwner;
+    const current = () => !isHostToolsDestroyed && revision === selectionRevision &&
+      owner === sftpOwner && activeToolTab === 'sftp' && isActionTargetValid;
+    selectionFeedback = null;
+    return { targets, current, sessionId: activeSessionId };
+  }
+
+  async function copySelectedPaths() {
+    const batch = captureSelection();
+    if (!batch) return;
+    try {
+      await navigator.clipboard.writeText(batch.targets.map(([, path]) => path).join('\n'));
+      if (batch.current()) selectionFeedback = { text: `已复制 ${batch.targets.length} 条远端路径`, error: false };
+    } catch {
+      if (batch.current()) selectionFeedback = { text: '复制失败，请检查剪贴板权限', error: true };
+    }
+  }
+
+  async function handleDownload() {
+    const batch = captureSelection();
+    if (!batch) return;
+    const { targets, current, sessionId } = batch;
+    const total = targets.length;
     sftpError = null;
     sftpNotice = null;
-    try {
-      await downloadSftpFile(capturedSessionId, targetPath);
-      if (
-        sftpContextEpoch !== capturedEpoch ||
-        sftpDirectoryRevision !== capturedDirRevision ||
-        activeSessionId !== capturedSessionId ||
-        activeHostId !== capturedHostId ||
-        confirmedPath !== capturedDir ||
-        !sftpReady
-      ) {
+    // Keep the native save dialog and overwrite decision for every individual file.
+    for (const [index, [name, path]] of targets.entries()) {
+      if (!current()) return;
+      downloadStep = { index: index + 1, total, name, stopping: false };
+      try {
+        await downloadSftpFile(sessionId, path);
+      } catch (err) {
+        if (!current()) return;
+        const reason = err instanceof Error ? err.message : String(err);
+        const cancelled = reason === '用户取消了下载保存';
+        const detail = cancelled ? '已取消保存' : `${name} 下载失败：${reason}`;
+        selectionFeedback = { text: `${detail}。已完成 ${index}/${total}，可继续下载所选文件`, error: !cancelled };
+        downloadStep = null;
         return;
       }
-      sftpNotice = `已安全下载 ${capturedFileName}`;
-    } catch (err) {
-      if (
-        sftpContextEpoch !== capturedEpoch ||
-        sftpDirectoryRevision !== capturedDirRevision ||
-        activeSessionId !== capturedSessionId ||
-        activeHostId !== capturedHostId ||
-        confirmedPath !== capturedDir
-      ) {
+      if (!current()) return;
+      const remaining = new Set(selectedFiles);
+      remaining.delete(name);
+      selectedFiles = remaining;
+      if (downloadStep.stopping && remaining.size > 0) {
+        selectionFeedback = { text: `已停止后续下载，已完成 ${index + 1}/${total}`, error: false };
+        downloadStep = null;
         return;
       }
-      sftpError = err instanceof Error ? err.message : String(err);
     }
+    downloadStep = null;
+    sftpNotice = total === 1 ? `已安全下载 ${targets[0]![0]}` : `已下载全部 ${total} 个文件`;
   }
 
   async function handleCreate(isDirectory: boolean) {
@@ -1480,7 +1553,7 @@
   }
 
   function openFullText() {
-    if (!isActionTargetValid || !activeSessionId || !activeHostId || !confirmedPath
+    if (editorTarget || !isActionTargetValid || !activeSessionId || !activeHostId || !confirmedPath
       || !previewFileName || previewDirPath !== confirmedPath
       || !sftpFiles.some(f => f.name === previewFileName && !f.isDirectory)) return;
     const owner = { hostId: activeHostId, hostName: activeHostName ?? activeHostId, sessionId: activeSessionId,
@@ -1611,7 +1684,8 @@
     const hostId = activeHostId;
     const sessionId = activeSessionId;
     const sessionStatus = activeSessionStatus;
-    const tab = activeToolTab;
+    const tab = supportsSshTools ? activeToolTab : undefined;
+    if (!supportsSshTools) showToolsMenu = false;
 
     const contextChanged =
       hostId !== observedPortHostId ||
@@ -1661,14 +1735,15 @@
       Boolean(sessionId) &&
       (sessionStatus === undefined || sessionStatus === 'connected');
 
-    if (!isConnected || !sessionId) {
+    if (tab !== 'sftp') resetSelection();
+    if (!isConnected || !sessionId || !sftpOwner) {
       observedSessionKey = null;
       sftpLoadedSessionKey = null;
       sftpContextEpoch += 1;
       sftpRequestId += 1;
       sftpDirectoryRevision += 1;
       sftpFiles = (!sessionId && files.length > 0) ? [...files] : [];
-      selectedFile = null;
+      resetSelection();
       confirmedPath = null;
       currentPath = '';
       snapshotHostId = undefined;
@@ -1688,7 +1763,7 @@
       return;
     }
 
-    const sessionKey = `${hostId ?? ''}:${sessionId}`;
+    const sessionKey = sftpOwner;
     if (observedSessionKey !== sessionKey) {
       observedSessionKey = sessionKey;
       sftpLoadedSessionKey = null;
@@ -1696,7 +1771,7 @@
       sftpRequestId += 1;
       sftpDirectoryRevision += 1;
       sftpFiles = [];
-      selectedFile = null;
+      resetSelection();
       confirmedPath = null;
       currentPath = '';
       snapshotHostId = undefined;
@@ -2591,7 +2666,7 @@
     }
   }
 
-  function handleFolderClick(file: SftpFileItem) {
+  function handleFolderClick(file: SftpFileItem, additive: boolean) {
     if (!activeSessionId) {
       if (file.isDirectory) {
         let next: string;
@@ -2605,11 +2680,11 @@
         }
         const canon = canonicalizeRemotePath(next);
         if (canon) {
-          selectedFile = null;
+          resetSelection();
           currentPath = canon;
         }
       } else {
-        selectedFile = file.name;
+        selectedFiles = new Set([file.name]);
       }
       return;
     }
@@ -2632,13 +2707,12 @@
         sftpError = '远端路径格式无效，必须是以 / 开头的绝对规范路径，禁止路径穿越及非法字符';
         return;
       }
-      selectedFile = null;
       currentPath = canon;
       if (sftpReady && activeSessionId) {
         void loadAndConfirmDirectory(activeSessionId, canon);
       }
     } else {
-      selectedFile = file.name;
+      selectFile(file.name, additive);
       if (previewFileName && previewFileName !== file.name) {
         closePreview();
       }
@@ -2654,7 +2728,7 @@
       const next = '/' + parts.join('/');
       const canon = canonicalizeRemotePath(next);
       if (canon) {
-        selectedFile = null;
+        resetSelection();
         currentPath = canon;
       }
       return;
@@ -2670,7 +2744,6 @@
       sftpError = '远端路径格式无效，必须是以 / 开头的绝对规范路径，禁止路径穿越及非法字符';
       return;
     }
-    selectedFile = null;
     currentPath = canon;
     if (sftpReady && activeSessionId) {
       void loadAndConfirmDirectory(activeSessionId, canon);
@@ -2701,36 +2774,40 @@
   style={height !== undefined ? `height: ${height}px;` : undefined}
 >
   <!-- Tool Tabs -->
-  <div class="tool-tab-bar" role="tablist">
-    <button
-      class="tool-tab"
-      class:active={activeToolTab === 'sftp'}
-      onclick={() => handleTabChange('sftp')}
-      role="tab"
-      aria-selected={activeToolTab === 'sftp'}
-      data-testid="tool-tab-sftp"
-    >SFTP</button>
-    {#if activeToolTab !== 'sftp'}
-      <span class="active-tool-name">
-        {activeToolTab === 'ports' ? '端口转发' : activeToolTab === 'processes' ? '进程' : activeToolTab === 'docker' ? 'Docker' : activeToolTab === 'snippets' ? '命令片段' : '定时任务'}
-      </span>
-    {/if}
-    <div class="tools-menu-wrap">
+  <div class="tool-tab-bar" role={supportsSshTools ? 'tablist' : 'group'}>
+    {#if !supportsSshTools}
+      <span class="active-tool-name">主机工具</span>
+    {:else}
       <button
-        class="tools-menu-trigger"
-        class:active={activeToolTab !== 'sftp'}
-        onclick={() => (showToolsMenu = !showToolsMenu)}
-        aria-expanded={showToolsMenu}
-        aria-haspopup="menu"
-      >主机工具 ▾</button>
-      <div class="advanced-tool-tabs" class:open={showToolsMenu} role="menu">
-        <button class="tool-tab" class:active={activeToolTab === 'processes'} onclick={() => handleTabChange('processes')} role="tab" aria-selected={activeToolTab === 'processes'} data-testid="tool-tab-processes">进程</button>
-        <button class="tool-tab" class:active={activeToolTab === 'docker'} onclick={() => handleTabChange('docker')} role="tab" aria-selected={activeToolTab === 'docker'} data-testid="tool-tab-docker">Docker</button>
-        <button class="tool-tab" class:active={activeToolTab === 'snippets'} onclick={() => handleTabChange('snippets')} role="tab" aria-selected={activeToolTab === 'snippets'} data-testid="tool-tab-snippets">命令片段</button>
-        <button class="tool-tab" class:active={activeToolTab === 'ports'} onclick={() => handleTabChange('ports')} role="tab" aria-selected={activeToolTab === 'ports'} data-testid="tool-tab-ports">端口转发</button>
-        <button class="tool-tab" class:active={activeToolTab === 'tasks'} onclick={() => handleTabChange('tasks')} role="tab" aria-selected={activeToolTab === 'tasks'} data-testid="tool-tab-tasks">定时任务</button>
+        class="tool-tab"
+        class:active={activeToolTab === 'sftp'}
+        onclick={() => handleTabChange('sftp')}
+        role="tab"
+        aria-selected={activeToolTab === 'sftp'}
+        data-testid="tool-tab-sftp"
+      >SFTP</button>
+      {#if activeToolTab !== 'sftp'}
+        <span class="active-tool-name">
+          {activeToolTab === 'ports' ? '端口转发' : activeToolTab === 'processes' ? '进程' : activeToolTab === 'docker' ? 'Docker' : activeToolTab === 'snippets' ? '命令片段' : '定时任务'}
+        </span>
+      {/if}
+      <div class="tools-menu-wrap">
+        <button
+          class="tools-menu-trigger"
+          class:active={activeToolTab !== 'sftp'}
+          onclick={() => (showToolsMenu = !showToolsMenu)}
+          aria-expanded={showToolsMenu}
+          aria-haspopup="menu"
+        >主机工具 ▾</button>
+        <div class="advanced-tool-tabs" class:open={showToolsMenu} role="menu">
+          <button class="tool-tab" class:active={activeToolTab === 'processes'} onclick={() => handleTabChange('processes')} role="tab" aria-selected={activeToolTab === 'processes'} data-testid="tool-tab-processes">进程</button>
+          <button class="tool-tab" class:active={activeToolTab === 'docker'} onclick={() => handleTabChange('docker')} role="tab" aria-selected={activeToolTab === 'docker'} data-testid="tool-tab-docker">Docker</button>
+          <button class="tool-tab" class:active={activeToolTab === 'snippets'} onclick={() => handleTabChange('snippets')} role="tab" aria-selected={activeToolTab === 'snippets'} data-testid="tool-tab-snippets">命令片段</button>
+          <button class="tool-tab" class:active={activeToolTab === 'ports'} onclick={() => handleTabChange('ports')} role="tab" aria-selected={activeToolTab === 'ports'} data-testid="tool-tab-ports">端口转发</button>
+          <button class="tool-tab" class:active={activeToolTab === 'tasks'} onclick={() => handleTabChange('tasks')} role="tab" aria-selected={activeToolTab === 'tasks'} data-testid="tool-tab-tasks">定时任务</button>
+        </div>
       </div>
-    </div>
+    {/if}
     <button
       class="collapse-tool-btn"
       title="隐藏主机工具面板"
@@ -2744,7 +2821,11 @@
     </button>
   </div>
 
-  {#if activeToolTab === 'sftp'}
+  {#if !supportsSshTools}
+    <div class="tool-status-box empty" role="status" data-testid="ssh-tools-unavailable">
+      {activeHostProtocol === 'TIL' ? '本地终端' : activeHostProtocol === 'Serial' ? '串口' : '远程桌面'}不支持 SFTP 和主机工具。请选择 SSH 主机。
+    </div>
+  {:else if activeToolTab === 'sftp'}
     <!-- SFTP Navigation and Toolbar -->
     <div class="sftp-toolbar">
       <div class="nav-controls">
@@ -2765,6 +2846,7 @@
         <input
           type="text"
           bind:value={currentPath}
+          oninput={resetSelection}
           aria-label="SFTP 路径"
           title={currentPath}
           onkeydown={(event) => {
@@ -2802,15 +2884,16 @@
         <button
           class="sftp-action-btn"
           title="下载选中文件"
+          aria-label={selectedFiles.size > 1 ? `下载选中的 ${selectedFiles.size} 个文件` : '下载选中文件'}
           onclick={handleDownload}
-          disabled={!isActionTargetValid || !selectedEntry || selectedEntry.isDirectory}
+          disabled={!canDownload}
         >
           <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
             <polyline points="7 10 12 15 17 10" />
             <line x1="12" y1="15" x2="12" y2="3" />
           </svg>
-          <span>下载</span>
+          <span>下载{selectedFiles.size > 1 ? ` (${selectedFiles.size})` : ''}</span>
         </button>
         <details class="sftp-secondary-details">
           <summary class="sftp-secondary-summary" title="新建操作" aria-label="新建操作">
@@ -2866,12 +2949,59 @@
         <div class="tool-status-box empty" data-testid="sftp-empty-dir">当前目录为空</div>
       {/if}
 
+      {#if downloadStep}
+        <div class="selection-bar" role="status">
+          <strong>下载 {downloadStep.index}/{downloadStep.total}</strong>
+          <span class="selection-name" title={downloadStep.name}>{downloadStep.name}</span>
+          {#if downloadStep.index < downloadStep.total}
+            <button
+              class="inline-btn"
+              onclick={() => { if (downloadStep) downloadStep.stopping = true; }}
+              disabled={downloadStep.stopping}
+            >{downloadStep.stopping ? '当前文件结束后停止' : '停止后续下载'}</button>
+          {/if}
+        </div>
+      {:else if selectedFiles.size > 0 && isActionTargetValid}
+        <div class="selection-bar">
+          <strong aria-live="polite">已选 {selectedFiles.size} 个文件</strong>
+          {#if selectedFiles.size === MAX_DOWNLOAD_SELECTION}
+            <span>已达上限</span>
+          {/if}
+          {#if selectedFiles.size > 1}
+            <span>逐个确认保存位置</span>
+          {/if}
+          <button class="inline-btn copy-paths" onclick={copySelectedPaths}>复制路径</button>
+          <button class="inline-btn" onclick={resetSelection}>清空选择</button>
+        </div>
+        {#if selectionFeedback}
+          <div class="tool-status-box" class:error={selectionFeedback.error} class:notice={!selectionFeedback.error}
+            role={selectionFeedback.error ? 'alert' : 'status'}>{selectionFeedback.text}</div>
+        {/if}
+      {/if}
+
       <!-- SFTP Table -->
       <div class="sftp-table-wrap">
         <table class="sftp-table">
           <thead>
             <tr>
-              <th class="col-name">名称</th>
+              <th class="col-name">
+                <div class="name-cell">
+                  <input
+                    type="checkbox"
+                    class="file-check"
+                    aria-label="全选当前目录的文件，跳过符号链接"
+                    title={bulkNames.length > MAX_DOWNLOAD_SELECTION ? `每次最多选择 ${MAX_DOWNLOAD_SELECTION} 个文件，请逐项勾选` : '全选当前目录的文件，跳过符号链接'}
+                    checked={allSelected}
+                    indeterminate={selectedFiles.size > 0 && !allSelected}
+                    disabled={!isActionTargetValid || !!downloadStep || !canSelectAll}
+                    onchange={toggleAllFiles}
+                  />
+                  名称
+                  {#if bulkNames.length > MAX_DOWNLOAD_SELECTION}
+                    <span>单次最多 {MAX_DOWNLOAD_SELECTION} 个</span>
+                  {/if}
+                </div>
+              </th>
               <th class="col-size">大小</th>
               <th class="col-perm">权限</th>
               <th class="col-date">修改时间</th>
@@ -2880,22 +3010,36 @@
           <tbody>
             {#each sftpFiles as file (file.name)}
               <tr
-                class:selected={selectedFile === file.name}
-                onclick={() => handleFolderClick(file)}
+                class:selected={selectedFiles.has(file.name)}
+                onclick={(event) => handleFolderClick(file, event.ctrlKey || event.metaKey)}
               >
                 <td class="col-name">
                   <div class="name-cell">
                     {#if file.isDirectory}
+                      <span class="file-check" aria-hidden="true"></span>
                       <svg class="file-icon folder" viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
                         <path d="M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z" />
                       </svg>
                     {:else}
+                      <input
+                        type="checkbox"
+                        class="file-check"
+                        aria-label={`选择文件 ${file.name}`}
+                        checked={selectedFiles.has(file.name)}
+                        disabled={!isActionTargetValid || !!downloadStep || !downloadPaths.has(file.name) ||
+                          (!selectedFiles.has(file.name) && selectedFiles.size >= MAX_DOWNLOAD_SELECTION)}
+                        onclick={(event) => event.stopPropagation()}
+                        onchange={() => selectFile(file.name, true)}
+                      />
                       <svg class="file-icon file" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
                         <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
                         <polyline points="13 2 13 9 20 9" />
                       </svg>
                     {/if}
                     <span class="file-name" title={file.name}>{file.name}</span>
+                    {#if file.isSymlink}
+                      <span class="file-link" title="符号链接，需单独选择">链接</span>
+                    {/if}
 
                     <div class="row-actions">
                       {#if !file.isDirectory}
@@ -2923,15 +3067,20 @@
             {#if liveTransfers.some((t) => t.status !== 'in_progress')}
               <button
                 class="transfer-clear"
-                onclick={(event) => { event.stopPropagation(); clearFinishedTransfers(); }}
+                onclick={(event) => { event.preventDefault(); event.stopPropagation(); clearFinishedTransfers(); }}
                 data-testid="btn-clear-transfers"
               >
-                清除已完成
+                清除已结束
               </button>
             {/if}
           </summary>
           <div class="transfer-items-list">
+            {#if cancelFeedback}
+              <div class="tool-status-box error" role="alert">{cancelFeedback.message}</div>
+            {/if}
             {#each liveTransfers as transfer (transfer.transferId)}
+              {@const direction = transfer.direction === 'upload' ? '上传' : '下载'}
+              {@const bytes = `${transfer.bytesCompleted} / ${transfer.bytesTotal} 字节`}
               <div class="transfer-item" data-testid={`transfer-${transfer.transferId}`}>
                 <svg class="file-icon file" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
                   <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
@@ -2940,12 +3089,19 @@
                 <span class="transfer-filename" title={transfer.filename}>
                   {transfer.direction === 'upload' ? '↑' : '↓'} {transfer.filename}
                 </span>
-                <div class="progress-bar-bg">
+                <div
+                  class="progress-bar-bg"
+                  role="progressbar"
+                  aria-label={`${direction} ${transfer.filename}`}
+                  aria-valuenow={transfer.progressPercent}
+                  aria-valuetext={`${transfer.progressPercent}% · ${bytes}`}
+                  title={bytes}
+                >
                   <div
                     class="progress-bar-fill"
                     class:transfer-failed={transfer.status === 'failed'}
-                    class:transfer-done={transfer.status === 'completed'}
-                    style={`width: ${transfer.status === 'failed' ? 100 : transfer.progressPercent}%`}
+                    class:transfer-cancelled={transfer.status === 'cancelled'}
+                    style={`width: ${transfer.progressPercent}%`}
                   ></div>
                 </div>
                 {#if transfer.status === 'failed'}
@@ -2959,11 +3115,13 @@
                   <span class="transfer-percent transfer-done">完成</span>
                 {:else}
                   <span class="transfer-percent">{transfer.progressPercent}%</span>
-                  <span class="transfer-speed">{transfer.speedFormatted}</span>
+                  {@const cancelling = cancelRequests.includes(transfer.transferId)}
+                  <span class="transfer-speed">{cancelling ? '已请求取消' : transfer.speedFormatted}</span>
                   <button
                     class="transfer-action"
                     title="取消传输"
-                    aria-label="取消传输"
+                    aria-label={`取消${direction} ${transfer.filename}`}
+                    disabled={cancelling}
                     onclick={() => handleCancelTransfer(transfer.transferId)}
                   >
                     <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
@@ -2983,8 +3141,9 @@
     <!-- Port Forwarding Tab -->
     <div class="tab-inner-container">
       <div class="tool-status-box warning">
-        仅支持本地 (Local) 转发且只监听 127.0.0.1。远程 (Remote) 与动态 (SOCKS) 转发尚未实现。
-        连接真实主机后创建的规则会经 SSH 建立数据通道；未连接时规则仅占用本地端口，不会转发任何流量。
+        转发规则均绑定到当前 SSH 会话：本地 (Local) 与动态 (SOCKS5) 只监听 127.0.0.1；
+        远程 (Remote) 由服务器监听其 127.0.0.1 并回连本机 127.0.0.1 目标。未连接时保存的规则
+        不会转发任何流量，也不会自动启动监听。
       </div>
 
       <!-- Primary Saved Persistent Port Forwarding Section -->
@@ -3793,6 +3952,46 @@
     overflow-y: auto;
   }
 
+  .selection-bar {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+    padding: 5px 12px;
+    background: var(--accent-teal-soft);
+    border-bottom: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 11px;
+  }
+
+  .selection-bar strong {
+    color: var(--text-primary);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .selection-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .copy-paths { margin-left: auto; }
+
+  .file-check {
+    flex: 0 0 13px;
+    width: 13px;
+    height: 13px;
+    margin: 0;
+    accent-color: var(--accent-teal);
+  }
+
+  .file-check:enabled { cursor: pointer; }
+  .file-check:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 2px; }
+
   .tool-status-box.warning {
     color: var(--status-amber);
     background: rgba(245, 158, 11, 0.08);
@@ -3931,6 +4130,12 @@
 
   .file-icon.file {
     color: var(--text-muted);
+  }
+
+  .file-link {
+    color: var(--text-muted);
+    font-size: 10px;
+    white-space: nowrap;
   }
 
   .file-name {
@@ -4107,8 +4312,8 @@
     background: var(--status-danger);
   }
 
-  .progress-bar-fill.transfer-done {
-    background: var(--accent-teal);
+  .progress-bar-fill.transfer-cancelled {
+    background: var(--text-muted);
   }
 
   .transfer-percent {

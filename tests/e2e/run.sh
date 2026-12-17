@@ -33,6 +33,11 @@ cd "$REPO_ROOT" || exit 2
 
 E2E_HOST="${SHELLAXON_E2E_HOST:-127.0.0.1}"
 E2E_PORT="${SHELLAXON_E2E_PORT:-2222}"
+if [[ "$E2E_HOST" != 127.0.0.1 || ! "$E2E_PORT" =~ ^[1-9][0-9]{3,4}$ ]] ||
+    (( E2E_PORT <= 1024 || E2E_PORT > 65535 )); then
+    echo "Expected a loopback fixture on an unprivileged port." >&2
+    exit 2
+fi
 
 TS="$(date +%Y-%m-%d-%H%M)"
 REPORT="$REPORTS_DIR/$TS.md"
@@ -125,13 +130,20 @@ run_suite() {
         cd "$CRATE_DIR" || exit 3
         if [ -n "$filter" ]; then
             SHELLAXON_E2E=1 env "$@" \
-                cargo test --locked --test e2e_docker "$filter" -- --nocapture --test-threads=1
+                cargo test --locked --test e2e_docker "$filter" -- --ignored --exact --nocapture --test-threads=1
         else
             SHELLAXON_E2E=1 env "$@" \
-                cargo test --locked --test e2e_docker -- --nocapture --test-threads=1
+                cargo test --locked --test e2e_docker -- --ignored --nocapture --test-threads=1 \
+                    --skip host_key_pin_phase_records_fingerprint \
+                    --skip host_key_change_after_container_reset_is_refused
         fi
     ) >"$outfile" 2>&1
-    return $?
+    local rc=$?
+    if (( rc == 0 )) && ! grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$outfile"; then
+        log "ERROR: no passing tests recorded for $label."
+        return 1
+    fi
+    return "$rc"
 }
 
 # Emits the "test <name> ... <status>" lines of a run as a markdown table body.
@@ -167,13 +179,6 @@ parse_results() {
 count_status() {
     local file="$1" status="$2" n
     n="$(parse_results "$file" | grep -cE "\\| ${status} \\|$")" || n=0
-    printf '%s' "${n:-0}"
-}
-
-# Counts tests that reported an explicit skip reason.
-count_skips() {
-    local file="$1" n
-    n="$(parse_results "$file" | grep -cF '[e2e] SKIP')" || n=0
     printf '%s' "${n:-0}"
 }
 
@@ -264,7 +269,7 @@ overall="PASS"
     echo "| --- | --- |"
     parse_results "$PHASE_A"
     echo
-    echo "Summary: $(count_status "$PHASE_A" ok) ok, $(count_status "$PHASE_A" FAILED) failed, $(count_skips "$PHASE_A") skipped (phase-gated)."
+    echo "Summary: $(count_status "$PHASE_A" ok) ok, $(count_status "$PHASE_A" FAILED) failed. Host key rotation runs separately in phases B and C."
     echo
     echo "### Phase B — host-key pin (fingerprint capture)"
     echo
@@ -313,8 +318,7 @@ overall="PASS"
     echo
     echo "## Notes"
     echo
-    echo "- Tests are skippable when the fixture is absent, but never skipped by"
-    echo "  default: with \`SHELLAXON_E2E=1\` an unreachable target is a hard failure."
+    echo "- This run explicitly enables Docker tests. An unreachable fixture fails the run."
     echo "- The fixture binds to \`127.0.0.1\` only; it is never reachable from the"
     echo "  network."
 } >"$REPORT"

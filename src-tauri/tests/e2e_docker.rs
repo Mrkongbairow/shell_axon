@@ -6,27 +6,19 @@
 //! Nothing here is mocked: the assertions observe bytes that crossed a real SSH
 //! connection.
 //!
-//! ## Gating (skippable, but not skipped by default)
+//! ## Explicit opt-in
 //!
-//! The suite must not break `cargo test` on a machine without Docker, yet it must
-//! actually run in the end-to-end context. It therefore probes the fixture:
-//!
-//! * fixture reachable  -> **run** (this is the default whenever the container is up),
-//! * fixture down, `SHELLAXON_E2E` unset -> **skip** with a printed reason,
-//! * fixture down, `SHELLAXON_E2E=1` -> **run and fail loudly** (the runner sets this
-//!   so a fixture that failed to start is a hard error, never a silent pass).
-//!
-//! The tests are never `#[ignore]`d, so they are not skipped by default.
+//! Ordinary cargo test runs report these as ignored and never probe a port.
+//! The fixture runner sets `SHELLAXON_E2E=1` and selects `--ignored`. A missing
+//! fixture or a phase mismatch must fail the requested run.
 //!
 //! ## Phase-gated host-key tests
 //!
 //! `host_key_change_after_container_reset_is_refused` needs a *changed* host key,
 //! which only happens after `docker compose down -v && up`. That two-phase
 //! lifecycle is driven by `tests/e2e/run.sh` through `SHELLAXON_E2E_PHASE`; when
-//! the phase is not requested the test skips with an explicit reason rather than
-//! pretending it ran.
+//! running the main suite the runner filters out both phase-specific tests.
 
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -44,13 +36,13 @@ use shellaxon_lib::session::pty::{
     run_pty_actor, InMemoryEventSink, PtyOutputSinks, PtySessionHandle, TerminalEventSink,
     TerminalOutputEvent, TerminalStateEvent,
 };
-use shellaxon_lib::session::sftp::{SftpManager, UploadTicket};
+use shellaxon_lib::session::sftp::{InMemorySftpEventSink, SftpManager, UploadTicket};
 use shellaxon_lib::session::transport::{
     ConnectionAttemptOutcome, SshSessionHandle, SshTransportHandler, TransportConfig,
     TransportError,
 };
 use shellaxon_lib::settings::secrets::{
-    host_password_key, host_private_key_key, InMemorySecretStore, SecretStore,
+    host_private_key_key, set_bound_host_password, InMemorySecretStore, SecretStore,
 };
 use tokio::sync::mpsc;
 
@@ -66,10 +58,11 @@ fn e2e_host() -> String {
 }
 
 fn e2e_port() -> u16 {
-    std::env::var("SHELLAXON_E2E_PORT")
+    let port = std::env::var("SHELLAXON_E2E_PORT").unwrap_or_else(|_| "2222".into());
+    port.parse()
         .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2222)
+        .filter(|p| *p > 1024)
+        .expect("Expected an unprivileged local SSH fixture port")
 }
 
 fn e2e_user() -> String {
@@ -96,45 +89,16 @@ fn unique(tag: &str) -> String {
     format!("{}-{}", tag, &id[..10])
 }
 
-/// True when something is listening on the fixture port.
-fn fixture_reachable() -> bool {
-    let addr = format!("{}:{}", e2e_host(), e2e_port());
-    match addr.to_socket_addrs() {
-        Ok(mut addrs) => match addrs.next() {
-            Some(sa) => TcpStream::connect_timeout(&sa, Duration::from_millis(750)).is_ok(),
-            None => false,
-        },
-        Err(_) => false,
-    }
-}
-
-/// Decides whether a test should run. `Err` carries the skip reason.
-fn should_run() -> Result<(), String> {
-    if fixture_reachable() {
-        Ok(())
-    } else if forced() {
-        // The runner demanded the fixture; an unreachable target is a hard error
-        // surfaced by the test body rather than a silent skip.
-        Ok(())
-    } else {
-        Err(format!(
-            "fixture not reachable at {}:{} — start it with \
-             `docker compose -f tests/e2e/sshd/docker-compose.yml up -d --build` \
-             (or set SHELLAXON_E2E=1 to require it)",
-            e2e_host(),
-            e2e_port()
-        ))
-    }
-}
-
-/// Early-returns from a test when the fixture is absent and not forced.
-macro_rules! require_fixture {
-    () => {
-        if let Err(reason) = should_run() {
-            eprintln!("[e2e] SKIP: {reason}");
-            return;
-        }
-    };
+fn require_fixture() {
+    assert!(
+        forced(),
+        "Set SHELLAXON_E2E=1 only for an owned Docker fixture"
+    );
+    assert_eq!(
+        e2e_host(),
+        "127.0.0.1",
+        "Only the loopback fixture is supported"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -165,6 +129,7 @@ fn base_host() -> HostProfile {
         is_favorite: false,
         is_demo: false,
         latency_ms: 1,
+        serial_baud_rate: 115_200,
         created_at_utc: 0,
         updated_at_utc: 0,
     }
@@ -206,11 +171,6 @@ async fn connect_with(
 ) -> Conn {
     let known_hosts = KnownHostsStore::new(None);
     let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-    if let Some(p) = password {
-        secrets
-            .set_secret(&host_password_key("e2e-target"), p)
-            .expect("store password");
-    }
     if let Some(k) = private_key {
         secrets
             .set_secret(&host_private_key_key("e2e-target"), k)
@@ -219,6 +179,9 @@ async fn connect_with(
 
     let mut host = base_host();
     host.auth_method = auth;
+    if let Some(password) = password {
+        set_bound_host_password(secrets.as_ref(), &host, password).expect("store password");
+    }
     if let Some(p) = key_path {
         host.key_path = Some(p.to_string());
     }
@@ -300,16 +263,15 @@ async fn run_exec(conn: &Conn, command: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn password_auth_requires_trust_then_connects() {
-    require_fixture!();
+    require_fixture();
 
     let known_hosts = KnownHostsStore::new(None);
     let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-    secrets
-        .set_secret(&host_password_key("e2e-target"), &e2e_password())
-        .unwrap();
-    let handler = SshTransportHandler::new(known_hosts.clone(), secrets, transport_config());
     let host = base_host();
+    set_bound_host_password(secrets.as_ref(), &host, &e2e_password()).unwrap();
+    let handler = SshTransportHandler::new(known_hosts.clone(), secrets, transport_config());
 
     // First contact: refuse to authenticate until the key is explicitly trusted.
     let cancel = Arc::new(AtomicBool::new(false));
@@ -351,17 +313,16 @@ async fn password_auth_requires_trust_then_connects() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn wrong_password_is_reported_honestly() {
-    require_fixture!();
+    require_fixture();
 
     let known_hosts = KnownHostsStore::new(None);
     let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-    secrets
-        .set_secret(&host_password_key("e2e-target"), &e2e_password())
-        .unwrap();
+    let host = base_host();
+    set_bound_host_password(secrets.as_ref(), &host, &e2e_password()).unwrap();
     let handler =
         SshTransportHandler::new(known_hosts.clone(), secrets.clone(), transport_config());
-    let host = base_host();
 
     // Pin the key first (the host-key gate runs before authentication).
     let cancel = Arc::new(AtomicBool::new(false));
@@ -379,12 +340,7 @@ async fn wrong_password_is_reported_honestly() {
     }
 
     // Now supply a wrong password.
-    secrets
-        .set_secret(
-            &host_password_key("e2e-target"),
-            "definitely-not-the-password",
-        )
-        .unwrap();
+    set_bound_host_password(secrets.as_ref(), &host, "definitely-not-the-password").unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     match handler.connect(&host, "sess-badpw", &cancel, now()).await {
         ConnectionAttemptOutcome::Failed { error } => match error {
@@ -403,8 +359,9 @@ async fn wrong_password_is_reported_honestly() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn key_file_auth_succeeds_after_authorized_key_install() {
-    require_fixture!();
+    require_fixture();
 
     // Generate a throwaway ed25519 keypair and install its public half over a
     // password session, so key authentication is exercised against the real sshd
@@ -444,8 +401,9 @@ async fn key_file_auth_succeeds_after_authorized_key_install() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn unauthorized_key_is_reported_honestly() {
-    require_fixture!();
+    require_fixture();
 
     // A key that was never installed on the target must be rejected, and the
     // error must name the key-file method.
@@ -493,8 +451,9 @@ async fn unauthorized_key_is_reported_honestly() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn refused_port_is_reported_distinctly() {
-    require_fixture!();
+    require_fixture();
 
     // Bind then drop a listener to obtain a port nothing is listening on: the
     // connection attempt must be reported as refused, not as a timeout or a DNS
@@ -505,14 +464,11 @@ async fn refused_port_is_reported_distinctly() {
 
     let known_hosts = KnownHostsStore::new(None);
     let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-    secrets
-        .set_secret(&host_password_key("e2e-target"), &e2e_password())
-        .unwrap();
-    let handler = SshTransportHandler::new(known_hosts, secrets, transport_config());
-
     let mut host = base_host();
     host.host = "127.0.0.1".to_string();
     host.port = dead_port;
+    set_bound_host_password(secrets.as_ref(), &host, &e2e_password()).unwrap();
+    let handler = SshTransportHandler::new(known_hosts, secrets, transport_config());
 
     let cancel = Arc::new(AtomicBool::new(false));
     match handler.connect(&host, "sess-refused", &cancel, now()).await {
@@ -527,19 +483,17 @@ async fn refused_port_is_reported_distinctly() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn dns_failure_is_reported_distinctly() {
-    require_fixture!();
+    require_fixture();
 
     let known_hosts = KnownHostsStore::new(None);
     let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-    secrets
-        .set_secret(&host_password_key("e2e-target"), &e2e_password())
-        .unwrap();
-    let handler = SshTransportHandler::new(known_hosts, secrets, transport_config());
-
     let mut host = base_host();
     // `.invalid` is reserved (RFC 2606) and must never resolve.
     host.host = "shellaxon-e2e.invalid".to_string();
+    set_bound_host_password(secrets.as_ref(), &host, &e2e_password()).unwrap();
+    let handler = SshTransportHandler::new(known_hosts, secrets, transport_config());
 
     let cancel = Arc::new(AtomicBool::new(false));
     match handler.connect(&host, "sess-dns", &cancel, now()).await {
@@ -554,18 +508,17 @@ async fn dns_failure_is_reported_distinctly() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn host_key_mismatch_is_refused_not_autotrusted() {
-    require_fixture!();
+    require_fixture();
 
     // Pin a deliberately wrong fingerprint for the real endpoint; the connection
     // must then fail closed instead of trusting whatever the server presents.
     let known_hosts = KnownHostsStore::new(None);
     let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-    secrets
-        .set_secret(&host_password_key("e2e-target"), &e2e_password())
-        .unwrap();
-    let handler = SshTransportHandler::new(known_hosts.clone(), secrets, transport_config());
     let host = base_host();
+    set_bound_host_password(secrets.as_ref(), &host, &e2e_password()).unwrap();
+    let handler = SshTransportHandler::new(known_hosts.clone(), secrets, transport_config());
 
     known_hosts
         .trust_host_key(
@@ -598,23 +551,19 @@ async fn host_key_mismatch_is_refused_not_autotrusted() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn host_key_pin_phase_records_fingerprint() {
     // Phase 1 of the `down -v` host-key-change scenario. The runner captures the
     // printed fingerprint, resets the volumes, then runs the phase-2 test below.
     let phase = std::env::var("SHELLAXON_E2E_PHASE").unwrap_or_default();
-    if phase != "pin" {
-        eprintln!("[e2e] SKIP: host-key pin phase not requested (SHELLAXON_E2E_PHASE != pin)");
-        return;
-    }
-    require_fixture!();
+    assert_eq!(phase, "pin", "Expected the host-key pin phase");
+    require_fixture();
 
     let known_hosts = KnownHostsStore::new(None);
     let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-    secrets
-        .set_secret(&host_password_key("e2e-target"), &e2e_password())
-        .unwrap();
-    let handler = SshTransportHandler::new(known_hosts.clone(), secrets, transport_config());
     let host = base_host();
+    set_bound_host_password(secrets.as_ref(), &host, &e2e_password()).unwrap();
+    let handler = SshTransportHandler::new(known_hosts.clone(), secrets, transport_config());
 
     let cancel = Arc::new(AtomicBool::new(false));
     match handler.connect(&host, "sess-pin", &cancel, now()).await {
@@ -640,17 +589,13 @@ async fn host_key_pin_phase_records_fingerprint() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn host_key_change_after_container_reset_is_refused() {
     // Phase 2: with the *old* fingerprint pinned, a container whose host keys were
     // regenerated (`down -v`) must be refused, never silently re-trusted.
     let phase = std::env::var("SHELLAXON_E2E_PHASE").unwrap_or_default();
-    if phase != "changed" {
-        eprintln!(
-            "[e2e] SKIP: host-key change phase not requested (SHELLAXON_E2E_PHASE != changed)"
-        );
-        return;
-    }
-    require_fixture!();
+    assert_eq!(phase, "changed", "Expected the changed host-key phase");
+    require_fixture();
 
     let old_fingerprint = match std::env::var("SHELLAXON_E2E_OLD_FINGERPRINT") {
         Ok(v) if v.starts_with("SHA256:") => v,
@@ -659,11 +604,9 @@ async fn host_key_change_after_container_reset_is_refused() {
 
     let known_hosts = KnownHostsStore::new(None);
     let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-    secrets
-        .set_secret(&host_password_key("e2e-target"), &e2e_password())
-        .unwrap();
-    let handler = SshTransportHandler::new(known_hosts.clone(), secrets, transport_config());
     let host = base_host();
+    set_bound_host_password(secrets.as_ref(), &host, &e2e_password()).unwrap();
+    let handler = SshTransportHandler::new(known_hosts.clone(), secrets, transport_config());
 
     known_hosts
         .trust_host_key(
@@ -792,8 +735,9 @@ async fn start_pty(conn: &Conn, session_id: &str, cols: u16, rows: u16) -> PtyHa
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn pty_prompt_and_echo_roundtrip() {
-    require_fixture!();
+    require_fixture();
     let conn = connect_password("sess-pty-echo").await;
     let pty = start_pty(&conn, "sess-pty-echo", 80, 24).await;
 
@@ -826,8 +770,9 @@ async fn pty_prompt_and_echo_roundtrip() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn pty_unicode_roundtrip() {
-    require_fixture!();
+    require_fixture();
     let conn = connect_password("sess-pty-unicode").await;
     let pty = start_pty(&conn, "sess-pty-unicode", 80, 24).await;
 
@@ -840,8 +785,9 @@ async fn pty_unicode_roundtrip() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn pty_backspace_edits_command_line() {
-    require_fixture!();
+    require_fixture();
     let conn = connect_password("sess-pty-backspace").await;
     let pty = start_pty(&conn, "sess-pty-backspace", 80, 24).await;
 
@@ -872,8 +818,9 @@ async fn pty_backspace_edits_command_line() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn pty_ctrl_c_interrupts_foreground_process() {
-    require_fixture!();
+    require_fixture();
     let conn = connect_password("sess-pty-ctrlc").await;
     let pty = start_pty(&conn, "sess-pty-ctrlc", 80, 24).await;
 
@@ -892,8 +839,9 @@ async fn pty_ctrl_c_interrupts_foreground_process() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn pty_resize_updates_remote_stty_size() {
-    require_fixture!();
+    require_fixture();
     let conn = connect_password("sess-pty-resize").await;
     let pty = start_pty(&conn, "sess-pty-resize", 80, 24).await;
 
@@ -911,8 +859,9 @@ async fn pty_resize_updates_remote_stty_size() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn pty_exit_reports_clean_disconnect() {
-    require_fixture!();
+    require_fixture();
     let conn = connect_password("sess-pty-exit").await;
     let pty = start_pty(&conn, "sess-pty-exit", 80, 24).await;
 
@@ -968,8 +917,9 @@ impl TerminalEventSink for CountingSink {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn pty_large_output_is_bounded() {
-    require_fixture!();
+    require_fixture();
     let conn = connect_password("sess-pty-flood").await;
 
     let channel = conn
@@ -1038,8 +988,9 @@ async fn pty_large_output_is_bounded() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn pty_client_disconnect_is_reported() {
-    require_fixture!();
+    require_fixture();
     let conn = connect_password("sess-pty-disc").await;
     let pty = start_pty(&conn, "sess-pty-disc", 80, 24).await;
     pty.wait_for_any_output(Duration::from_secs(10)).await;
@@ -1075,8 +1026,9 @@ fn list_names(entries: &[shellaxon_lib::session::sftp::SftpEntry]) -> Vec<String
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn sftp_home_resolves_from_server() {
-    require_fixture!();
+    require_fixture();
     let conn = connect_password("sess-sftp-home").await;
 
     // The same fixed, code-owned command the production path uses.
@@ -1103,8 +1055,9 @@ async fn sftp_home_resolves_from_server() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn sftp_list_and_read_real_fixture() {
-    require_fixture!();
+    require_fixture();
     let conn = connect_password("sess-sftp-list").await;
     let manager = SftpManager::new();
 
@@ -1142,8 +1095,9 @@ async fn sftp_list_and_read_real_fixture() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn sftp_create_rename_delete_roundtrip() {
-    require_fixture!();
+    require_fixture();
     let conn = connect_password("sess-sftp-crud").await;
     let manager = SftpManager::new();
 
@@ -1206,8 +1160,9 @@ async fn sftp_create_rename_delete_roundtrip() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn sftp_unicode_filename_roundtrip() {
-    require_fixture!();
+    require_fixture();
     let conn = connect_password("sess-sftp-unicode").await;
     let manager = SftpManager::new();
 
@@ -1255,8 +1210,9 @@ async fn sftp_unicode_filename_roundtrip() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn sftp_permission_denied_is_reported_honestly() {
-    require_fixture!();
+    require_fixture();
     let conn = connect_password("sess-sftp-perm").await;
     let manager = SftpManager::new();
 
@@ -1330,10 +1286,13 @@ fn upload_ticket(
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn sftp_upload_then_download_roundtrip() {
-    require_fixture!();
+    require_fixture();
     let conn = connect_password("sess-sftp-xfer").await;
     let manager = SftpManager::new();
+    let sink = Arc::new(InMemorySftpEventSink::new());
+    manager.set_event_sink(sink.clone());
 
     let size: usize = 256 * 1024;
     // Meaningful deterministic nontrivial contents for this selected roundtrip
@@ -1361,7 +1320,7 @@ async fn sftp_upload_then_download_roundtrip() {
 
     // Download it back and compare byte-for-byte.
     let dest = std::env::temp_dir().join(format!("shellaxon-e2e-{}.bin", unique("dl")));
-    manager
+    let download_id = manager
         .execute_download(
             Some(conn.handle.as_ref()),
             false,
@@ -1372,6 +1331,22 @@ async fn sftp_upload_then_download_roundtrip() {
         )
         .await
         .expect("download");
+
+    let events = sink.recorded_events();
+    let upload_id = format!("xfer-up-{}", ticket.ticket_id);
+    for (direction, id) in [("upload", upload_id), ("download", download_id)] {
+        let rows: Vec<_> = events.iter().filter(|e| e.transfer_id == id).collect();
+        let (last, progress) = rows.split_last().expect("missing transfer events");
+        assert!(!progress.is_empty());
+        assert!(progress.iter().all(|e| e.status == "in_progress"));
+        assert!(rows.iter().all(|e| e.direction == direction
+            && e.session_id == conn.handle.session_id
+            && e.generation == conn.handle.generation));
+        assert_eq!(last.status, "completed");
+        assert_eq!(last.bytes_completed, size as u64);
+        assert_eq!(last.bytes_total, size as u64);
+        assert_eq!(last.progress_percent, 100);
+    }
 
     let downloaded = std::fs::read(&dest).expect("read downloaded file");
     assert_eq!(
@@ -1406,10 +1381,13 @@ async fn sftp_upload_then_download_roundtrip() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn sftp_cancel_mid_upload_cleans_partial() {
-    require_fixture!();
+    require_fixture();
     let conn = connect_password("sess-sftp-cancel").await;
     let manager = Arc::new(SftpManager::new());
+    let sink = Arc::new(InMemorySftpEventSink::new());
+    manager.set_event_sink(sink.clone());
 
     // A large staging file keeps the transfer in flight long enough to cancel.
     let size = 128 * 1024 * 1024;
@@ -1438,9 +1416,13 @@ async fn sftp_cancel_mid_upload_cleans_partial() {
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    assert!(cancelled, "the transfer was never observable to cancel");
-
     let result = task.await.expect("upload task join");
+    assert!(cancelled, "the transfer was never observable to cancel");
+    let events = sink.recorded_events();
+    let (last, progress) = events.split_last().expect("missing upload cancellation");
+    assert!(progress.iter().all(|e| e.status == "in_progress"));
+    assert_eq!(last.transfer_id, transfer_id);
+    assert_eq!(last.status, "cancelled");
     let err = result.expect_err("a cancelled upload must not report success");
     assert!(
         err.contains("取消") || err.contains("断开"),
@@ -1474,10 +1456,13 @@ async fn sftp_cancel_mid_upload_cleans_partial() {
 }
 
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn sftp_disconnect_mid_download_cleans_partial_and_orphans() {
-    require_fixture!();
+    require_fixture();
     let conn = connect_password("sess-sftp-dl-disc").await;
     let manager = Arc::new(SftpManager::new());
+    let sink = Arc::new(InMemorySftpEventSink::new());
+    manager.set_event_sink(sink.clone());
 
     // Create a large remote file directly on the target.
     let remote = format!("{SFTP_ROOT}/{}", unique("big"));
@@ -1511,11 +1496,28 @@ async fn sftp_disconnect_mid_download_cleans_partial_and_orphans() {
             .await
     });
 
-    // Let the transfer start, then drop the connection underneath it.
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    conn.handle.disconnect().await.expect("disconnect");
-
+    // Observe an actual chunk before disconnecting, even on slow test machines.
+    let start = Instant::now();
+    while !task.is_finished() && start.elapsed() < Duration::from_secs(30) {
+        if !sink.events.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let disconnected = conn.handle.disconnect().await;
     let result = task.await.expect("download task join");
+    disconnected.expect("disconnect");
+    let events = sink.recorded_events();
+    let (last, progress) = events.split_last().expect("missing download failure");
+    assert!(!progress.is_empty());
+    assert!(progress.iter().all(|e| e.status == "in_progress"));
+    assert_eq!(last.direction, "download");
+    assert_eq!(last.status, "failed");
+    assert_eq!(
+        last.bytes_completed,
+        progress.last().unwrap().bytes_completed
+    );
+    assert!(last.error_message.is_some());
     let err = result.expect_err("a download interrupted by disconnect must not succeed");
     assert!(
         err.contains("取消") || err.contains("断开"),
@@ -1543,7 +1545,7 @@ async fn sftp_disconnect_mid_download_cleans_partial_and_orphans() {
         .on_session_disconnected(&session_id, Some(generation))
         .await;
     assert!(
-        !manager.cancel_transfer(&session_id, "xfer-dl-anything"),
+        !manager.cancel_transfer(&session_id, &last.transfer_id),
         "no transfer must remain after session teardown"
     );
 
@@ -1688,8 +1690,9 @@ async fn wait_for_tunnel_traffic(
 /// The bytes read from the forwarded port must come from the fixture's OpenSSH,
 /// which is only reachable through the tunnel.
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn local_forward_relays_real_openssh_banner_through_the_tunnel() {
-    require_fixture!();
+    require_fixture();
 
     let conn = connect_password("sess-pf-banner").await;
     let mgr = PortForwardManager::new();
@@ -1742,8 +1745,9 @@ async fn local_forward_relays_real_openssh_banner_through_the_tunnel() {
 /// A rule started with no live session binds the port but forwards nothing, and
 /// must never look like a working tunnel.
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn forward_without_a_session_is_a_reservation_not_a_tunnel() {
-    require_fixture!();
+    require_fixture();
 
     let mgr = PortForwardManager::new();
     let local_port = free_local_port();
@@ -1798,8 +1802,9 @@ async fn forward_without_a_session_is_a_reservation_not_a_tunnel() {
 
 /// Ending the session must release every listener it owned — no orphaned port.
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn session_teardown_releases_the_forwarded_port() {
-    require_fixture!();
+    require_fixture();
 
     let conn = connect_password("sess-pf-teardown").await;
     let mgr = PortForwardManager::new();
@@ -1845,8 +1850,9 @@ async fn session_teardown_releases_the_forwarded_port() {
 /// Several rules may run at once, and a port conflict is refused rather than
 /// silently accepted.
 #[tokio::test]
+#[ignore = "requires the local Docker fixture via tests/e2e/run.sh"]
 async fn concurrent_forwards_and_port_conflict_are_handled() {
-    require_fixture!();
+    require_fixture();
 
     let conn = connect_password("sess-pf-multi").await;
     let mgr = PortForwardManager::new();

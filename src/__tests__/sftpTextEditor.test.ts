@@ -1,7 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mount, unmount, tick, flushSync } from 'svelte';
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
+const onCloseRequested = vi.hoisted(() => vi.fn<
+  (listener: (event: { preventDefault: () => void }) => void) => Promise<() => void>
+>());
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
+vi.mock('@tauri-apps/api/window', () => ({
+  getCurrentWindow: () => ({ onCloseRequested }),
+}));
 import SftpTextEditor from '../components/SftpTextEditor.svelte';
 import SftpPanelHarness from './fixtures/SftpPanelHarness.svelte';
 import * as client from '../services/tauriClient';
@@ -71,6 +77,7 @@ describe('SFTP complete text editor and native revision contract', () => {
     return op;
   }
   beforeEach(() => {
+    onCloseRequested.mockReset().mockResolvedValue(() => {});
     descriptor = Object.getOwnPropertyDescriptor(window, '__TAURI_INTERNALS__');
     Object.defineProperty(window, '__TAURI_INTERNALS__', { value: {}, configurable: true });
     invokeMock.mockReset().mockImplementation(async (command: string) => {
@@ -123,7 +130,7 @@ describe('SFTP complete text editor and native revision contract', () => {
     const { inst } = show(); await flush();
     const input = target.querySelector<HTMLTextAreaElement>('textarea')!;
     expect(input.value).toBe(content); expect(input.readOnly).toBe(true);
-    expect(target.textContent).toContain('覆盖保存尚未开放');
+    expect(target.textContent).toContain('当前会话或文件不支持审查保存');
     expect(target.querySelector('.primary')).toBeNull();
     expect(invokeMock).toHaveBeenCalledWith('read_sftp_editor_text', { req: { sessionId: 'sess-alpha', path: '/host-alpha/path/file.txt' } });
     await dispose(inst);
@@ -204,9 +211,18 @@ describe('SFTP complete text editor and native revision contract', () => {
     const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
     target.querySelector('[role="dialog"]')!.dispatchEvent(escape); await flush();
     expect(escape.defaultPrevented).toBe(false);
+    await vi.waitFor(() => expect(onCloseRequested).toHaveBeenCalledOnce());
+    const preventDefault = vi.fn();
+    onCloseRequested.mock.calls[0]![0]({ preventDefault });
+    await tick();
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(button('关闭').disabled).toBe(true);
+    expect(target.textContent).toContain('请等待当前操作结束');
     expect(target.textContent).not.toContain('放弃未保存的修改');
     expect(ui.onClose).not.toHaveBeenCalled();
     op.onDismiss(); await flush();
+    expect(button('关闭').disabled).toBe(false);
+    expect(target.textContent).toContain('请先核对未保存的草稿');
     expect(target.querySelector('textarea')?.value).toBe('new text\n');
     invokeMock.mockRejectedValueOnce(new Error('proposal denied'));
     button('审查并保存').click(); await flush();
@@ -244,6 +260,160 @@ describe('SFTP complete text editor and native revision contract', () => {
     button('关闭').click(); await flush(); button('放弃修改').click(); expect(ui.onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps focus and the selection in the editor through both ways of cancelling discard', async () => {
+    invokeMock.mockResolvedValueOnce(demoDocument());
+    const ui = show();
+    await flush();
+    edit('keep this selection');
+    const area = target.querySelector('textarea')!;
+    area.focus();
+    area.setSelectionRange(5, 9);
+    for (const via of ['click', 'escape']) {
+      const close = button('关闭');
+      close.focus();
+      close.click();
+      await tick();
+      const resume = button('继续编辑');
+      expect(document.activeElement).toBe(resume);
+      if (via === 'click') resume.click();
+      else resume.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      await tick();
+      expect(document.activeElement).toBe(area);
+      expect([area.selectionStart, area.selectionEnd]).toEqual([5, 9]);
+      expect(area.value).toBe('keep this selection');
+      expect(target.textContent).not.toContain('放弃未保存的修改');
+    }
+    expect(ui.onClose).not.toHaveBeenCalled();
+  });
+
+  it('wraps Tab around enabled controls and restores focus after reload replaces the draft field', async () => {
+    invokeMock.mockResolvedValueOnce(demoDocument()).mockResolvedValueOnce(demoDocument());
+    show();
+    await flush();
+    const first = target.querySelector<HTMLButtonElement>('[aria-label="关闭文本"]')!;
+    const tab = (from: HTMLElement, shiftKey: boolean) => {
+      from.focus();
+      const event = new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true });
+      from.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+    };
+    tab(first, true);
+    expect(document.activeElement).toBe(button('关闭')); // Unchanged text cannot be saved.
+    edit('preserve');
+    tab(first, true);
+    expect(document.activeElement).toBe(button('审查并保存'));
+    tab(button('审查并保存'), false);
+    expect(document.activeElement).toBe(first);
+    const reload = button('重新读取');
+    reload.focus();
+    reload.click();
+    await flush();
+    expect(document.activeElement).toBe(target.querySelector('textarea'));
+    expect(target.querySelector('textarea')?.value).toBe('preserve');
+  });
+
+  it('guards native exit and browser reload only for a dirty draft, including repeated close requests', async () => {
+    const release = vi.fn();
+    onCloseRequested.mockResolvedValue(release);
+    vi.spyOn(client, 'readSftpEditorText').mockResolvedValue(demoDocument());
+    const ui = show();
+    await flush();
+    const reload = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+    expect(reload()).toBe(true);
+    expect(onCloseRequested).not.toHaveBeenCalled();
+    edit('draft');
+    await vi.waitFor(() => expect(onCloseRequested).toHaveBeenCalledOnce());
+    edit('new draft');
+    await tick();
+    expect(reload()).toBe(false);
+    const closeWindow = onCloseRequested.mock.calls[0]![0];
+    const preventDefault = vi.fn();
+    closeWindow({ preventDefault });
+    await tick();
+    closeWindow({ preventDefault });
+    await tick();
+    expect(preventDefault).toHaveBeenCalledTimes(2);
+    expect(ui.onClose).not.toHaveBeenCalled();
+    expect(ui.onReview).not.toHaveBeenCalled();
+    expect(target.textContent).toContain('再次关闭应用');
+    expect(document.activeElement).toBe(button('继续编辑'));
+    button('继续编辑').click();
+    await tick();
+    expect(target.querySelector('textarea')?.value).toBe('new draft');
+    expect(onCloseRequested).toHaveBeenCalledOnce();
+    expect(release).not.toHaveBeenCalled();
+    edit('original\n');
+    await tick();
+    await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+    expect(reload()).toBe(true);
+    edit('final draft');
+    await vi.waitFor(() => expect(onCloseRequested).toHaveBeenCalledTimes(2));
+    onCloseRequested.mock.calls[1]![0]({ preventDefault });
+    await tick();
+    button('放弃修改').click();
+    expect(ui.onClose).toHaveBeenCalledOnce();
+    await dispose(ui.inst);
+    expect(reload()).toBe(true);
+    expect(release).toHaveBeenCalledTimes(2);
+  });
+
+  it('releases a late native close subscription after unmount', async () => {
+    vi.spyOn(client, 'readSftpEditorText').mockResolvedValue(demoDocument());
+    const release = vi.fn();
+    const subscription = deferred<() => void>(release);
+    onCloseRequested.mockReturnValue(subscription.promise);
+    const ui = show();
+    await flush();
+    edit('pending');
+    await vi.waitFor(() => expect(onCloseRequested).toHaveBeenCalledOnce());
+    await dispose(ui.inst);
+    subscription.resolve(release);
+    await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
+  });
+
+  it('warns if native exit protection is unavailable and keeps the draft', async () => {
+    vi.spyOn(client, 'readSftpEditorText').mockResolvedValue(demoDocument());
+    onCloseRequested.mockRejectedValue(new Error('fixture refusal'));
+    const ui = show();
+    await flush();
+    edit('keep me');
+    await vi.waitFor(() => expect(target.textContent).toContain('无法启用应用关闭提醒'));
+    expect(target.querySelector('textarea')?.value).toBe('keep me');
+    expect(ui.onClose).not.toHaveBeenCalled();
+  });
+
+  it.each(['escape', 'header', 'backdrop'])('requires explicit discard after repeated %s close requests', async (via) => {
+    invokeMock.mockResolvedValueOnce(demoDocument());
+    const ui = show();
+    await flush();
+    edit('still editing');
+    const requestClose = () => {
+      if (via === 'escape') {
+        target.querySelector('[role="dialog"]')!.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+        );
+      } else {
+        const label = via === 'header' ? '关闭文本' : '关闭文本窗口';
+        target.querySelector<HTMLButtonElement>('[aria-label="' + label + '"]')!.click();
+      }
+    };
+    requestClose();
+    await flush();
+    expect(target.textContent).toContain('放弃未保存的修改');
+    requestClose();
+    await flush();
+    expect(ui.onClose).not.toHaveBeenCalled();
+    expect(target.querySelector('textarea')?.value).toBe('still editing');
+    if (via === 'escape') {
+      expect(target.textContent).not.toContain('放弃未保存的修改');
+      button('关闭').click();
+      await flush();
+    }
+    button('放弃修改').click();
+    expect(ui.onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('releases a late read after unmount instead of resurrecting the document', async () => {
     const read = deferred(realDocument()); invokeMock.mockImplementationOnce(() => read.promise);
     const ui = show(); await flush(); await dispose(ui.inst);
@@ -273,6 +443,72 @@ describe('SFTP complete text editor and native revision contract', () => {
     expect(target.querySelector('[role="alert"]')?.textContent).toContain('所属主机');
     expect(ui.onReleaseError).toHaveBeenCalledTimes(1);
     expect(target.querySelector('textarea')).toBeNull();
+  });
+
+  it.each(['draft', 'read', 'review'])('keeps a %s tied to its SSH owner across a round trip through TIL', async (phase) => {
+    const list = vi.spyOn(client, 'listSftpFiles').mockResolvedValue([
+      { name: 'file.txt', isDirectory: false, size: '1 KB', permissions: 'rw-r--r--', modifiedAt: '' },
+    ]);
+    vi.spyOn(client, 'listenSftpTransferProgress').mockResolvedValue(() => {});
+    vi.spyOn(client, 'readSftpFile').mockResolvedValue('preview');
+    const onReviewCommand = vi.fn();
+    const harness = mount(SftpPanelHarness, { target, props: { onReviewCommand } });
+    instances.push(harness);
+    await flush();
+    button('预览').click();
+    await flush();
+    const original = realDocument({ saveSupported: true });
+    invokeMock.mockResolvedValueOnce(original);
+    button('完整文本').click();
+    await flush();
+    edit('keep this draft');
+    const lateRead = deferred({ ...original, revisionToken: 'expired-read' });
+    const lateReview = deferred(proposal);
+    if (phase === 'review') {
+      invokeMock.mockReturnValueOnce(lateReview.promise);
+      button('审查并保存').click();
+      await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith('prepare_sftp_write_text', expect.anything()));
+    } else if (phase === 'read') {
+      invokeMock.mockReturnValueOnce(lateRead.promise);
+      button('重新读取').click();
+      await vi.waitFor(() => expect(invokeMock.mock.calls.filter(c => c[0] === 'read_sftp_editor_text')).toHaveLength(2));
+    }
+    const textarea = () => target.querySelector<HTMLTextAreaElement>('[aria-label="文件内容"]')!;
+    harness.updateSession('host-local', 'sess-local', 'connected', undefined, 'TIL');
+    await flush();
+    expect(target.querySelector('[data-testid="ssh-tools-unavailable"]')).not.toBeNull();
+    expect(list).toHaveBeenCalledTimes(1);
+    if (phase !== 'read') {
+      expect(textarea().value).toBe('keep this draft');
+      expect(textarea().readOnly).toBe(true);
+      expect(button('重新读取').disabled).toBe(true);
+    }
+    harness.updateSession('host-alpha', 'sess-alpha', 'connected', '/host-alpha/path');
+    await flush();
+    lateRead.resolve({ ...original, revisionToken: 'expired-read' });
+    lateReview.resolve(proposal);
+    await flush();
+    expect(onReviewCommand).not.toHaveBeenCalled();
+    expect(textarea().value).toBe('keep this draft');
+    expect(target.textContent).toContain('请重新读取');
+    expect(button('审查并保存').disabled).toBe(true);
+    if (phase === 'read') {
+      expect(invokeMock).toHaveBeenCalledWith('release_sftp_editor_revision', {
+        req: expect.objectContaining({ revisionToken: 'expired-read' }),
+      });
+    }
+    invokeMock.mockResolvedValueOnce({ ...original, revisionToken: 'fresh', content: 'updated remotely' });
+    button('重新读取').click();
+    await flush();
+    expect(textarea().value).toBe('keep this draft');
+    expect(target.querySelector<HTMLTextAreaElement>('#server-original')?.value).toBe('updated remotely');
+    expect(button('审查并保存').disabled).toBe(false);
+    button('审查并保存').click();
+    await flush();
+    expect(invokeMock).toHaveBeenCalledWith('prepare_sftp_write_text', {
+      req: expect.objectContaining({ sessionId: 'sess-alpha', revisionToken: 'fresh', content: 'keep this draft' }),
+    });
+    expect(onReviewCommand).toHaveBeenCalledOnce();
   });
 
   it('retains the original text drawer on host changes and rejects a pending old read', async () => {

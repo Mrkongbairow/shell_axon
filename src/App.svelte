@@ -5,6 +5,7 @@
   import SidebarNav from './components/SidebarNav.svelte';
   import ConnectionManager from './components/ConnectionManager.svelte';
   import HostTabBar from './components/HostTabBar.svelte';
+  import { getConnectionBlock } from './services/connectionPresentation';
   import TerminalPanel from './components/TerminalPanel.svelte';
   import SftpPanel from './components/SftpPanel.svelte';
   import AiAssistantPanel from './components/AiAssistantPanel.svelte';
@@ -58,6 +59,9 @@
     deleteHost,
     toggleFavoriteHost,
     connectSession,
+    connectRdpSession,
+    cancelRdpConnect,
+    releaseRdpFrames,
     closeSession,
     listActiveSessions,
     listenTerminalState,
@@ -86,6 +90,7 @@
     DEFAULT_TERMINAL_PREFERENCES,
     type TerminalPreferences,
   } from './services/terminalPreferences';
+  import { ConnectAttempts } from './services/connectAttempts';
 
   let activeNav = $state('connections');
   let hostLifecycles = $state<Record<string, HostLifecycleSummary>>({});
@@ -124,6 +129,16 @@
   let sessions = $state<Record<string, SessionInfo>>({});
   /** Hosts whose connect/close is currently in flight, to keep UI honest. */
   let pendingHosts = $state<Record<string, 'connecting' | 'closing'>>({});
+  /**
+   * Monotonic connect attempts per host. Closing a tab reserves a newer
+   * sequence so a late native result or error cannot republish a session the
+   * user closed. The sequence is also carried to the native RDP manager.
+   */
+  const connectAttempts = new ConnectAttempts();
+
+  function nextConnectAttempt(hostId: string): number {
+    return connectAttempts.next(hostId);
+  }
   /** Surfaced when the authoritative session read fails, instead of silently lying. */
   let sessionSyncError = $state<string | null>(null);
 
@@ -140,6 +155,11 @@
    */
   let isHostPanelVisible = $state(true);
   let isSftpPanelVisible = $state(false);
+  let sftpPanelRef = $state<ReturnType<typeof SftpPanel>>();
+  // Persist the requested layout, but don't unmount the owner of an open
+  // editor until the user finishes editing or explicitly discards the draft.
+  const sftpEditorOpen = $derived(sftpPanelRef?.hasOpenTextEditor() ?? false);
+  const showSftpPanel = $derived(isSftpPanelVisible || sftpEditorOpen);
   let isAiPanelVisible = $state(false);
   let isDemoLogVisible = $state(true);
   let commandPaletteOpen = $state(false);
@@ -218,7 +238,7 @@
       containerHeight: actualContainerHeight,
       isHostVisible: activeNav === 'connections' && isHostPanelVisible,
       isAiVisible: isAiPanelVisible,
-      isSftpVisible: isSftpPanelVisible,
+      isSftpVisible: showSftpPanel,
       preferredHostWidth: liveHostWidth ?? hostPanelWidth,
       preferredAiWidth: liveAiWidth ?? aiPanelWidth,
       preferredSftpHeight: liveSftpHeight ?? sftpPanelHeight,
@@ -283,6 +303,7 @@
 
   let unlistenSessionState: (() => void) | null = null;
   let sessionRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let sessionReadRevision = 0;
 
   function handlePrefillCommand(cmd: string) {
     if (terminalPanelRef?.prefillCommand) {
@@ -312,6 +333,14 @@
   let runtimeProfile = $state<RuntimeProfileStatus | null>(null);
   let runtimeProfileError = $state<string | null>(null);
   let isLoadingRuntimeProfile = $state(true);
+  const connectionMode = $derived({
+    isIsolatedTrial: runtimeProfile?.isIsolatedTrial ?? false,
+    memoryOnlyCredentials: runtimeProfile?.memoryOnlyCredentials ?? false,
+    sshAgentSupported: runtimeProfile?.sshAgentSupported ?? false,
+    isLoadingRuntimeProfile,
+    profileLoadError: runtimeProfileError,
+  });
+  const reconnectBlock = $derived(activeHost ? getConnectionBlock(activeHost, connectionMode) : null);
 
   let terminalPreferences = $state<TerminalPreferences>({ ...DEFAULT_TERMINAL_PREFERENCES });
   let terminalPreferencesError = $state<string | null>(null);
@@ -892,7 +921,16 @@
    * gone, so a stale `connected` entry can never survive as a phantom connection.
    */
   async function refreshSessions(): Promise<void> {
-    const activeList = await listActiveSessions();
+    if (isDestroyed) return;
+    const read = ++sessionReadRevision;
+    let activeList: SessionInfo[];
+    try {
+      activeList = await listActiveSessions();
+    } catch (error) {
+      if (isDestroyed || read !== sessionReadRevision) return;
+      throw error;
+    }
+    if (isDestroyed || read !== sessionReadRevision) return;
     const next: Record<string, SessionInfo> = {};
     for (const session of activeList) {
       const existing = next[session.hostId];
@@ -930,14 +968,18 @@
 
   async function registerSessionStateListener() {
     try {
-      unlistenSessionState = await listenTerminalState((event: TerminalStateEvent) => {
+      const release = await listenTerminalState((event: TerminalStateEvent) => {
+        if (isDestroyed) return;
         const result = reduceTerminalLifecycleState(event, sessions, hostLifecycles);
         if (!result.accepted) return;
 
         hostLifecycles = result.nextLifecycles;
         scheduleSessionRefresh();
       });
+      if (isDestroyed) release();
+      else unlistenSessionState = release;
     } catch (err) {
+      if (isDestroyed) return;
       sessionSyncError = err instanceof Error ? err.message : String(err);
     }
   }
@@ -1175,7 +1217,7 @@
         return status;
       } catch (err) {
         if (!isDestroyed) {
-          runtimeProfileError = err instanceof Error ? err.message : String(err);
+          runtimeProfileError = (err instanceof Error ? err.message : String(err)) || '运行模式读取失败';
           runtimeProfile = null;
         }
         return null;
@@ -1297,30 +1339,61 @@
   // Session operations
   // ---------------------------------------------------------------------------
 
-  /** Closes the live session for a host, if any, and re-syncs from the backend. */
-  async function closeHostSession(hostId: string): Promise<void> {
+  /**
+   * Closes the live session for a host, if any, and re-syncs from the backend.
+   *
+   * `reservedAttempt` is supplied by a connect that already allocated its
+   * sequence but has not started yet. Cleanup then cancels only older attempts:
+   * if the user closes the tab during this wait, their close allocates a newer
+   * sequence and overwrites this one, so the waiting connect must not resume.
+   */
+  async function closeHostSession(hostId: string, reservedAttempt?: number): Promise<void> {
+    // Invalidate any in-flight connect before it can publish a session, and
+    // cancel a first RDP handshake that has no session record yet. The attempt
+    // number travels with the cancel so a native task that has not started yet
+    // still observes the close before dialling.
+    const attempt = reservedAttempt ?? nextConnectAttempt(hostId);
+    const cancelThrough =
+      reservedAttempt === undefined ? attempt : Math.max(0, attempt - 1);
+    await cancelRdpConnect(hostId, cancelThrough);
+    // A newer close/connect owns this host now. This cleanup must not release
+    // its frame stream, clear its lifecycle, or close the session it publishes.
+    if (!connectAttempts.isCurrent(hostId, attempt)) return;
+    releaseRdpFrames(hostId);
     if (hostLifecycles[hostId]) {
       const nextLifecycles = { ...hostLifecycles };
       delete nextLifecycles[hostId];
       hostLifecycles = nextLifecycles;
     }
+    if (pendingHosts[hostId]) {
+      const nextPending = { ...pendingHosts };
+      delete nextPending[hostId];
+      pendingHosts = nextPending;
+    }
 
     const existing = sessions[hostId];
     if (!existing) return;
+    const existingSessionId = existing.sessionId;
 
     pendingHosts = { ...pendingHosts, [hostId]: 'closing' };
     try {
-      await closeSession(existing.sessionId);
+      await closeSession(existingSessionId);
     } catch {
       // A failed close must not leave a phantom entry behind: the refresh below
       // re-reads the authoritative state, and any surviving session stays visible.
     } finally {
-      const next = { ...pendingHosts };
-      delete next[hostId];
-      pendingHosts = next;
+      if (connectAttempts.isCurrent(hostId, attempt)) {
+        const next = { ...pendingHosts };
+        delete next[hostId];
+        pendingHosts = next;
+      }
     }
 
-    if (sessions[hostId]) {
+    // The session captured above is the only one this cleanup may remove. A
+    // newer connect may have published a different session while close_session
+    // was in flight.
+    if (!connectAttempts.isCurrent(hostId, attempt)) return;
+    if (sessions[hostId]?.sessionId === existingSessionId) {
       const nextSessions = { ...sessions };
       delete nextSessions[hostId];
       sessions = nextSessions;
@@ -1329,8 +1402,35 @@
     await refreshSessions();
   }
 
+  /** Requests a bounded RDP desktop that roughly matches the workspace area. */
+  function resolveRdpDesktopWidth(): number {
+    const available = typeof window === 'undefined' ? 1280 : window.innerWidth - 420;
+    return Math.min(1920, Math.max(800, Math.floor(available)));
+  }
+
+  function resolveRdpDesktopHeight(): number {
+    const available = typeof window === 'undefined' ? 800 : window.innerHeight - 200;
+    return Math.min(1200, Math.max(600, Math.floor(available)));
+  }
+
+  function closedDuringConnectSession(host: HostItem): SessionInfo {
+    return {
+      sessionId: '',
+      hostId: host.id,
+      hostName: host.name,
+      status: 'disconnected',
+      connectedAtUtc: null,
+      lastActivityUtc: Math.floor(Date.now() / 1000),
+      errorMessage: null,
+      isDemo: false,
+      generation: 0,
+    };
+  }
+
   /** Explicit user-initiated connect. Tears down any prior session first. */
   async function connectHost(host: HostItem): Promise<SessionInfo> {
+    const block = getConnectionBlock(host, connectionMode);
+    if (block) throw new Error(block);
     activeHost = host;
     if (!openHosts.some((h) => h.id === host.id)) {
       openHosts = [...openHosts, host];
@@ -1340,8 +1440,14 @@
     fieldIntentRevisions['openHostIds'] = (fieldIntentRevisions['openHostIds'] ?? 0) + 1;
 
     // Always start from a clean generation so a reconnect cannot inherit the
-    // previous attempt's PTY, transfers or approvals.
-    await closeHostSession(host.id);
+    // previous attempt's PTY, transfers or approvals. The attempt is allocated
+    // before the cleanup wait: a tab closed during that wait supersedes it and
+    // this function returns without dialling.
+    const attempt = nextConnectAttempt(host.id);
+    await closeHostSession(host.id, attempt);
+    if (!connectAttempts.isCurrent(host.id, attempt)) {
+      return closedDuringConnectSession(host);
+    }
 
     // Reset lifecycle summary on explicit connect/reconnect
     const initialConnectingSummary: HostLifecycleSummary = {
@@ -1362,7 +1468,28 @@
 
     pendingHosts = { ...pendingHosts, [host.id]: 'connecting' };
     try {
-      const session = await connectSession(host.id);
+      const session =
+        host.protocol === 'RDP'
+          ? await connectRdpSession(
+              host.id,
+              resolveRdpDesktopWidth(),
+              resolveRdpDesktopHeight(),
+              attempt
+            )
+          : host.protocol === 'TIL'
+            ? await connectSession(host.id, true)
+            : await connectSession(host.id);
+      if (!connectAttempts.isCurrent(host.id, attempt)) {
+        // The tab was closed while the native connect was in flight. Never
+        // publish that late session; close it if it actually connected.
+        if (session.status === 'connected' && session.sessionId) {
+          await closeSession(session.sessionId).catch(() => {});
+        }
+        return closedDuringConnectSession(host);
+      }
+      // Earlier snapshots cannot retire the just-created renderer before the
+      // post-connect authoritative read has a chance to see the new session.
+      sessionReadRevision++;
       sessions = { ...sessions, [host.id]: session };
       if (session.status === 'connected') {
         const connectedSummary: HostLifecycleSummary = {
@@ -1404,6 +1531,9 @@
       await refreshSessions();
       return session;
     } catch (err) {
+      if (!connectAttempts.isCurrent(host.id, attempt)) {
+        return closedDuringConnectSession(host);
+      }
       const errMsg = err instanceof Error ? err.message : String(err);
       const sanitizedErr = sanitizeLifecycleReason(errMsg);
       const errSummary: HostLifecycleSummary = {
@@ -1423,9 +1553,11 @@
       hostLifecycles = { ...hostLifecycles, [host.id]: errSummary };
       throw err;
     } finally {
-      const next = { ...pendingHosts };
-      delete next[host.id];
-      pendingHosts = next;
+      if (connectAttempts.isCurrent(host.id, attempt)) {
+        const next = { ...pendingHosts };
+        delete next[host.id];
+        pendingHosts = next;
+      }
     }
   }
 
@@ -1602,10 +1734,14 @@
   }
 
   async function handleReconnectTab(hostId: string) {
-    const found = openHosts.find((h) => h.id === hostId) || hosts.find((h) => h.id === hostId);
+    const found = hosts.find((h) => h.id === hostId) || openHosts.find((h) => h.id === hostId);
     if (!found) return;
-    // Reconnect is an explicit user action, so it may dial the host.
-    await connectHost(found);
+    try {
+      await connectHost(found);
+    } catch {
+      // Reconnect buttons have no awaiting caller. The mode notice or the
+      // host's lifecycle already shows the reason. Form submissions still reject.
+    }
   }
 
   function handleNewTab() {
@@ -1816,6 +1952,7 @@
       activeHostId: activeHost?.id ?? null,
       hostPanelVisible: isHostPanelVisible,
       sftpPanelVisible: isSftpPanelVisible,
+      sftpEditorOpen,
       aiPanelVisible: isAiPanelVisible,
       demoLogAvailable: activeHost?.isDemo === true,
       demoLogVisible: isDemoLogVisible,
@@ -2076,7 +2213,7 @@
     demoSessions={demoSessionCount}
     onSearch={handleSendAiPrompt}
     hostPanelVisible={isHostPanelVisible}
-    sftpPanelVisible={isSftpPanelVisible}
+    sftpPanelVisible={showSftpPanel}
     aiPanelVisible={isAiPanelVisible}
     demoLogVisible={isDemoLogVisible}
     demoLogAvailable={activeHost?.isDemo === true}
@@ -2114,6 +2251,7 @@
         onSelectTab={handleSelectTab}
         onCloseTab={handleCloseTab}
         onReconnectTab={handleReconnectTab}
+        {reconnectBlock}
         onNewTab={handleNewTab}
       />
     {/snippet}
@@ -2165,7 +2303,7 @@
       onNavChange={handleNavChange}
       onOpenSettings={handleOpenSettings}
       hostPanelVisible={isHostPanelVisible}
-      sftpPanelVisible={isSftpPanelVisible}
+      sftpPanelVisible={showSftpPanel}
       aiPanelVisible={isAiPanelVisible}
       onToggleHostPanel={() => (isHostPanelVisible = !isHostPanelVisible)}
       onToggleSftpPanel={() => (isSftpPanelVisible = !isSftpPanelVisible)}
@@ -2225,17 +2363,20 @@
           bind:this={terminalPanelRef}
           {activeHost}
           {activeSession}
+          workspaceSessions={sessions}
           activeLifecycle={activeHost ? hostLifecycles[activeHost.id] : null}
           pendingConnect={Boolean(activeHost && pendingHosts[activeHost.id] === 'connecting')}
           onSendAiPrompt={handleSendAiPrompt}
           onExplainError={handleExplainError}
           onReconnect={() => activeHost && handleReconnectTab(activeHost.id)}
+          {reconnectBlock}
+          onRetryProfile={runtimeProfileError && !isLoadingRuntimeProfile ? () => loadRuntimeProfile() : undefined}
           showDemoLog={isDemoLogVisible}
           onCollapseDemoLog={() => (isDemoLogVisible = false)}
           onStageLogContext={handleStageLogContext}
           {terminalPreferences}
         />
-        {#if isSftpPanelVisible}
+        {#if showSftpPanel}
           <PanelResizeHandle
             orientation="horizontal"
             expandDirection="up"
@@ -2252,9 +2393,11 @@
             onResizeCancel={handleSftpResizeCancel}
           />
           <SftpPanel
+            bind:this={sftpPanelRef}
             files={[]}
             transfers={[]}
             height={effectiveSizes.effectiveSftpHeight}
+            activeHostProtocol={activeHost?.protocol}
             activeHostId={activeHost?.id}
             activeHostName={activeHost?.name}
             activeSessionId={activeSession?.sessionId}
@@ -2301,7 +2444,7 @@
       <AiAssistantPanel
         bind:this={aiAssistantRef}
         {activeHost}
-        {activeSession}
+        activeSession={activeHost?.protocol === 'SSH' ? activeSession : null}
         width={effectiveSizes.effectiveAiWidth}
         lastConfigMutation={lastAiConfigMutation}
         onReviewOperation={handleReviewOperation}

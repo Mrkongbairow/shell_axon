@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { dialogFocus } from '../services/dialogFocus';
   import {
     filterPaletteItems,
     type PaletteAction,
@@ -50,12 +51,14 @@
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       if (visible.length === 0) return;
+      inputEl?.focus();
       selected = (selectedIndex + 1) % visible.length;
       return;
     }
     if (event.key === 'ArrowUp') {
       event.preventDefault();
       if (visible.length === 0) return;
+      inputEl?.focus();
       selected = (selectedIndex - 1 + visible.length) % visible.length;
       return;
     }
@@ -69,6 +72,7 @@
 <div class="palette-backdrop" data-testid="command-palette" role="presentation" onclick={onClose}>
   <div
     class="palette"
+    use:dialogFocus
     role="dialog"
     aria-modal="true"
     aria-label="命令面板"
@@ -96,6 +100,7 @@
             class:selected={index === selectedIndex}
             data-testid="command-palette-item"
             data-palette-id={item.id}
+            onfocus={() => (selected = index)}
             onclick={() => pick(item)}
           >
             <span class="palette-label">{item.label}</span>

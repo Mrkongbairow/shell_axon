@@ -78,3 +78,6 @@ desktop.ini
 # Local verification snapshots and isolated-trial runtime profiles
 /.verification.json
 /trial-profiles/
+
+# Mimosa security-scan hook state
+.mimosa/

@@ -106,12 +106,13 @@ impl DiagnosticEngine {
         // Redact the user prompt before it is persisted, so a pasted secret never
         // reaches disk.
         let clean_prompt = ProviderDispatcher::sanitize_prompt(user_prompt);
+        let clean_reply = crate::security::redaction::redact_model_text(assistant_content, None);
 
         self.conversations.record_exchange(
             conversation_id,
             host_id,
             &clean_prompt,
-            assistant_content,
+            &clean_reply,
             checklist,
             evidence,
             proposed_operation,

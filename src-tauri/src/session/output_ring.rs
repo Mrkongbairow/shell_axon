@@ -90,10 +90,12 @@ fn truncate_line(line: &str, max_chars: usize) -> String {
 #[derive(Debug, Clone)]
 pub struct TerminalOutputRing {
     generation: u64,
-    lines: VecDeque<String>,
+    lines: VecDeque<(String, bool)>,
     bytes: usize,
     /// Text received since the last newline; not yet a complete line.
     partial: String,
+    partial_overflow: bool,
+    private_material_open: bool,
 }
 
 impl TerminalOutputRing {
@@ -103,6 +105,8 @@ impl TerminalOutputRing {
             lines: VecDeque::new(),
             bytes: 0,
             partial: String::new(),
+            partial_overflow: false,
+            private_material_open: false,
         }
     }
 
@@ -115,6 +119,8 @@ impl TerminalOutputRing {
         self.generation = generation;
         self.lines.clear();
         self.partial.clear();
+        self.partial_overflow = false;
+        self.private_material_open = false;
         self.bytes = 0;
     }
 
@@ -147,38 +153,41 @@ impl TerminalOutputRing {
             return;
         }
 
-        let mut segment = String::new();
-        for c in text.chars() {
-            if c == '\n' {
-                segment.push_str(&self.partial);
-                self.partial.clear();
-                self.push_line(std::mem::take(&mut segment));
-            } else {
-                segment.push(c);
+        for piece in text.split_inclusive('\n') {
+            let line_end = piece.ends_with('\n');
+            if !self.partial_overflow {
+                self.partial
+                    .push_str(piece.strip_suffix('\n').unwrap_or(piece));
+                if self.partial.chars().count() > MAX_CONTEXT_LINE_CHARS {
+                    self.partial = truncate_line(&self.partial, MAX_CONTEXT_LINE_CHARS);
+                    self.partial_overflow = true;
+                }
             }
-        }
-
-        if !segment.is_empty() {
-            self.partial.push_str(&segment);
-            // Bound the in-progress line too, so a remote that never emits a
-            // newline cannot grow this without limit.
-            if self.partial.chars().count() > MAX_CONTEXT_LINE_CHARS {
-                self.partial = truncate_line(&self.partial, MAX_CONTEXT_LINE_CHARS);
-                let flushed = std::mem::take(&mut self.partial);
-                self.push_line(flushed);
+            if line_end {
+                let line = std::mem::take(&mut self.partial);
+                let overflow = std::mem::take(&mut self.partial_overflow);
+                self.push_line(line, overflow);
             }
         }
     }
 
-    fn push_line(&mut self, line: String) {
-        let line = truncate_line(&line, MAX_CONTEXT_LINE_CHARS);
+    fn push_line(&mut self, line: String, overflow: bool) {
+        let mut sensitive = crate::security::redaction::private_material_line(
+            &line,
+            &mut self.private_material_open,
+        );
+        if overflow {
+            // The omitted suffix could contain an opening marker.
+            sensitive = true;
+            self.private_material_open = true;
+        }
         let line_bytes = line.len() + 1;
         self.bytes += line_bytes;
-        self.lines.push_back(line);
+        self.lines.push_back((line, sensitive));
 
         while self.lines.len() > MAX_CONTEXT_LINES || self.bytes > MAX_CONTEXT_BYTES {
             match self.lines.pop_front() {
-                Some(evicted) => {
+                Some((evicted, _)) => {
                     self.bytes = self.bytes.saturating_sub(evicted.len() + 1);
                 }
                 None => break,
@@ -190,9 +199,35 @@ impl TerminalOutputRing {
     ///
     /// `max_lines` further narrows the window to what the user chose to send.
     pub fn excerpt(&self, max_lines: usize) -> (String, bool) {
-        let mut all: Vec<&str> = self.lines.iter().map(|l| l.as_str()).collect();
+        self.excerpt_with_filter(max_lines, false)
+    }
+
+    fn excerpt_with_filter(
+        &self,
+        max_lines: usize,
+        redact_private_material: bool,
+    ) -> (String, bool) {
+        use crate::security::redaction::{private_material_line, PRIVATE_MATERIAL_REDACTION};
+        let mut all: Vec<&str> = self
+            .lines
+            .iter()
+            .map(|(line, sensitive)| {
+                if redact_private_material && *sensitive {
+                    PRIVATE_MATERIAL_REDACTION
+                } else {
+                    line.as_str()
+                }
+            })
+            .collect();
         if !self.partial.is_empty() {
-            all.push(self.partial.as_str());
+            let mut open = self.private_material_open;
+            if redact_private_material
+                && (self.partial_overflow || private_material_line(&self.partial, &mut open))
+            {
+                all.push(PRIVATE_MATERIAL_REDACTION);
+            } else {
+                all.push(self.partial.as_str());
+            }
         }
 
         let truncated = all.len() > max_lines;
@@ -259,6 +294,13 @@ impl TerminalOutputStore {
         let rings = self.rings.read().ok()?;
         let ring = rings.get(session_id)?;
         let (text, truncated) = ring.excerpt(max_lines);
+        Some((text, truncated, ring.generation()))
+    }
+
+    pub fn ai_excerpt(&self, session_id: &str, max_lines: usize) -> Option<(String, bool, u64)> {
+        let rings = self.rings.read().ok()?;
+        let ring = rings.get(session_id)?;
+        let (text, truncated) = ring.excerpt_with_filter(max_lines, true);
         Some((text, truncated, ring.generation()))
     }
 
@@ -393,4 +435,21 @@ mod tests {
         assert!(text.contains("safe"));
         assert!(text.contains("still safe"));
     }
+}
+#[test]
+fn ai_excerpt_keeps_multiline_redaction_across_chunks_and_line_eviction() {
+    let mut ring = TerminalOutputRing::new(1);
+    ring.append_normalized("-----BEGIN OPENSSH PRI");
+    ring.append_normalized("VATE KEY-----\nplaceholder body\n");
+    for _ in 0..MAX_CONTEXT_LINES {
+        ring.append_normalized("placeholder body\n");
+    }
+    assert_eq!(
+        ring.excerpt_with_filter(1, true).0.trim(),
+        crate::security::redaction::PRIVATE_MATERIAL_REDACTION
+    );
+    ring.append_normalized("-----END OPENSSH PRIVATE KEY-----\npublic prompt\n");
+    let text = ring.excerpt_with_filter(3, true).0;
+    assert!(!text.contains("placeholder body"));
+    assert!(text.contains("public prompt"));
 }

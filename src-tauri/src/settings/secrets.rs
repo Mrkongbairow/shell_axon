@@ -31,7 +31,69 @@ pub fn validate_secret_key(key: &str) -> Result<(), String> {
 
 /// Builds the canonical secret key for a host password.
 pub fn host_password_key(host_id: &str) -> String {
-    format!("host:{}:password", host_id.trim())
+    use sha2::{Digest, Sha256};
+    format!(
+        "host:password-v1:{}",
+        hex::encode(Sha256::digest(host_id.trim().as_bytes()))
+    )
+}
+
+fn host_password_binding(host: &crate::hosts::model::HostProfile) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"SHELLAXON_HOST_PASSWORD_V1\0");
+    for value in [
+        host.id.as_str(),
+        host.protocol.as_str(),
+        &host.host.trim().to_ascii_lowercase(),
+        &host.port.to_string(),
+        host.username.as_str(),
+    ] {
+        let bytes = value.as_bytes();
+        digest.update(
+            u32::try_from(bytes.len())
+                .expect("validated host field length")
+                .to_be_bytes(),
+        );
+        digest.update(bytes);
+    }
+    hex::encode(digest.finalize())
+}
+
+/// A password is stored and its binding published as a single vault value.
+pub fn set_bound_host_password(
+    store: &dyn SecretStore,
+    host: &crate::hosts::model::HostProfile,
+    password: &str,
+) -> Result<(), String> {
+    let identity = host_password_binding(host);
+    store.set_secret(
+        &host_password_key(&host.id),
+        &format!("{identity}\n{password}"),
+    )
+}
+
+/// Old ID-only entries cannot prove which endpoint the operator authorized.
+pub fn get_bound_host_password(
+    store: &dyn SecretStore,
+    host: &crate::hosts::model::HostProfile,
+) -> Result<Option<String>, String> {
+    let value = store.get_secret(&host_password_key(&host.id))?;
+    Ok(value
+        .as_deref()
+        .and_then(|entry| entry.split_once('\n'))
+        .filter(|(binding, password)| {
+            *binding == host_password_binding(host) && !password.is_empty()
+        })
+        .map(|(_, password)| password.to_string()))
+}
+
+pub fn delete_host_password(store: &dyn SecretStore, host_id: &str) -> Result<bool, String> {
+    let bound = store.delete_secret(&host_password_key(host_id));
+    let legacy = store.delete_secret(&format!("host:{}:password", host_id.trim()));
+    let bound_removed = bound?;
+    let legacy_removed = legacy?;
+    Ok(bound_removed || legacy_removed)
 }
 
 /// Builds the canonical secret key for a host private key.
@@ -288,7 +350,8 @@ mod tests {
     #[test]
     fn test_host_credential_key_builders() {
         let host_id = "srv-web-01";
-        assert_eq!(host_password_key(host_id), "host:srv-web-01:password");
+        assert!(host_password_key(host_id).starts_with("host:password-v1:"));
+        assert_ne!(host_password_key(host_id), host_password_key("SRV-WEB-01"));
         assert_eq!(host_private_key_key(host_id), "host:srv-web-01:private_key");
         assert_eq!(host_passphrase_key(host_id), "host:srv-web-01:passphrase");
 

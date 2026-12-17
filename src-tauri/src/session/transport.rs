@@ -9,18 +9,26 @@
 
 use super::known_hosts::{HostKeyVerificationResult, KnownHostsStore};
 use super::model::{TerminalLine, TerminalLineType};
+use super::port_forward::{relay_remote_forward_channel, RemoteForwardTable};
 use crate::hosts::model::{AuthMethod, HostProfile, HostProtocol};
 use crate::settings::secrets::{
-    host_passphrase_key, host_password_key, host_private_key_key, SecretStore,
+    get_bound_host_password, host_passphrase_key, host_private_key_key, SecretStore,
 };
+use futures_util::future::{AbortHandle, AbortRegistration, Abortable};
 use russh::keys::PublicKey;
 use russh::keys::PublicKeyBase64;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::{pending, poll_fn, Future, Pending};
+use std::io;
 use std::net::SocketAddr;
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
+use tokio::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct TransportConfig {
@@ -98,6 +106,8 @@ pub struct SshClientHandler {
     now_utc: i64,
     verification_outcome: Arc<Mutex<Option<HostKeyVerificationResult>>>,
     pub(crate) keepalive_timeout_signalled: Arc<AtomicBool>,
+    /// Routes for `forwarded-tcpip` channels opened by the SSH server.
+    pub(crate) remote_forwards: Arc<RemoteForwardTable>,
 }
 
 #[cfg(test)]
@@ -116,6 +126,7 @@ impl SshClientHandler {
             now_utc,
             verification_outcome,
             keepalive_timeout_signalled: Arc::new(AtomicBool::new(false)),
+            remote_forwards: Arc::new(RemoteForwardTable::new()),
         }
     }
 }
@@ -153,6 +164,33 @@ impl russh::client::Handler for SshClientHandler {
                 Ok(false)
             }
         }
+    }
+
+    /// Accepts a server-opened `forwarded-tcpip` channel only when it matches a
+    /// live remote-forward route bound to server loopback.
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        if connected_address == "127.0.0.1" {
+            if let Ok(port) = u16::try_from(connected_port) {
+                if let Some(route) = self.remote_forwards.get(port) {
+                    tokio::spawn(async move {
+                        relay_remote_forward_channel(channel, route).await;
+                    });
+                    return Ok(());
+                }
+            }
+        }
+
+        // No matching route, wrong bind address, or cancelled rule: close the
+        // channel without dialling any local service.
+        session.close(channel.id())
     }
 
     async fn disconnected(
@@ -286,6 +324,63 @@ impl AtomicSftpGate {
 }
 
 /// Active authenticated SSH session holding a live protocol handle.
+/// russh does not expose cancellation of an unconfirmed channel or forwarding
+/// request. Wake its I/O and close the old connection when the outcome is unknown.
+struct AbortableSshIo<S> {
+    stream: Option<S>,
+    closed: Abortable<Pending<()>>,
+}
+
+impl<S: Unpin> AbortableSshIo<S> {
+    fn new(stream: S, registration: AbortRegistration) -> Self {
+        Self {
+            stream: Some(stream),
+            closed: Abortable::new(pending(), registration),
+        }
+    }
+
+    fn stream(&mut self, cx: &mut Context<'_>) -> io::Result<Pin<&mut S>> {
+        if Pin::new(&mut self.closed).poll(cx).is_ready() {
+            self.stream.take();
+        }
+        self.stream
+            .as_mut()
+            .map(Pin::new)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionAborted))
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for AbortableSshIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.stream(cx)?.poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for AbortableSshIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.stream(cx)?.poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.stream(cx)?.poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.stream(cx)?.poll_shutdown(cx)
+    }
+}
+
+pub(crate) const FORWARD_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const SSH_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+
 #[derive(Clone)]
 pub struct SshSessionHandle {
     pub session_id: String,
@@ -297,8 +392,24 @@ pub struct SshSessionHandle {
     pub generation: u64,
     pub connected_at_utc: i64,
     pub disconnected: Arc<AtomicBool>,
+    abort_io: AbortHandle,
     pub(crate) atomic_sftp_gate: Arc<AtomicSftpGate>,
     pub(crate) keepalive_timeout_signalled: Arc<AtomicBool>,
+    /// Shared with the client handler; maps server-side listen ports to loopback targets.
+    pub(crate) remote_forwards: Arc<RemoteForwardTable>,
+}
+
+struct PendingForwardRequest<'a> {
+    session: &'a SshSessionHandle,
+    polled: bool,
+}
+
+impl Drop for PendingForwardRequest<'_> {
+    fn drop(&mut self) {
+        if self.polled {
+            self.session.abort_transport();
+        }
+    }
 }
 
 impl SshSessionHandle {
@@ -376,18 +487,179 @@ impl SshSessionHandle {
             .map_err(|e| TransportError::ProtocolError(format!("打开端口转发通道失败: {}", e)))
     }
 
+    /// Opens a channel within a shared deadline, including waiting for the handle.
+    pub(crate) async fn open_direct_tcpip_until(
+        &self,
+        target_host: &str,
+        target_port: u32,
+        originator_host: &str,
+        originator_port: u32,
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> Result<russh::Channel<russh::client::Msg>, TransportError> {
+        let client = self.lock_forward_client(deadline, stop).await?;
+        self.await_forward_reply(
+            deadline,
+            stop,
+            "打开端口转发通道",
+            client.channel_open_direct_tcpip(
+                target_host,
+                target_port,
+                originator_host,
+                originator_port,
+            ),
+        )
+        .await
+    }
+
+    /// Asks the SSH server to listen on its loopback and forward back to us.
+    ///
+    /// The bind address is fixed at `127.0.0.1`; callers cannot choose a wider
+    /// bind. A server denial is returned as an error and no route is published
+    /// by the caller.
+    pub(crate) async fn request_remote_forward(
+        &self,
+        port: u16,
+        stop: &AtomicBool,
+    ) -> Result<(), TransportError> {
+        let deadline = Instant::now() + FORWARD_REQUEST_TIMEOUT;
+        let client = self.lock_forward_client(deadline, stop).await?;
+        self.await_forward_reply(
+            deadline,
+            stop,
+            "请求远程端口转发",
+            client.tcpip_forward("127.0.0.1", u32::from(port)),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Removes a confirmed remote listener. Close the session if it cannot
+    /// confirm removal, so a subsequent rule cannot inherit the old listener.
+    pub(crate) async fn cancel_remote_forward(&self, port: u16) -> Result<(), TransportError> {
+        let result = async {
+            let deadline = Instant::now() + FORWARD_REQUEST_TIMEOUT;
+            let client = self
+                .lock_forward_client(deadline, &self.cancel_token)
+                .await?;
+            self.await_forward_reply(
+                deadline,
+                &self.cancel_token,
+                "取消远程端口转发",
+                client.cancel_tcpip_forward("127.0.0.1", u32::from(port)),
+            )
+            .await
+        }
+        .await;
+        if result.is_err() {
+            self.abort_transport();
+        }
+        result
+    }
+
+    fn forward_stopped(&self, stop: &AtomicBool) -> bool {
+        stop.load(Ordering::SeqCst)
+            || self.cancel_token.load(Ordering::SeqCst)
+            || self.is_disconnected()
+    }
+
+    async fn wait_for_forward_stop(&self, stop: &AtomicBool) {
+        while !self.forward_stopped(stop) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    fn check_forward_request(
+        &self,
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> Result<(), TransportError> {
+        if self.forward_stopped(stop) {
+            return Err(TransportError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(TransportError::ConnectionTimeout(
+                self.host.clone(),
+                self.port,
+            ));
+        }
+        Ok(())
+    }
+
+    async fn lock_forward_client(
+        &self,
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> Result<AsyncMutexGuard<'_, russh::client::Handle<SshClientHandler>>, TransportError> {
+        self.check_forward_request(deadline, stop)?;
+        tokio::select! {
+            biased;
+            _ = self.wait_for_forward_stop(stop) => Err(TransportError::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(TransportError::ConnectionTimeout(self.host.clone(), self.port)),
+            client = self.lock_client() => Ok(client),
+        }
+    }
+
+    async fn await_forward_reply<T>(
+        &self,
+        deadline: Instant,
+        stop: &AtomicBool,
+        action: &str,
+        request: impl Future<Output = Result<T, russh::Error>>,
+    ) -> Result<T, TransportError> {
+        let mut pending_request = PendingForwardRequest {
+            session: self,
+            polled: false,
+        };
+        let mut request = pin!(request);
+        let result = tokio::select! {
+            biased;
+            _ = self.wait_for_forward_stop(stop) => Err(TransportError::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(TransportError::ConnectionTimeout(self.host.clone(), self.port)),
+            result = poll_fn(|cx| {
+                self.check_forward_request(deadline, stop)?;
+                pending_request.polled = true;
+                request.as_mut().poll(cx).map(Ok)
+            }) => result,
+        };
+        match result {
+            Ok(reply) => {
+                pending_request.polled = false;
+                reply.map_err(|error| {
+                    TransportError::ProtocolError(format!("{action}失败: {error}"))
+                })
+            }
+            Err(error) if pending_request.polled => Err(TransportError::ProtocolError(format!(
+                "{action}的结果无法确认 ({error})，SSH 会话已关闭，请重新连接"
+            ))),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn abort_transport(&self) {
+        self.disconnected.store(true, Ordering::SeqCst);
+        self.cancel_token.store(true, Ordering::SeqCst);
+        self.abort_io.abort();
+    }
+
     /// Explicitly disconnects and closes the SSH transport once.
     pub async fn disconnect(&self) -> Result<(), TransportError> {
         self.cancel_token.store(true, Ordering::SeqCst);
         if !self.disconnected.swap(true, Ordering::SeqCst) {
-            let client = self.client_handle.lock().await;
-            let _ = client
-                .disconnect(
-                    russh::Disconnect::ByApplication,
-                    "Disconnected by user",
-                    "en",
-                )
-                .await;
+            let result = tokio::time::timeout(SSH_DISCONNECT_TIMEOUT, async {
+                let client = self.lock_client().await;
+                client
+                    .disconnect(
+                        russh::Disconnect::ByApplication,
+                        "Disconnected by user",
+                        "en",
+                    )
+                    .await
+            })
+            .await;
+            if !matches!(result, Ok(Ok(()))) {
+                self.abort_transport();
+            }
         }
         Ok(())
     }
@@ -715,10 +987,6 @@ impl SshTransportHandler {
     }
 
     /// Connects `host` through an already described SSH jump host.
-    ///
-    /// The jump host is connected with the normal SSH path, including its own
-    /// host-key check. Its key is never recorded as the target's key. The target
-    /// SSH handshake then runs over a `direct-tcpip` channel and is checked again.
     pub async fn connect_with_jump(
         &self,
         host: &HostProfile,
@@ -727,13 +995,61 @@ impl SshTransportHandler {
         cancel_token: &Arc<AtomicBool>,
         now_utc: i64,
     ) -> ConnectionAttemptOutcome {
-        let Some(jump) = jump else {
+        match jump {
+            Some(jump) => {
+                self.connect_with_chain(
+                    host,
+                    std::slice::from_ref(jump),
+                    session_id,
+                    cancel_token,
+                    now_utc,
+                )
+                .await
+            }
+            None => self.connect(host, session_id, cancel_token, now_utc).await,
+        }
+    }
+
+    /// Connects `host` through a chain of SSH jump hosts, nearest hop first.
+    ///
+    /// Every hop is connected with its own credentials and host-key check. Each
+    /// hop's `direct-tcpip` channel carries the next hop's SSH handshake; the
+    /// target's handshake runs over the last hop's channel. Any failure tears
+    /// down every upstream session opened for this attempt.
+    pub async fn connect_with_chain(
+        &self,
+        host: &HostProfile,
+        chain: &[HostProfile],
+        session_id: &str,
+        cancel_token: &Arc<AtomicBool>,
+        now_utc: i64,
+    ) -> ConnectionAttemptOutcome {
+        if chain.is_empty() {
             return self.connect(host, session_id, cancel_token, now_utc).await;
-        };
-        if let Err(message) = crate::hosts::jump::validate_jump_choice(host, jump) {
+        }
+        if chain.len() > crate::hosts::jump::MAX_JUMP_HOPS {
             return ConnectionAttemptOutcome::Failed {
-                error: TransportError::ProtocolError(message),
+                error: TransportError::ProtocolError(format!(
+                    "跳板机链最多支持 {} 级",
+                    crate::hosts::jump::MAX_JUMP_HOPS
+                )),
             };
+        }
+        let mut seen = HashSet::new();
+        seen.insert(host.id.as_str());
+        for hop in chain {
+            if let Err(message) = crate::hosts::jump::validate_jump_choice(host, hop) {
+                return ConnectionAttemptOutcome::Failed {
+                    error: TransportError::ProtocolError(message),
+                };
+            }
+            if !seen.insert(hop.id.as_str()) {
+                return ConnectionAttemptOutcome::Failed {
+                    error: TransportError::ProtocolError(
+                        "跳板机链存在重复主机或循环引用".to_string(),
+                    ),
+                };
+            }
         }
         if cancel_token.load(Ordering::SeqCst) {
             return ConnectionAttemptOutcome::Failed {
@@ -749,47 +1065,132 @@ impl SshTransportHandler {
             };
         }
 
-        let jump_session_id = format!("{session_id}#jump");
-        let jump_outcome = self
-            .connect(jump, &jump_session_id, cancel_token, now_utc)
-            .await;
-        match jump_outcome {
-            ConnectionAttemptOutcome::Connected { .. } => {}
-            ConnectionAttemptOutcome::FirstTrustRequired {
-                host: jump_host,
-                port,
-                ..
-            } => {
-                let _ = self.disconnect_session(&jump_session_id).await;
-                return ConnectionAttemptOutcome::Failed {
-                    error: TransportError::ProtocolError(format!(
-                        "跳板机 {jump_host}:{port} 的主机密钥尚未确认。请先直接连接该跳板机并确认指纹，再连接目标。"
-                    )),
+        let mut upstream_handle: Option<Arc<SshSessionHandle>> = None;
+        let mut upstream_session_id: Option<String> = None;
+        let mut connected_ids: Vec<String> = Vec::new();
+        let mut via_parts: Vec<String> = Vec::new();
+
+        for (reverse_index, hop) in chain.iter().rev().enumerate() {
+            let hop_session_id = if chain.len() == 1 {
+                format!("{session_id}#jump")
+            } else {
+                format!("{session_id}#jump-{}", reverse_index + 1)
+            };
+            let hop_via = (!via_parts.is_empty()).then(|| via_parts.join(" → "));
+
+            let outcome = if let Some(parent) = &upstream_handle {
+                let channel = match parent
+                    .open_direct_tcpip_until(
+                        hop.host.trim(),
+                        u32::from(hop.port),
+                        "127.0.0.1",
+                        0,
+                        Instant::now() + self.config.timeout,
+                        cancel_token,
+                    )
+                    .await
+                {
+                    Ok(channel) => channel,
+                    Err(error) => {
+                        self.cleanup_chain_sessions(&connected_ids).await;
+                        return ConnectionAttemptOutcome::Failed {
+                            error: TransportError::ProtocolError(format!(
+                                "跳板机 {} 通道打开失败: {error}",
+                                hop.name
+                            )),
+                        };
+                    }
                 };
-            }
-            ConnectionAttemptOutcome::Failed { error } => {
-                let _ = self.disconnect_session(&jump_session_id).await;
-                return ConnectionAttemptOutcome::Failed {
-                    error: TransportError::ProtocolError(format!("跳板机连接失败: {error}")),
+                let (generation, old_handle) = {
+                    let mut gens = self.session_generations.lock().await;
+                    let next_gen = gens.get(&hop_session_id).copied().unwrap_or(0) + 1;
+                    gens.insert(hop_session_id.clone(), next_gen);
+                    let mut handles = self.active_handles.lock().await;
+                    (next_gen, handles.remove(&hop_session_id))
                 };
+                if let Some(old_handle) = old_handle {
+                    let _ = old_handle.disconnect().await;
+                }
+                self.connect_real_host(
+                    hop,
+                    &hop_session_id,
+                    cancel_token,
+                    generation,
+                    now_utc,
+                    Some(channel.into_stream()),
+                    hop_via,
+                )
+                .await
+            } else {
+                self.connect(hop, &hop_session_id, cancel_token, now_utc)
+                    .await
+            };
+
+            match outcome {
+                ConnectionAttemptOutcome::Connected { .. } => {}
+                ConnectionAttemptOutcome::FirstTrustRequired {
+                    host: jump_host,
+                    port,
+                    ..
+                } => {
+                    self.cleanup_chain_sessions(&connected_ids).await;
+                    return ConnectionAttemptOutcome::Failed {
+                        error: TransportError::ProtocolError(format!(
+                            "跳板机 {jump_host}:{port} 的主机密钥尚未确认。请先直接连接该跳板机并确认指纹，再连接目标。"
+                        )),
+                    };
+                }
+                ConnectionAttemptOutcome::Failed { error } => {
+                    self.cleanup_chain_sessions(&connected_ids).await;
+                    return ConnectionAttemptOutcome::Failed {
+                        error: TransportError::ProtocolError(format!(
+                            "跳板机 {} 连接失败: {error}",
+                            hop.name
+                        )),
+                    };
+                }
             }
+
+            let handle = match self.get_session_handle(&hop_session_id).await {
+                Some(handle) => handle,
+                None => {
+                    self.cleanup_chain_sessions(&connected_ids).await;
+                    return ConnectionAttemptOutcome::Failed {
+                        error: TransportError::ProtocolError("跳板机会话没有保留下来".to_string()),
+                    };
+                }
+            };
+            if let Some(parent_id) = &upstream_session_id {
+                self.jump_upstreams
+                    .lock()
+                    .await
+                    .insert(hop_session_id.clone(), parent_id.clone());
+            }
+            connected_ids.push(hop_session_id.clone());
+            via_parts.push(format!("{} ({}:{})", hop.name, hop.host, hop.port));
+            upstream_handle = Some(handle);
+            upstream_session_id = Some(hop_session_id);
         }
 
-        let jump_handle = match self.get_session_handle(&jump_session_id).await {
-            Some(handle) => handle,
-            None => {
-                return ConnectionAttemptOutcome::Failed {
-                    error: TransportError::ProtocolError("跳板机会话没有保留下来".to_string()),
-                };
-            }
+        let Some(parent) = upstream_handle else {
+            return ConnectionAttemptOutcome::Failed {
+                error: TransportError::ProtocolError("跳板机链为空".to_string()),
+            };
         };
-        let channel = match jump_handle
-            .open_direct_tcpip(host.host.trim(), u32::from(host.port), "127.0.0.1", 0)
+        let channel = match parent
+            .open_direct_tcpip_until(
+                host.host.trim(),
+                u32::from(host.port),
+                "127.0.0.1",
+                0,
+                Instant::now() + self.config.timeout,
+                cancel_token,
+            )
             .await
         {
             Ok(channel) => channel,
             Err(error) => {
-                let _ = self.disconnect_session(&jump_session_id).await;
+                self.cleanup_chain_sessions(&connected_ids).await;
                 return ConnectionAttemptOutcome::Failed { error };
             }
         };
@@ -805,7 +1206,7 @@ impl SshTransportHandler {
             let _ = handle.disconnect().await;
         }
 
-        let via = format!("{} ({}:{})", jump.name, jump.host, jump.port);
+        let via = via_parts.join(" → ");
         let outcome = self
             .connect_real_host(
                 host,
@@ -818,14 +1219,22 @@ impl SshTransportHandler {
             )
             .await;
         if matches!(outcome, ConnectionAttemptOutcome::Connected { .. }) {
-            self.jump_upstreams
-                .lock()
-                .await
-                .insert(session_id.to_string(), jump_session_id);
+            if let Some(last_hop_id) = upstream_session_id {
+                self.jump_upstreams
+                    .lock()
+                    .await
+                    .insert(session_id.to_string(), last_hop_id);
+            }
         } else {
-            let _ = self.disconnect_session(&jump_session_id).await;
+            self.cleanup_chain_sessions(&connected_ids).await;
         }
         outcome
+    }
+
+    async fn cleanup_chain_sessions(&self, ids: &[String]) {
+        for id in ids.iter().rev() {
+            let _ = self.disconnect_session(id).await;
+        }
     }
 
     fn connect_demo_profile(
@@ -879,15 +1288,15 @@ impl SshTransportHandler {
         // 2. Fetch and validate credentials prior to network initiation
         let (password_opt, private_key_opt) = match host.auth_method {
             AuthMethod::Password => {
-                let secret_key = host_password_key(&host.id);
-                match self.secret_store.get_secret(&secret_key) {
+                match get_bound_host_password(self.secret_store.as_ref(), host) {
                     Ok(Some(pwd)) if !pwd.is_empty() => (Some(pwd), None),
                     Ok(_) => {
                         return ConnectionAttemptOutcome::Failed {
                             error: TransportError::AuthenticationFailed {
                                 method: "password".to_string(),
-                                detail: "本地凭据保管库中未找到密码，请前往主机配置设置密码"
-                                    .to_string(),
+                                detail:
+                                    "本地凭据保管库中未找到密码，请为当前连接重新输入并保存密码"
+                                        .to_string(),
                             },
                         };
                     }
@@ -1094,6 +1503,7 @@ impl SshTransportHandler {
         // 5. Russh client protocol handshake with host-key verification
         let outcome_holder = Arc::new(Mutex::new(None));
         let keepalive_timeout_signalled = Arc::new(AtomicBool::new(false));
+        let remote_forwards = Arc::new(RemoteForwardTable::new());
         let handler = SshClientHandler {
             host: host.host.clone(),
             port: host.port,
@@ -1101,17 +1511,29 @@ impl SshTransportHandler {
             now_utc,
             verification_outcome: outcome_holder.clone(),
             keepalive_timeout_signalled: keepalive_timeout_signalled.clone(),
+            remote_forwards: remote_forwards.clone(),
         };
 
         let client_config = Arc::new(build_russh_client_config());
+        let (abort_io, registration) = AbortHandle::new_pair();
 
         let connect_result = tokio::time::timeout(self.config.timeout, async move {
             match dialed {
                 SshDial::Tcp(stream) => {
-                    russh::client::connect_stream(client_config, stream, handler).await
+                    russh::client::connect_stream(
+                        client_config,
+                        AbortableSshIo::new(stream, registration),
+                        handler,
+                    )
+                    .await
                 }
                 SshDial::Jump(stream) => {
-                    russh::client::connect_stream(client_config, stream, handler).await
+                    russh::client::connect_stream(
+                        client_config,
+                        AbortableSshIo::new(stream, registration),
+                        handler,
+                    )
+                    .await
                 }
             }
         })
@@ -1641,8 +2063,10 @@ impl SshTransportHandler {
             generation,
             connected_at_utc: now_utc,
             disconnected,
+            abort_io,
             atomic_sftp_gate: Arc::new(AtomicSftpGate::new()),
             keepalive_timeout_signalled,
+            remote_forwards,
         });
 
         {
@@ -1725,11 +2149,22 @@ impl SshTransportHandler {
     /// Explicitly disconnects an active session handle and closes transport.
     pub async fn disconnect_session(&self, session_id: &str) -> Result<bool, String> {
         let removed = self.disconnect_retained(session_id).await;
-        let jump_id = self.jump_upstreams.lock().await.remove(session_id);
-        if let Some(jump_id) = jump_id {
-            let _ = self.disconnect_retained(&jump_id).await;
-        }
+        self.disconnect_upstream_chain(session_id).await;
         Ok(removed)
+    }
+
+    /// Tears down every upstream hop recorded for a session, nearest to farthest.
+    async fn disconnect_upstream_chain(&self, session_id: &str) {
+        let mut visited = HashSet::new();
+        visited.insert(session_id.to_string());
+        let mut next = self.jump_upstreams.lock().await.remove(session_id);
+        while let Some(jump_id) = next {
+            if !visited.insert(jump_id.clone()) {
+                break;
+            }
+            let _ = self.disconnect_retained(&jump_id).await;
+            next = self.jump_upstreams.lock().await.remove(&jump_id);
+        }
     }
 
     /// Disconnects only if the handle's generation matches the requested generation,
@@ -1760,10 +2195,7 @@ impl SshTransportHandler {
 
         if let Some(handle) = handle_opt {
             let _ = handle.disconnect().await;
-            let jump_id = self.jump_upstreams.lock().await.remove(session_id);
-            if let Some(jump_id) = jump_id {
-                let _ = self.disconnect_retained(&jump_id).await;
-            }
+            self.disconnect_upstream_chain(session_id).await;
             Ok(true)
         } else {
             Ok(false)
@@ -1832,8 +2264,10 @@ impl SshSessionHandle {
             generation,
             connected_at_utc,
             disconnected,
+            abort_io: AbortHandle::new_pair().0,
             atomic_sftp_gate: Arc::new(AtomicSftpGate::new()),
             keepalive_timeout_signalled: Arc::new(AtomicBool::new(false)),
+            remote_forwards: Arc::new(RemoteForwardTable::new()),
         })
     }
 
@@ -1859,8 +2293,10 @@ impl SshSessionHandle {
             generation,
             connected_at_utc,
             disconnected,
+            abort_io: AbortHandle::new_pair().0,
             atomic_sftp_gate: Arc::new(AtomicSftpGate::new()),
             keepalive_timeout_signalled,
+            remote_forwards: Arc::new(RemoteForwardTable::new()),
         })
     }
 }
@@ -1911,6 +2347,8 @@ pub mod tests {
         pub auth_reached: Option<Arc<tokio::sync::Notify>>,
         pub auth_pause: Option<Arc<tokio::sync::Notify>>,
         pub auth_delay: Option<Duration>,
+        /// Server-side listeners created by `tcpip_forward`, keyed by port.
+        pub forwarded_listeners: Arc<Mutex<HashMap<u32, tokio::task::JoinHandle<()>>>>,
     }
 
     impl russh::server::Handler for TestServerHandler {
@@ -1994,6 +2432,90 @@ pub mod tests {
                 let _ = tokio::io::copy_bidirectional(&mut channel, &mut stream).await;
             });
             Ok(true)
+        }
+
+        /// Serves remote forwarding: bind the requested loopback port and open a
+        /// `forwarded-tcpip` channel back to the client for each connection.
+        async fn tcpip_forward(
+            &mut self,
+            address: &str,
+            port: &mut u32,
+            session: &mut russh::server::Session,
+        ) -> Result<bool, Self::Error> {
+            if address != "127.0.0.1" {
+                return Ok(false);
+            }
+
+            let requested_port = match u16::try_from(*port) {
+                Ok(port) => port,
+                Err(_) => return Ok(false),
+            };
+            let listener = match tokio::net::TcpListener::bind(("127.0.0.1", requested_port)).await
+            {
+                Ok(listener) => listener,
+                Err(_) => return Ok(false),
+            };
+            let actual_port = match listener.local_addr() {
+                Ok(addr) => addr.port(),
+                Err(_) => return Ok(false),
+            };
+            *port = u32::from(actual_port);
+
+            let handle = session.handle();
+            let connected_address = address.to_string();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, peer)) = listener.accept().await else {
+                        break;
+                    };
+                    let handle = handle.clone();
+                    let address = connected_address.clone();
+                    tokio::spawn(async move {
+                        let channel = match handle
+                            .channel_open_forwarded_tcpip(
+                                address,
+                                u32::from(actual_port),
+                                peer.ip().to_string(),
+                                u32::from(peer.port()),
+                            )
+                            .await
+                        {
+                            Ok(channel) => channel,
+                            Err(_) => return,
+                        };
+                        let mut channel = channel.into_stream();
+                        let _ = tokio::io::copy_bidirectional(&mut channel, &mut stream).await;
+                    });
+                }
+            });
+
+            if let Some(previous) = self
+                .forwarded_listeners
+                .lock()
+                .unwrap()
+                .insert(u32::from(actual_port), task)
+            {
+                previous.abort();
+            }
+            Ok(true)
+        }
+
+        async fn cancel_tcpip_forward(
+            &mut self,
+            address: &str,
+            port: u32,
+            _session: &mut russh::server::Session,
+        ) -> Result<bool, Self::Error> {
+            if address != "127.0.0.1" {
+                return Ok(false);
+            }
+            match self.forwarded_listeners.lock().unwrap().remove(&port) {
+                Some(task) => {
+                    task.abort();
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
         }
 
         async fn pty_request(
@@ -2149,6 +2671,7 @@ pub mod tests {
                                 auth_pause: None,
                                 auth_reached: None,
                                 auth_delay: None,
+                                forwarded_listeners: Arc::new(Mutex::new(HashMap::new())),
                             };
                             tokio::spawn(async move {
                                 // 0.60.3: `run_stream` 返回 `RunningSession`（实现 `Future`），
@@ -2229,6 +2752,7 @@ pub mod tests {
                                 auth_pause: None,
                                 auth_reached: None,
                                 auth_delay: None,
+                                forwarded_listeners: Arc::new(Mutex::new(HashMap::new())),
                             };
                             tokio::spawn(async move {
                                 if let Ok(session) =
@@ -2332,6 +2856,7 @@ pub mod tests {
                                     auth_reached: auth_reached.clone(),
                                     auth_pause: auth_pause.clone(),
                                     auth_delay,
+                                    forwarded_listeners: Arc::new(Mutex::new(HashMap::new())),
                                 };
                                 let handles_clone = session_handles_clone.clone();
                                 let session_handle = tokio::spawn(async move {
@@ -2408,6 +2933,7 @@ pub mod tests {
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "内网".to_string(),
             os: "Linux".to_string(),
@@ -2429,6 +2955,7 @@ pub mod tests {
             protocol: HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "局域网".to_string(),
             os: "Linux".to_string(),
@@ -2450,6 +2977,7 @@ pub mod tests {
             protocol: HostProtocol::Ssh,
             username: "dev".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "本地".to_string(),
             os: "Linux".to_string(),
@@ -2471,6 +2999,7 @@ pub mod tests {
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "生产环境".to_string(),
             os: "Ubuntu 22.04".to_string(),
@@ -2515,6 +3044,7 @@ pub mod tests {
             protocol: HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "外部".to_string(),
             os: "Linux".to_string(),
@@ -2576,6 +3106,7 @@ pub mod tests {
             protocol: HostProtocol::Ssh,
             username: "admin".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "外部".to_string(),
             os: "Linux".to_string(),
@@ -2609,12 +3140,6 @@ pub mod tests {
             start_test_ssh_server("TargetPassword!").await;
         let known_hosts = KnownHostsStore::new(None);
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(&host_password_key("jump"), "JumpPassword!")
-            .unwrap();
-        secrets
-            .set_secret(&host_password_key("target"), "TargetPassword!")
-            .unwrap();
         let handler = SshTransportHandler::new(
             known_hosts.clone(),
             secrets,
@@ -2631,6 +3156,7 @@ pub mod tests {
             protocol: HostProtocol::Ssh,
             username: "testuser".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "未分组".to_string(),
             os: "Linux".to_string(),
@@ -2641,6 +3167,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &jump,
+            "JumpPassword!",
+        )
+        .unwrap();
         let target = HostProfile {
             id: "target".to_string(),
             name: "web".to_string(),
@@ -2649,6 +3181,7 @@ pub mod tests {
             protocol: HostProtocol::Ssh,
             username: "testuser".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "未分组".to_string(),
             os: "Linux".to_string(),
@@ -2659,6 +3192,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &target,
+            "TargetPassword!",
+        )
+        .unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let untrusted = handler
             .connect_with_jump(&target, Some(&jump), "sess-via", &cancel, 10)
@@ -2681,9 +3220,6 @@ pub mod tests {
 
         let known_hosts = KnownHostsStore::new(None);
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(&host_password_key("test-node"), "StrongP@ssword123!")
-            .unwrap();
 
         let handler = SshTransportHandler::new(
             known_hosts.clone(),
@@ -2702,6 +3238,7 @@ pub mod tests {
             protocol: HostProtocol::Ssh,
             username: "testuser".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "测试".to_string(),
             os: "Linux".to_string(),
@@ -2712,6 +3249,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         // 1. First connection: Unknown host key must fail closed and require explicit trust
         let cancel1 = Arc::new(AtomicBool::new(false));
@@ -2783,6 +3326,12 @@ pub mod tests {
 
         let mut altered_host = host.clone();
         altered_host.port = altered_port;
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &altered_host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         let cancel3 = Arc::new(AtomicBool::new(false));
         let outcome3 = handler
@@ -2808,9 +3357,12 @@ pub mod tests {
         known_hosts
             .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000040)
             .unwrap();
-        secrets
-            .set_secret(&host_password_key("test-node"), "WrongPassword!")
-            .unwrap();
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "WrongPassword!",
+        )
+        .unwrap();
 
         let cancel4 = Arc::new(AtomicBool::new(false));
         let outcome4 = handler
@@ -2838,9 +3390,6 @@ pub mod tests {
             .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
             .unwrap();
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(&host_password_key("reconnect-node"), "StrongP@ssword123!")
-            .unwrap();
 
         let handler = SshTransportHandler::new(
             known_hosts,
@@ -2859,6 +3408,7 @@ pub mod tests {
             protocol: HostProtocol::Ssh,
             username: "testuser".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "测试".to_string(),
             os: "Linux".to_string(),
@@ -2869,6 +3419,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         // Generation 1: Connect and disconnect
         let cancel1 = Arc::new(AtomicBool::new(false));
@@ -2928,12 +3484,6 @@ pub mod tests {
             .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
             .unwrap();
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(
-                &host_password_key("shared-handle-node"),
-                "StrongP@ssword123!",
-            )
-            .unwrap();
 
         let handler = SshTransportHandler::new(
             known_hosts,
@@ -2952,6 +3502,7 @@ pub mod tests {
             protocol: HostProtocol::Ssh,
             username: "testuser".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "测试".to_string(),
             os: "Linux".to_string(),
@@ -2962,6 +3513,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         let cancel = Arc::new(AtomicBool::new(false));
         let outcome = handler
@@ -2996,6 +3553,65 @@ pub mod tests {
         // Repeated disconnect is a safe, idempotent no-op
         assert!(handle.disconnect().await.is_ok());
         assert!(cloned_handle.disconnect().await.is_ok());
+
+        let next_cancel = Arc::new(AtomicBool::new(false));
+        assert!(matches!(
+            handler
+                .connect(&host, "sess-shared-01", &next_cancel, 1700000020)
+                .await,
+            ConnectionAttemptOutcome::Connected { .. }
+        ));
+        let next = handler.get_session_handle("sess-shared-01").await.unwrap();
+        let stop = AtomicBool::new(false);
+        let budget = Duration::from_millis(100);
+        let target = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        {
+            let client = next.lock_client().await;
+            let result = next
+                .open_direct_tcpip_until(
+                    "127.0.0.1",
+                    u32::from(target.local_addr().unwrap().port()),
+                    "127.0.0.1",
+                    0,
+                    Instant::now() + budget,
+                    &stop,
+                )
+                .await;
+            assert!(matches!(result, Err(TransportError::ConnectionTimeout(..))));
+            assert!(!next.is_disconnected(), "no request was dispatched");
+            drop(client);
+        }
+
+        // Model an unanswered RPC after its first poll and verify that the real
+        // SSH I/O driver closes, even with the client's mutex still held.
+        let client = next.lock_client().await;
+        let mut polled = false;
+        let result = next
+            .await_forward_reply::<()>(
+                Instant::now() + budget,
+                &stop,
+                "test forwarding request",
+                poll_fn(|_| {
+                    polled = true;
+                    Poll::Pending
+                }),
+            )
+            .await;
+        assert!(polled);
+        assert!(
+            matches!(result, Err(TransportError::ProtocolError(reason)) if reason.contains("重新连接"))
+        );
+        assert!(next.is_disconnected());
+        assert!(next_cancel.load(Ordering::SeqCst));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !client.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the old SSH transport must actually close");
     }
 
     #[tokio::test]
@@ -3016,9 +3632,6 @@ pub mod tests {
             .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
             .unwrap();
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(&host_password_key("exec-node-01"), "StrongP@ssword123!")
-            .unwrap();
 
         let handler = SshTransportHandler::new(
             known_hosts,
@@ -3037,6 +3650,7 @@ pub mod tests {
             protocol: HostProtocol::Ssh,
             username: "testuser".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -3047,6 +3661,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         let cancel = Arc::new(AtomicBool::new(false));
         let outcome = handler
@@ -3109,9 +3729,6 @@ pub mod tests {
             .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
             .unwrap();
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(&host_password_key("exec-node-02"), "StrongP@ssword123!")
-            .unwrap();
 
         let handler = SshTransportHandler::new(
             known_hosts,
@@ -3130,6 +3747,7 @@ pub mod tests {
             protocol: HostProtocol::Ssh,
             username: "testuser".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -3140,6 +3758,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         let cancel = Arc::new(AtomicBool::new(false));
         let _ = handler
@@ -3194,9 +3818,6 @@ pub mod tests {
             .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
             .unwrap();
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(&host_password_key("exec-node-03"), "StrongP@ssword123!")
-            .unwrap();
 
         let handler = SshTransportHandler::new(
             known_hosts,
@@ -3215,6 +3836,7 @@ pub mod tests {
             protocol: HostProtocol::Ssh,
             username: "testuser".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -3225,6 +3847,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         let cancel = Arc::new(AtomicBool::new(false));
         let _ = handler
@@ -3272,9 +3900,6 @@ pub mod tests {
             .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
             .unwrap();
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(&host_password_key("exec-node-04"), "StrongP@ssword123!")
-            .unwrap();
 
         let handler = SshTransportHandler::new(
             known_hosts,
@@ -3293,6 +3918,7 @@ pub mod tests {
             protocol: HostProtocol::Ssh,
             username: "testuser".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -3303,6 +3929,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         let cancel = Arc::new(AtomicBool::new(false));
         let _ = handler
@@ -3357,9 +3989,6 @@ pub mod tests {
             .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
             .unwrap();
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(&host_password_key("exec-node-05"), "StrongP@ssword123!")
-            .unwrap();
 
         let handler = SshTransportHandler::new(
             known_hosts,
@@ -3378,6 +4007,7 @@ pub mod tests {
             protocol: HostProtocol::Ssh,
             username: "testuser".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -3388,6 +4018,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         let cancel = Arc::new(AtomicBool::new(false));
         let _ = handler
@@ -3469,12 +4105,6 @@ pub mod tests {
             .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
             .unwrap();
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(
-                &host_password_key("exec-node-timeout"),
-                "StrongP@ssword123!",
-            )
-            .unwrap();
 
         let handler = SshTransportHandler::new(
             known_hosts,
@@ -3493,6 +4123,7 @@ pub mod tests {
             protocol: HostProtocol::Ssh,
             username: "testuser".to_string(),
             auth_method: AuthMethod::Password,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -3503,6 +4134,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         let cancel = Arc::new(AtomicBool::new(false));
         let _ = handler
@@ -3735,6 +4372,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::KeyFile,
+            serial_baud_rate: 115_200,
             key_path: Some(key_file_path.to_string_lossy().to_string()),
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -3796,6 +4434,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -3856,6 +4495,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -3921,6 +4561,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -3989,6 +4630,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -4059,6 +4701,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -4134,6 +4777,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -4202,6 +4846,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -4326,6 +4971,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -4400,6 +5046,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -4489,6 +5136,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -4593,6 +5241,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -4692,6 +5341,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -4760,6 +5410,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -4854,6 +5505,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -4919,6 +5571,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -4986,6 +5639,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -5056,6 +5710,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -5118,6 +5773,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -5197,6 +5853,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -5295,6 +5952,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -5376,6 +6034,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -5450,6 +6109,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -5524,6 +6184,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),
@@ -5632,6 +6293,7 @@ tacZQT7jv0AkiZUAAAAic3ludGhldGljLXB1YmxpYy1yc2EtdGVzdC1rZXktb25seQE=\n\
             protocol: HostProtocol::Ssh,
             username: "ops".to_string(),
             auth_method: AuthMethod::Agent,
+            serial_baud_rate: 115_200,
             key_path: None,
             group: "Test".to_string(),
             os: "Linux".to_string(),

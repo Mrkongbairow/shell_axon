@@ -596,6 +596,145 @@ describe('TerminalPanel Real SSH & Multi-Session Tab Isolation', () => {
     unmount(component);
   });
 
+  it.each(['TIL', 'RDP', 'Serial'] as const)('keeps SSH output and input ownership across a live %s tab switch', async (protocol) => {
+    const input = vi.spyOn(tauriClient, 'sendTerminalInput').mockResolvedValue({
+      sessionId: sessionA.sessionId, lines: [], activePrompt: '',
+    });
+    const read = vi.spyOn(tauriClient, 'getTerminalBuffer').mockResolvedValue({
+      sessionId: sessionA.sessionId, lines: [], activePrompt: '',
+    });
+    const component = mount(TerminalConnectionHarness, { target });
+    try {
+      component.connect(realHostA, sessionA);
+      await flushUi();
+      const panel = component.getPanelRef();
+      const original = panel.getActiveAdapter() as MockTerminalAdapter;
+      const layer = original.getContainer()!;
+      original.write('before switch');
+      target.querySelector<HTMLButtonElement>('[data-testid="btn-toggle-remote-log"]')!.click();
+      await flushUi();
+      expect(target.querySelector('[data-testid="real-remote-log-viewer"]')).not.toBeNull();
+      component.connect({ ...realHostB, protocol }, sessionB);
+      await flushUi();
+      expect(target.querySelector('[data-testid="real-ssh-indicator"]')).toBeNull();
+      expect(target.querySelector('[data-testid="btn-toggle-remote-log"]')).toBeNull();
+      expect(target.querySelector('[data-testid="real-remote-log-viewer"]')).toBeNull();
+      expect(layer.style.display).toBe('none');
+      original.simulateInput('ignored');
+      component.prefillCommand('not for this protocol');
+      expect(input).not.toHaveBeenCalled();
+      if (protocol === 'Serial') {
+        (panel.getActiveAdapter() as MockTerminalAdapter).simulateInput('x');
+        expect(input).toHaveBeenCalledWith(sessionB.sessionId, 'x');
+      } else {
+        expect(panel.getActiveAdapter()).toBeUndefined();
+        expect(read).not.toHaveBeenCalledWith(sessionB.sessionId);
+        expect(target.querySelector('[aria-label="清空终端"]')).toBeNull();
+      }
+      tauriClient.emitMockTerminalOutput({
+        sessionId: sessionA.sessionId, generation: 1, sequence: 2, kind: 'stdout',
+        dataBase64: base64Encode(' during switch'), text: '', timestampUtc: 1,
+      });
+      component.connect(realHostA, sessionA);
+      await flushUi();
+      expect(panel.getActiveAdapter()).toBe(original);
+      expect(target.querySelector('[data-testid="xterm-screen-container"]')?.contains(layer)).toBe(true);
+      expect(layer.style.display).toBe('block');
+      expect(layer.textContent).toContain('before switch during switch');
+      original.simulateInput('y');
+      expect(input).toHaveBeenLastCalledWith(sessionA.sessionId, 'y');
+    } finally {
+      await unmount(component);
+    }
+  });
+
+  it('does not restore a cleared screen from a late or repeated native buffer read', async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const read = vi.spyOn(tauriClient, 'getTerminalBuffer').mockImplementation(async (sessionId) => {
+      await pending;
+      return { sessionId, activePrompt: '', lines: [{ lineType: 'output', content: 'old screen', timestampUtc: 1 }] };
+    });
+    const clear = vi.spyOn(tauriClient, 'clearTerminal')
+      .mockRejectedValueOnce(new Error('unavailable')).mockResolvedValue(undefined);
+    const component = mount(TerminalConnectionHarness, { target });
+    const clearButton = () => target.querySelector<HTMLButtonElement>('[aria-label="清空终端"]')!;
+    try {
+      component.connect(realHostA, sessionA);
+      await flushUi();
+      const adapter = component.getPanelRef().getActiveAdapter() as MockTerminalAdapter;
+      adapter.write('live prompt');
+      clearButton().click();
+      await flushUi();
+      expect(target.textContent).toContain('清屏失败');
+      expect(adapter.getBufferText()).toContain('live prompt');
+      clearButton().click();
+      await flushUi();
+      expect(clear).toHaveBeenCalledTimes(2);
+      expect(target.textContent).not.toContain('清屏失败');
+      expect(adapter.getBufferText()).toBe('');
+      finish();
+      await flushUi();
+      expect(adapter.getBufferText()).toBe('');
+      component.connect({ ...realHostB, protocol: 'TIL' }, sessionB);
+      await flushUi();
+      component.connect(realHostA, sessionA);
+      await flushUi();
+      expect(read).toHaveBeenCalledOnce();
+      expect(adapter.getBufferText()).toBe('');
+      adapter.write('new output');
+      expect(adapter.getBufferText()).toContain('new output');
+    } finally {
+      finish();
+      await unmount(component);
+    }
+  });
+
+  it('hides the previous terminal while viewing an idle host and releases its renderer on close', async () => {
+    const component = mount(TerminalConnectionHarness, { target });
+    try {
+      component.connect(realHostA, sessionA);
+      await flushUi();
+      const panel = component.getPanelRef();
+      const original = panel.getActiveAdapter() as MockTerminalAdapter;
+      const layer = original.getContainer()!;
+      component.setHost(realHostB);
+      component.setSession(null);
+      await flushUi();
+      expect(layer.style.display).toBe('none');
+      expect(original.isDisposed()).toBe(false);
+      component.setWorkspaceSessions({});
+      await flushUi();
+      expect(original.isDisposed()).toBe(true);
+      expect(layer.isConnected).toBe(false);
+      expect(panel.getSessionAdapter(sessionA.sessionId)).toBeUndefined();
+    } finally {
+      await unmount(component);
+    }
+  });
+
+  it('releases both terminal subscriptions even when registration finishes after unmount', async () => {
+    const releaseOutput = vi.fn();
+    const releaseState = vi.fn();
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => { finish = resolve; });
+    vi.spyOn(tauriClient, 'listenTerminalOutput').mockImplementation(async () => {
+      await gate;
+      return releaseOutput;
+    });
+    vi.spyOn(tauriClient, 'listenTerminalState').mockImplementation(async () => {
+      await gate;
+      return releaseState;
+    });
+    const component = mount(TerminalConnectionHarness, { target });
+    await flushUi();
+    await unmount(component);
+    finish();
+    await flushUi();
+    expect(releaseOutput).toHaveBeenCalledOnce();
+    expect(releaseState).toHaveBeenCalledOnce();
+  });
+
   it('delivers native terminal buffer snapshot for real sessions when subscriber mounts after output was generated', async () => {
     vi.spyOn(tauriClient, 'getTerminalBuffer').mockResolvedValue({
       sessionId: 'sess-real-a',
@@ -872,6 +1011,46 @@ describe('TerminalPanel Real SSH & Multi-Session Tab Isolation', () => {
 
     confirmSpy.mockRestore();
     unmount(component);
+  });
+
+  it('does not apply delayed fingerprint confirmation to another host or challenge', async () => {
+    let finish!: (value: boolean) => void;
+    const decision = new Promise<boolean>((resolve) => { finish = resolve; });
+    const confirm = vi.spyOn(tauriClient, 'confirmHostKeyTrust')
+      .mockReturnValueOnce(decision).mockResolvedValueOnce(false);
+    const challenge = (id: string, session: SessionInfo): SessionInfo => ({
+      ...session, status: 'error', pendingHostKeyChallenge: {
+        challengeId: id, hostId: session.hostId, host: session.hostName, port: 22,
+        keyType: 'ssh-ed25519', fingerprint: 'SHA256:' + id, expiresAtUtc: 2000000000,
+      },
+    });
+    const component = mount(TerminalConnectionHarness, { target });
+    const button = () => target.querySelector<HTMLButtonElement>('[data-testid="btn-trust-host-key"]')!;
+    try {
+      component.connect(realHostA, challenge('first', sessionA));
+      await flushUi();
+      button().click();
+      await flushUi();
+      expect(button().disabled).toBe(true);
+      component.connect(realHostB, challenge('second', sessionB));
+      await flushUi();
+      expect(button().disabled).toBe(false);
+      finish(true);
+      await flushUi();
+      expect(target.textContent).toContain('SHA256:second');
+      expect(target.querySelector('[data-testid="trust-confirmed-msg"]')).toBeNull();
+      button().click();
+      await flushUi();
+      expect(confirm).toHaveBeenLastCalledWith('second');
+      expect(target.querySelector('[data-testid="trust-error-msg"]')).not.toBeNull();
+      component.setSession(challenge('replacement', sessionB));
+      await flushUi();
+      expect(target.querySelector('[data-testid="trust-error-msg"]')).toBeNull();
+      expect(target.textContent).toContain('SHA256:replacement');
+    } finally {
+      finish(false);
+      await unmount(component);
+    }
   });
 
   it('renders honest disconnected state with reconnect button', async () => {

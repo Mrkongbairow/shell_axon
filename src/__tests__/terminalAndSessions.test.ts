@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mount, unmount, tick } from 'svelte';
 import TerminalPanel from '../components/TerminalPanel.svelte';
+import TerminalConnectionHarness from './fixtures/TerminalConnectionHarness.svelte';
+import * as client from '../services/tauriClient';
 import HostTabBar from '../components/HostTabBar.svelte';
 import type { HostItem, SessionInfo } from '../types/workspace';
 
@@ -47,7 +49,79 @@ describe('TerminalPanel Interactive Command Loop & Broker Interception', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     document.body.innerHTML = '';
+  });
+
+  it.each(['clear', 'command'])('keeps the next demo tab usable while the old %s completes', async (operation) => {
+    let finish!: () => void;
+    const delayed = new Promise<void>((resolve) => { finish = resolve; });
+    const otherHost = { ...mockHost, id: 'demo-two' };
+    const otherSession = { ...mockSession, hostId: otherHost.id, sessionId: 'session-two' };
+    vi.spyOn(client, 'getTerminalBuffer').mockImplementation(async (sessionId) => ({
+      sessionId, activePrompt: '$', lines: [{ content: sessionId, lineType: 'output', timestampUtc: 1 }],
+    }));
+    const clear = vi.spyOn(client, 'clearTerminal').mockReturnValueOnce(delayed);
+    const send = vi.spyOn(client, 'sendTerminalInput').mockImplementationOnce(async (sessionId) => {
+      await delayed;
+      return { sessionId, activePrompt: 'old prompt', lines: [] };
+    });
+    const component = mount(TerminalConnectionHarness, { target });
+    const input = () => target.querySelector<HTMLInputElement>('[data-testid="input-terminal-cmd"]')!;
+    try {
+      component.connect(mockHost, mockSession);
+      await flushUi();
+      expect(target.textContent).toContain(mockSession.sessionId);
+      if (operation === 'clear') {
+        target.querySelector<HTMLButtonElement>('[aria-label="清空终端"]')!.click();
+        expect(clear).toHaveBeenCalledWith(mockSession.sessionId);
+      } else {
+        input().value = 'help';
+        input().dispatchEvent(new Event('input'));
+        input().form!.dispatchEvent(new Event('submit'));
+        expect(send).toHaveBeenCalledWith(mockSession.sessionId, 'help');
+      }
+      component.connect(otherHost, otherSession);
+      await flushUi();
+      expect(target.textContent).toContain(otherSession.sessionId);
+      expect(input().disabled).toBe(false);
+      finish();
+      await flushUi();
+      expect(target.textContent).toContain(otherSession.sessionId);
+      expect(target.textContent).not.toContain('old prompt');
+    } finally {
+      finish();
+      await unmount(component);
+    }
+  });
+
+  it('never submits a demo line to a mismatched live session', async () => {
+    const send = vi.spyOn(client, 'sendTerminalInput');
+    const read = vi.spyOn(client, 'getTerminalBuffer');
+    const component = mount(TerminalPanel, {
+      target, props: { activeHost: mockHost, activeSession: { ...mockSession, isDemo: false } },
+    });
+    try {
+      await flushUi();
+      const input = target.querySelector<HTMLInputElement>('[data-testid="input-terminal-cmd"]')!;
+      input.value = 'help';
+      input.dispatchEvent(new Event('input'));
+      input.form!.dispatchEvent(new Event('submit'));
+      await flushUi();
+      expect(input.disabled).toBe(true);
+      expect(read).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      await unmount(component);
+    }
+  });
+
+  it('keeps the simulated clear command effective when reloading the buffer', async () => {
+    const sessionId = 'test-demo-clear';
+    const result = await client.sendTerminalInput(sessionId, 'help');
+    expect(result.lines.length).toBeGreaterThan(0);
+    expect((await client.sendTerminalInput(sessionId, 'clear')).lines).toEqual([]);
+    expect((await client.getTerminalBuffer(sessionId)).lines).toEqual([]);
   });
 
   it('submits command and renders returned terminal output lines', async () => {

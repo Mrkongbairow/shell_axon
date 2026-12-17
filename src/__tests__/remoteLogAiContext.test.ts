@@ -1863,61 +1863,31 @@ describe('Remote Log AI Context Staging, Consent & Preview Integration', () => {
   });
 
   it.each([
-    {
-      operation: 'read_remote_log_tail',
-      label: 'pending read tail',
-      dispatchAction: async (targetEl: HTMLElement) => {
-        const pathInput = targetEl.querySelector('[data-testid="input-remote-log-path"]') as HTMLInputElement;
-        setInputValue(pathInput, '/var/log/nginx/error.log');
-        (targetEl.querySelector('[data-testid="btn-load-remote-log"]') as HTMLButtonElement).click();
-        await flushUi(2);
-      },
-    },
-    {
-      operation: 'preview_ai_context',
-      label: 'pending context preview',
-      dispatchAction: async (targetEl: HTMLElement) => {
-        const pathInput = targetEl.querySelector('[data-testid="input-remote-log-path"]') as HTMLInputElement;
-        setInputValue(pathInput, '/var/log/nginx/error.log');
-        (targetEl.querySelector('[data-testid="btn-load-remote-log"]') as HTMLButtonElement).click();
-        await flushUi(2);
-        (targetEl.querySelector('[data-testid="btn-stage-ai-context"]') as HTMLButtonElement).click();
-        await flushUi(2);
-        (targetEl.querySelector('[data-testid="btn-open-log-context-preview"]') as HTMLButtonElement).click();
-        await flushUi(2);
-      },
-    },
-    {
-      operation: 'send_ai_chat_message',
-      label: 'pending chat send',
-      dispatchAction: async (targetEl: HTMLElement) => {
-        const pathInput = targetEl.querySelector('[data-testid="input-remote-log-path"]') as HTMLInputElement;
-        setInputValue(pathInput, '/var/log/nginx/error.log');
-        (targetEl.querySelector('[data-testid="btn-load-remote-log"]') as HTMLButtonElement).click();
-        await flushUi(2);
-        (targetEl.querySelector('[data-testid="btn-stage-ai-context"]') as HTMLButtonElement).click();
-        await flushUi(2);
-        (targetEl.querySelector('[data-testid="btn-open-log-context-preview"]') as HTMLButtonElement).click();
-        await flushUi(2);
-        (targetEl.querySelector('[data-testid="btn-confirm-log-context"]') as HTMLButtonElement).click();
-        await flushUi(2);
-        const sendBtn = targetEl.querySelector('[data-testid="btn-ai-send"]') as HTMLButtonElement;
-        expect(sendBtn.disabled).toBe(false);
-        sendBtn.click();
-        await flushUi(2);
-      },
-    },
+    { operation: 'read_remote_log_tail', label: 'pending read tail' },
+    { operation: 'preview_ai_context', label: 'pending context preview' },
+    { operation: 'send_ai_chat_message', label: 'pending chat send' },
   ])(
     'central real cleanup: helper-owned exact-once unmount and ambient restoration with genuine $operation still pending',
-    async ({ operation, label, dispatchAction }) => {
+    async ({ operation, label }) => {
       vi.useFakeTimers();
+      // A late provider change legitimately refreshes an open preview. Exercise
+      // startup slower than the old fixed flush, then freeze the test at one IPC.
+      invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+        if (cmd === 'list_ai_providers') {
+          await new Promise<void>(resolve => setTimeout(resolve, 120));
+        }
+        return defaultIpcHandler(cmd, args);
+      });
 
       component = mount(RemoteLogAiContextHarness, {
         target,
         props: { initialHost: REAL_HOST, initialSession: REAL_SESSION },
       });
       mountedComponents.add(component);
-      await flushUi();
+      await vi.waitFor(() => {
+        expect(target.querySelector('[data-testid="provider-status"]')?.textContent).toContain('mock-model');
+        expect(target.querySelector<HTMLButtonElement>('[data-testid="btn-ai-send"]')?.disabled).toBe(false);
+      }, { interval: 10 });
 
       const pendingDeferred = createDeferred(operation, undefined, label);
 
@@ -1925,13 +1895,36 @@ describe('Remote Log AI Context Staging, Consent & Preview Integration', () => {
         if (cmd === operation) {
           return pendingDeferred.promise;
         }
+        if (operation === 'send_ai_chat_message' && cmd === 'preview_ai_context') {
+          // Make preview completion later than the former two 10 ms timer advances.
+          return new Promise<void>(resolve => setTimeout(resolve, 60))
+            .then<unknown>(() => defaultIpcHandler(cmd, args));
+        }
         return defaultIpcHandler(cmd, args);
       });
 
-      // Dispatch the genuine operation
-      await dispatchAction(target);
-
-      expect(pendingDeferred.isDispatched).toBe(true);
+      // Poll the current control, but click only once. Stop at the requested pending IPC.
+      async function clickReady(id: string) {
+        const button = await vi.waitFor(() => {
+          const current = target.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`);
+          if (!current || current.disabled) throw new Error(`Waiting for enabled ${id}`);
+          return current;
+        }, { interval: 10 });
+        expect(button.disabled).toBe(false);
+        button.click();
+        await tick();
+      }
+      setInputValue(target.querySelector<HTMLInputElement>('[data-testid="input-remote-log-path"]')!, '/var/log/nginx/error.log');
+      await clickReady('btn-load-remote-log');
+      if (operation !== 'read_remote_log_tail') {
+        await clickReady('btn-stage-ai-context');
+        await clickReady('btn-open-log-context-preview');
+      }
+      if (operation === 'send_ai_chat_message') {
+        await clickReady('btn-confirm-log-context');
+        await clickReady('btn-ai-send');
+      }
+      await vi.waitFor(() => expect(pendingDeferred.isDispatched).toBe(true), { interval: 10 });
       expect(pendingDeferred.isSettled).toBe(false);
       expect(mountedComponents.size).toBe(1);
 

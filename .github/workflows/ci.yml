@@ -1,8 +1,6 @@
 name: CI
 
-# Runs on every push and pull request. There is currently no remote configured,
-# so this pipeline is validated locally (see docs/tech-debt.md and the delivery
-# notes) — the individual commands are the same ones a developer runs by hand.
+# Run the offline test suites on every push and pull request.
 on:
   push:
   pull_request:
@@ -52,6 +50,8 @@ jobs:
   rust:
     name: Rust (fmt · clippy · test · cargo audit)
     runs-on: windows-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\.agy-worker-state\ci-${{ github.run_id }}-${{ github.run_attempt }}.cargo-target
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -64,14 +64,14 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
+          workspaces: src-tauri -> ${{ env.CARGO_TARGET_DIR }}
 
       - name: Formatting (cargo fmt --check)
         run: cargo fmt --check
         working-directory: src-tauri
 
       - name: Lints (clippy, deny warnings)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: src-tauri
 
       # `--locked` fails if Cargo.lock is out of date, so the lockfile is part of
@@ -79,7 +79,13 @@ jobs:
       # here: it needs a Docker daemon plus the fixture, so it stays a separate,
       # explicitly-invoked suite rather than a per-push gate.
       - name: Tests (cargo test --locked)
-        run: cargo test --locked
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fixtures = Join-Path $env:GITHUB_WORKSPACE ".agy-worker-state\ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT.fixtures"
+          New-Item -Path $fixtures -ItemType Directory | Out-Null
+          & ..\tests\ci\prepare-native-fixtures.ps1 -FixtureDirectory $fixtures
+          cargo test --locked
         working-directory: src-tauri
 
       - name: Install cargo-audit

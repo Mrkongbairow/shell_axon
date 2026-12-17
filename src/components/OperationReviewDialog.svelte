@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import { dialogFocus } from '../services/dialogFocus';
   import {
     getPendingProposalReview,
     approveOperationProposal,
@@ -177,6 +178,7 @@
     ></button>
     <div
       class="dialog-container"
+      use:dialogFocus
       role="dialog"
       aria-modal="true"
       aria-labelledby="dialog-title"
