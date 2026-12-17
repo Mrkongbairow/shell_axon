@@ -1,6 +1,6 @@
 <script lang="ts">
   import SftpPanel from '../../components/SftpPanel.svelte';
-  import type { SessionStatus } from '../../types/workspace';
+  import type { HostProtocol, SessionStatus } from '../../types/workspace';
 
   interface Props {
     onPathConfirmed?: (path: string, hostId?: string) => void;
@@ -33,7 +33,9 @@
   let overrideHostId = $state<string | null>(null);
   let overrideSessionId = $state<string | null>(null);
   let overrideSessionStatus = $state<SessionStatus | null>(null);
+  let generation = $state<number | undefined>(undefined);
   let overrideRestoredPath = $state<string | null | undefined>(undefined);
+  let protocol = $state<HostProtocol>('SSH');
 
   let currentHostId = $derived(overrideHostId ?? activeHostId);
   let currentSessionId = $derived(overrideSessionId ?? activeSessionId);
@@ -44,8 +46,10 @@
     hostId: string,
     sessionId: string,
     status: SessionStatus,
-    path?: string
+    path?: string,
+    nextProtocol: HostProtocol = 'SSH'
   ) {
+    protocol = nextProtocol;
     overrideHostId = hostId;
     overrideSessionId = sessionId;
     overrideSessionStatus = status;
@@ -55,14 +59,20 @@
   export function setSessionStatus(status: SessionStatus) {
     overrideSessionStatus = status;
   }
+
+  export function setGeneration(next: number) {
+    generation = next;
+  }
 </script>
 
 <SftpPanel
   files={[]}
   transfers={[]}
   activeHostId={currentHostId}
+  activeHostProtocol={protocol}
   activeSessionId={currentSessionId}
   activeSessionStatus={currentSessionStatus}
+  activeSessionGeneration={generation}
   restoredPath={currentRestoredPath}
   {onPathConfirmed}
   {onReviewCommand}

@@ -975,7 +975,7 @@ impl ProviderDispatcher {
         Ok(ids)
     }
 
-    /// Dispatches streaming request to external provider and delivers real-time token events.
+    /// Reads a bounded streaming response and emits filtered text after it is complete.
     #[allow(clippy::too_many_arguments)]
     pub async fn stream_chat_completion(
         base_url: &str,
@@ -1028,10 +1028,15 @@ impl ProviderDispatcher {
         // the stream has started, a retry would replay tokens the user has already
         // seen. Only transport failures are retried — a 4xx is a client error and
         // repeating it would just burn the user's quota.
-        let mut resp = {
+        let redact_error = |message: &str| {
+            let clean = crate::security::redaction::redact_model_text(message, api_key);
+            sanitize_error_message(&clean)
+        };
+
+        // Keep the request's cancellation active during HTTP setup and stalled reads.
+        let receive = async {
             let mut attempt = 0u8;
-            loop {
-                // Redirects are strictly disabled by the shared client builder.
+            let mut resp = loop {
                 match client
                     .post(&endpoint)
                     .headers(headers.clone())
@@ -1040,170 +1045,136 @@ impl ProviderDispatcher {
                     .await
                 {
                     Ok(response) => break response,
-                    Err(e) => {
-                        let sanitized = sanitize_error_message(&e.to_string());
-                        if attempt < params.max_retries {
-                            attempt += 1;
-                            // Back off a little so a momentarily unavailable endpoint
-                            // is not hammered.
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                250u64.saturating_mul(attempt as u64),
-                            ))
-                            .await;
-                            continue;
-                        }
-                        let _ = terminal_guard.emit_error(sanitized.clone());
-                        return Err(sanitized);
+                    Err(error) if attempt >= params.max_retries => {
+                        return Err(redact_error(&error.to_string()));
+                    }
+                    Err(_) => {
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            250u64.saturating_mul(attempt as u64),
+                        ))
+                        .await;
                     }
                 }
-            }
-        };
-
-        let status = resp.status();
-        if !status.is_success() {
-            let err_body = read_bounded_body(resp, 16384).await.unwrap_or_default();
-            let sanitized_body = sanitize_error_message(&err_body);
-            let err_msg = if status.as_u16() == 401 || status.as_u16() == 403 {
-                "身份认证失败: API 密钥无效或未获授权".to_string()
-            } else if status.as_u16() == 429 {
-                "请求过于频繁或额度耗尽 (HTTP 429)".to_string()
-            } else {
-                format!("提供商错误 (HTTP {}): {}", status.as_u16(), sanitized_body)
             };
-            let _ = terminal_guard.emit_error(err_msg.clone());
-            return Err(err_msg);
-        }
 
-        terminal_guard.emit_streaming()?;
-
-        let mut byte_buffer = Vec::new();
-        let mut sequence = 0u64;
-        let mut accumulated_text = String::new();
-
-        while let Some(chunk) = resp.chunk().await.map_err(|e| {
-            let err = sanitize_error_message(&e.to_string());
-            let _ = terminal_guard.emit_error(err.clone());
-            err
-        })? {
-            // Check cancellation
-            if *cancel_rx.borrow() {
-                terminal_guard.emit_cancelled()?;
-                return Ok(accumulated_text);
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(match status.as_u16() {
+                    401 | 403 => "身份认证失败: API 密钥无效或未获授权".to_string(),
+                    429 => "请求过于频繁或额度耗尽 (HTTP 429)".to_string(),
+                    _ => {
+                        let body = read_bounded_body(resp, 16384).await.unwrap_or_default();
+                        format!(
+                            "提供商错误 (HTTP {}): {}",
+                            status.as_u16(),
+                            redact_error(&body)
+                        )
+                    }
+                });
             }
 
-            // Bound incremental streaming byte buffer even if peer never sends a newline
-            if byte_buffer.len() + chunk.len() > MAX_STREAM_BUFFER_BYTES {
-                let err = sanitize_error_message(&format!(
-                    "流响应单行或单事件缓冲超过安全上限 ({} KB)",
-                    MAX_STREAM_BUFFER_BYTES / 1024
-                ));
-                let _ = terminal_guard.emit_error(err.clone());
-                return Err(err);
-            }
-
-            byte_buffer.extend_from_slice(&chunk);
-
-            // Process full lines
-            while let Some(pos) = byte_buffer.iter().position(|&b| b == b'\n') {
-                let line_bytes = byte_buffer.drain(..=pos).collect::<Vec<u8>>();
-                let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
+            terminal_guard.emit_streaming()?;
+            let mut byte_buffer = Vec::new();
+            let mut accumulated_text = String::new();
+            let mut append_line = |bytes: &[u8]| -> Result<(), String> {
+                let line = String::from_utf8_lossy(bytes);
+                let line = line.trim();
                 if line.is_empty() {
-                    continue;
+                    return Ok(());
                 }
 
-                if let Some(delta) = adapter.parse_stream_line(&line).map_err(|e| {
-                    let err = sanitize_error_message(&e);
-                    let _ = terminal_guard.emit_error(err.clone());
-                    err
-                })? {
+                if let Some(delta) = adapter
+                    .parse_stream_line(line)
+                    .map_err(|e| redact_error(&e))?
+                {
                     if delta.len() > MAX_DELTA_CHUNK_BYTES {
-                        let err = sanitize_error_message(&format!(
+                        return Err(format!(
                             "单次流事件数据块超过 {} KB 上限",
                             MAX_DELTA_CHUNK_BYTES / 1024
                         ));
-                        let _ = terminal_guard.emit_error(err.clone());
-                        return Err(err);
                     }
-
                     if accumulated_text.len() + delta.len() > MAX_ACCUMULATED_MESSAGE_BYTES {
-                        let err = sanitize_error_message(&format!(
+                        return Err(format!(
                             "模型输出总大小超过 {} KB 安全上限",
                             MAX_ACCUMULATED_MESSAGE_BYTES / 1024
                         ));
-                        let _ = terminal_guard.emit_error(err.clone());
-                        return Err(err);
                     }
-
                     accumulated_text.push_str(&delta);
+                }
+                Ok(())
+            };
 
-                    sink.emit_token(&AiTokenEvent {
-                        request_id: request_id.to_string(),
-                        conversation_id: conversation_id.to_string(),
-                        sequence,
-                        provider_id: provider_id.to_string(),
-                        model_id: model_id.to_string(),
-                        delta,
-                        timestamp: chrono::Utc::now().timestamp(),
-                    })?;
-                    sequence += 1;
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| redact_error(&e.to_string()))?
+            {
+                if byte_buffer.len() + chunk.len() > MAX_STREAM_BUFFER_BYTES {
+                    return Err(format!(
+                        "流响应单行或单事件缓冲超过安全上限 ({} KB)",
+                        MAX_STREAM_BUFFER_BYTES / 1024
+                    ));
+                }
+                byte_buffer.extend_from_slice(&chunk);
+                while let Some(pos) = byte_buffer.iter().position(|&byte| byte == b'\n') {
+                    let line: Vec<u8> = byte_buffer.drain(..=pos).collect();
+                    append_line(&line)?;
                 }
             }
-        }
+            append_line(&byte_buffer)?;
+            Ok(accumulated_text)
+        };
 
-        // Process any trailing bytes in buffer at EOF
-        if !byte_buffer.is_empty() {
-            if byte_buffer.len() > MAX_STREAM_BUFFER_BYTES {
-                let err = sanitize_error_message(&format!(
-                    "流末尾残留缓冲超过安全上限 ({} KB)",
-                    MAX_STREAM_BUFFER_BYTES / 1024
-                ));
-                let _ = terminal_guard.emit_error(err.clone());
-                return Err(err);
+        let received = tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|cancelled| *cancelled) => None,
+            result = receive => Some(result),
+        };
+        let accumulated_text = match received {
+            Some(Ok(text)) => text,
+            Some(Err(error)) => {
+                let _ = terminal_guard.emit_error(error.clone());
+                return Err(error);
             }
-
-            let line = String::from_utf8_lossy(&byte_buffer).trim().to_string();
-            if !line.is_empty() {
-                match adapter.parse_stream_line(&line) {
-                    Ok(Some(delta)) => {
-                        if delta.len() > MAX_DELTA_CHUNK_BYTES {
-                            let err = sanitize_error_message(&format!(
-                                "单次流事件数据块超过 {} KB 上限",
-                                MAX_DELTA_CHUNK_BYTES / 1024
-                            ));
-                            let _ = terminal_guard.emit_error(err.clone());
-                            return Err(err);
-                        }
-                        if accumulated_text.len() + delta.len() > MAX_ACCUMULATED_MESSAGE_BYTES {
-                            let err = sanitize_error_message(&format!(
-                                "模型输出总大小超过 {} KB 安全上限",
-                                MAX_ACCUMULATED_MESSAGE_BYTES / 1024
-                            ));
-                            let _ = terminal_guard.emit_error(err.clone());
-                            return Err(err);
-                        }
-
-                        accumulated_text.push_str(&delta);
-                        sink.emit_token(&AiTokenEvent {
-                            request_id: request_id.to_string(),
-                            conversation_id: conversation_id.to_string(),
-                            sequence,
-                            provider_id: provider_id.to_string(),
-                            model_id: model_id.to_string(),
-                            delta,
-                            timestamp: chrono::Utc::now().timestamp(),
-                        })?;
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        let err = sanitize_error_message(&e);
-                        let _ = terminal_guard.emit_error(err.clone());
-                        return Err(err);
-                    }
-                }
+            None => {
+                terminal_guard.emit_cancelled()?;
+                return Err("AI 请求已取消".to_string());
             }
-        }
+        };
 
+        // A provider can split a sensitive value across arbitrary transport events.
+        // Release text to the WebView only after filtering the bounded complete reply.
+        let visible =
+            crate::assistant::proposal_envelope::strip_proposal_envelope(&accumulated_text);
+        let display = crate::security::redaction::redact_model_text(&visible, api_key);
+        let mut rest = display.as_str();
+        if display.len() > MAX_ACCUMULATED_MESSAGE_BYTES {
+            let error = "脱敏后的模型输出超过安全上限".to_string();
+            let _ = terminal_guard.emit_error(error.clone());
+            return Err(error);
+        }
+        let mut sequence = 0u64;
+        while !rest.is_empty() {
+            let mut end = rest.len().min(MAX_DELTA_CHUNK_BYTES);
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            let (delta, remaining) = rest.split_at(end);
+            sink.emit_token(&AiTokenEvent {
+                request_id: request_id.to_string(),
+                conversation_id: conversation_id.to_string(),
+                sequence,
+                provider_id: provider_id.to_string(),
+                model_id: model_id.to_string(),
+                delta: delta.to_string(),
+                timestamp: chrono::Utc::now().timestamp(),
+            })?;
+            rest = remaining;
+            sequence += 1;
+        }
         terminal_guard.emit_completed(Some("stop".to_string()), None)?;
+        // Native callers also filter before parsing proposals or retaining history.
         Ok(accumulated_text)
     }
 }
@@ -1567,14 +1538,26 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let base_url = format!("http://{}", addr);
 
-        tokio::spawn(async move {
+        let fixture = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 2048];
             let n = socket.read(&mut buf).await.unwrap();
             let req_str = String::from_utf8_lossy(&buf[..n]);
             assert!(req_str.contains("/api/chat"));
 
-            let response_body = "{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"Local \"},\"done\":false}\n{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"Ollama\"},\"done\":true}\n";
+            let response_body = [
+                ("Local fixture-opaque-", false),
+                ("provider-key Ollama", true),
+            ]
+            .map(|(content, done)| {
+                serde_json::json!({
+                    "model": "llama3",
+                    "message": {"role": "assistant", "content": content},
+                    "done": done,
+                })
+                .to_string()
+            })
+            .join("\n");
             let http_response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\n\r\n{}",
                 response_body.len(),
@@ -1586,11 +1569,11 @@ mod tests {
         let sink = MockAiEventSink::new();
         let (_tx, mut rx) = tokio::sync::watch::channel(false);
 
-        let result = ProviderDispatcher::stream_chat_completion(
+        ProviderDispatcher::stream_chat_completion(
             &base_url,
             "ollama",
             "llama3",
-            None,
+            Some("fixture-opaque-provider-key"),
             "ping",
             10,
             &crate::settings::model::GenerationParams::default(),
@@ -1602,14 +1585,12 @@ mod tests {
         .await
         .unwrap_or_else(|e| panic!("ollama ndjson stream failed: {e}"));
 
-        assert_eq!(result, "Local Ollama");
+        fixture.await.unwrap();
 
         let tokens = sink.get_tokens();
-        assert_eq!(tokens.len(), 2);
-        assert_eq!(tokens[0].delta, "Local ");
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].delta, "Local [REDACTED_API_KEY] Ollama");
         assert_eq!(tokens[0].sequence, 0);
-        assert_eq!(tokens[1].delta, "Ollama");
-        assert_eq!(tokens[1].sequence, 1);
 
         let states = sink.get_states();
         assert_eq!(states.last().unwrap().state, "completed");
@@ -1903,9 +1884,7 @@ mod tests {
         assert!(res.is_err());
         let err = res.unwrap_err();
         assert!(err.contains("16 KB 上限"), "unexpected error: {err}");
-        let tokens = sink.get_tokens();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].delta, "Start ");
+        assert!(sink.get_tokens().is_empty());
     }
 
     #[test]

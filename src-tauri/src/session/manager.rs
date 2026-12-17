@@ -2489,23 +2489,14 @@ impl SessionManager {
     /// Like Serial, a successful PTY/process spawn is the connection. The
     /// session shares generation, cancellation, and event bookkeeping with SSH
     /// and Serial sessions so the terminal UI is uniform.
-    pub async fn connect_til_host_detailed(
+    pub(crate) fn connect_til_host_detailed(
         &self,
         host: &HostProfile,
         now_utc: i64,
+        sink: Arc<dyn TerminalEventSink>,
     ) -> (SessionInfo, bool) {
-        let (session_id, is_reconnect) = {
-            let mut sessions = self.sessions.write().expect("lock sessions");
-            if let Some(existing) = sessions.values_mut().find(|s| s.info.host_id == host.id) {
-                if existing.info.status == SessionStatus::Connected {
-                    existing.info.last_activity_utc = now_utc;
-                    return (existing.info.clone(), false);
-                }
-                (existing.info.session_id.clone(), true)
-            } else {
-                (format!("sess-{}", uuid::Uuid::new_v4()), false)
-            }
-        };
+        // A dedicated window owns a fresh actor and its private output channel.
+        let session_id = format!("sess-{}", uuid::Uuid::new_v4());
 
         let cancel_token = Arc::new(AtomicBool::new(false));
         let generation = {
@@ -2527,7 +2518,6 @@ impl SessionManager {
 
         self.invalidate_prior_challenges(&host.id, &session_id);
 
-        let sink = self.event_sink();
         let manager = self.clone();
         let actor_result = crate::session::til::open_til_session(
             crate::session::til::TilSessionConfig {
@@ -2536,7 +2526,7 @@ impl SessionManager {
                 shell: host.host.clone(),
                 cancel_token,
                 sink: sink.clone(),
-                ring: self.pty_output.clone(),
+                ring: crate::session::output_ring::TerminalOutputStore::new(),
             },
             move |sid, gen, reason| manager.handle_til_actor_closed(sid, gen, reason),
         );
@@ -2637,28 +2627,17 @@ impl SessionManager {
 
                 {
                     let mut sessions = self.sessions.write().expect("lock sessions");
-                    if is_reconnect {
-                        if let Some(session) = sessions.get_mut(&session_id) {
-                            session.info = info.clone();
-                            session.lines.extend(initial_lines);
-                            if session.lines.len() > MAX_TERMINAL_BUFFER_LINES {
-                                let drain_count = session.lines.len() - MAX_TERMINAL_BUFFER_LINES;
-                                session.lines.drain(0..drain_count);
-                            }
-                        }
-                    } else {
-                        sessions.insert(
-                            session_id.clone(),
-                            TerminalSessionState {
-                                info: info.clone(),
-                                lines: initial_lines,
-                                host_name: host.name.clone(),
-                                username: host.username.clone(),
-                                cols: 80,
-                                rows: 24,
-                            },
-                        );
-                    }
+                    sessions.insert(
+                        session_id.clone(),
+                        TerminalSessionState {
+                            info: info.clone(),
+                            lines: initial_lines,
+                            host_name: host.name.clone(),
+                            username: host.username.clone(),
+                            cols: 80,
+                            rows: 24,
+                        },
+                    );
                 }
 
                 let _ = sink.emit_state(&TerminalStateEvent {
@@ -3328,6 +3307,36 @@ impl SessionManager {
         gens.get(session_id).copied().unwrap_or(0)
     }
 
+    pub(crate) fn local_terminal_actor(
+        &self,
+        session_id: &str,
+        generation: u64,
+    ) -> Result<crate::session::til::TilSessionHandle, String> {
+        self.til_actors
+            .read()
+            .map_err(|_| "本地终端状态不可用".to_string())?
+            .get(session_id)
+            .filter(|actor| actor.generation == generation)
+            .cloned()
+            .ok_or_else(|| "本地终端会话已结束".to_string())
+    }
+
+    pub(crate) fn resize_local_terminal(
+        &self,
+        session_id: &str,
+        generation: u64,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), String> {
+        if !(MIN_TERMINAL_COLS..=MAX_TERMINAL_COLS).contains(&cols)
+            || !(MIN_TERMINAL_ROWS..=MAX_TERMINAL_ROWS).contains(&rows)
+        {
+            return Err("本地终端行列数超出支持范围".to_string());
+        }
+        self.local_terminal_actor(session_id, generation)?
+            .resize(cols, rows)
+    }
+
     pub fn resize_terminal(&self, session_id: &str, cols: u16, rows: u16) -> Result<(), String> {
         if self
             .rdp_actors
@@ -3353,15 +3362,6 @@ impl SessionManager {
                 .ok_or_else(|| "未找到指定会话".to_string())?;
             session.cols = cols;
             session.rows = rows;
-        }
-
-        let til_actor = self
-            .til_actors
-            .read()
-            .ok()
-            .and_then(|actors| actors.get(session_id).cloned());
-        if let Some(actor) = til_actor {
-            actor.resize(cols, rows)?;
         }
 
         let actor_opt = {
@@ -3395,25 +3395,6 @@ impl SessionManager {
                 .ok_or_else(|| "未找到指定会话".to_string())?;
             session.info.is_demo
         };
-
-        let til_actor = self
-            .til_actors
-            .read()
-            .ok()
-            .and_then(|actors| actors.get(session_id).cloned());
-        if let Some(actor) = til_actor {
-            actor.send_input(raw_input.as_bytes().to_vec())?;
-            if let Ok(mut sessions) = self.sessions.write() {
-                if let Some(session) = sessions.get_mut(session_id) {
-                    session.info.last_activity_utc = now_utc;
-                }
-            }
-            return Ok(TerminalOutputChunk {
-                session_id: session_id.to_string(),
-                lines: Vec::new(),
-                active_prompt: String::new(),
-            });
-        }
 
         let serial_actor = self
             .serial_actors
@@ -3623,7 +3604,8 @@ impl SessionManager {
                 .filter(|g| *g != 0)?
         };
 
-        let (text, truncated, ring_generation) = self.pty_output.excerpt(session_id, max_lines)?;
+        let (text, truncated, ring_generation) =
+            self.pty_output.ai_excerpt(session_id, max_lines)?;
         if ring_generation != generation {
             // The ring still holds a superseded generation's output.
             return None;
@@ -4426,9 +4408,8 @@ mod tests {
             updated_at_utc: 0,
         };
 
-        let (info, is_new) = manager
-            .connect_til_host_detailed(&host, 1_700_000_000)
-            .await;
+        let (info, is_new) =
+            manager.connect_til_host_detailed(&host, 1_700_000_000, manager.event_sink());
 
         assert!(!is_new);
         assert_eq!(info.status, SessionStatus::Error);
@@ -4557,14 +4538,8 @@ mod tests {
             .unwrap();
 
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(
-                &crate::settings::secrets::host_password_key("pty-real-node"),
-                "SecretPass123!",
-            )
-            .unwrap();
 
-        let mgr = SessionManager::new(known_hosts, secrets);
+        let mgr = SessionManager::new(known_hosts, secrets.clone());
         let sink = Arc::new(InMemoryEventSink::new());
         mgr.set_event_sink(sink.clone());
 
@@ -4587,6 +4562,12 @@ mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            secrets.as_ref(),
+            &host,
+            "SecretPass123!",
+        )
+        .unwrap();
 
         // 1. Connect real host: authenticates, opens channel, requests PTY, requests shell, spawns actor
         let sess = mgr.connect_host(&host, 1700000010).await;
@@ -4669,20 +4650,8 @@ mod tests {
             .unwrap();
 
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(
-                &crate::settings::secrets::host_password_key("host-alpha"),
-                "StrongPass123!",
-            )
-            .unwrap();
-        secrets
-            .set_secret(
-                &crate::settings::secrets::host_password_key("host-beta"),
-                "StrongPass123!",
-            )
-            .unwrap();
 
-        let mgr = SessionManager::new(known_hosts, secrets);
+        let mgr = SessionManager::new(known_hosts, secrets.clone());
         let sink = Arc::new(InMemoryEventSink::new());
         mgr.set_event_sink(sink.clone());
 
@@ -4705,6 +4674,12 @@ mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            secrets.as_ref(),
+            &host_a,
+            "StrongPass123!",
+        )
+        .unwrap();
 
         let host_b = HostProfile {
             id: "host-beta".to_string(),
@@ -4725,6 +4700,12 @@ mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            secrets.as_ref(),
+            &host_b,
+            "StrongPass123!",
+        )
+        .unwrap();
 
         // Connect two distinct sessions
         let sess_a = mgr.connect_host(&host_a, 1700000010).await;

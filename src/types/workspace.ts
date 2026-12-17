@@ -162,6 +162,7 @@ export interface HostLifecycleSummary {
 export interface SftpFileItem {
   name: string;
   isDirectory: boolean;
+  isSymlink?: boolean;
   size: string;
   permissions: string;
   modifiedAt: string;

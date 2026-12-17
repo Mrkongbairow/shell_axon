@@ -87,6 +87,95 @@ describe('uiRedesignConnectionForm - Phase 2 Focused Host Form', () => {
     target.remove();
   });
 
+  it.each(['SSH', 'RDP'] as const)('only offers a saved %s password for its original endpoint', async (protocol) => {
+    const original: HostItem = {
+      ...mockHosts[1]!, host: 'node.example', protocol, port: protocol === 'SSH' ? 22 : 3389,
+    };
+    const status = { hostId: original.id, hasPassword: true, hasPrivateKey: false, hasPassphrase: false };
+    const pending = createDeferred<typeof status>();
+    vi.mocked(tauriClient.getHostCredentialStatus).mockReturnValueOnce(pending.promise);
+    vi.mocked(tauriClient.setHostCredentials).mockResolvedValueOnce(status);
+    const onSaveHost = vi.fn().mockImplementation(async (value: HostItem) => ({ ...original, ...value }));
+    const onConnectHost = vi.fn().mockResolvedValue({ status: 'error', errorMessage: 'test offline' });
+    const component = mount(ConnectionManager, { target, props: { hosts: [original], onSaveHost, onConnectHost } });
+    const set = (id: string, value: string) => {
+      const input = target.querySelector<HTMLInputElement>(`[data-testid="input-host-${id}"]`)!;
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const submit = () => target.querySelector('form.modal-form')!.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true })
+    );
+    const notice = () => target.querySelector('[data-testid="password-endpoint-changed"]');
+    try {
+      await tick();
+      target.querySelector<HTMLButtonElement>('[data-testid="btn-edit-host"]')!.click();
+      await tick();
+      set('address', 'other.example');
+      pending.resolve(status);
+      await vi.waitFor(() => expect(notice()).not.toBeNull());
+      expect(target.querySelector<HTMLInputElement>('#f-password')!.placeholder).not.toContain('留空保留');
+      submit();
+      await tick();
+      expect(target.querySelector('.form-error')?.textContent).toContain('重新输入密码');
+      expect(onSaveHost).not.toHaveBeenCalled();
+      expect(onConnectHost).not.toHaveBeenCalled();
+      set('address', 'NODE.Example');
+      set('name', 'Only the name changed');
+      await tick();
+      expect(notice()).toBeNull();
+      expect(target.querySelector<HTMLInputElement>('#f-password')!.placeholder).toContain('留空保留');
+      set('port', '2200');
+      await tick();
+      expect(notice()).not.toBeNull();
+      set('port', String(original.port));
+      set('username', 'DEV');
+      await tick();
+      expect(notice()).not.toBeNull();
+      const newPassword = ' synthetic replacement ';
+      set('password', newPassword);
+      submit();
+      await vi.waitFor(() => expect(onConnectHost).toHaveBeenCalledOnce());
+      expect(tauriClient.setHostCredentials).toHaveBeenCalledWith(expect.objectContaining({
+        hostId: original.id, password: newPassword, clearPassword: false,
+      }));
+      expect(notice()).toBeNull();
+      expect(target.querySelector<HTMLInputElement>('#f-password')!.value).toBe('');
+      set('username', original.username!);
+      await tick();
+      expect(notice()).not.toBeNull();
+    } finally {
+      pending.resolve(status);
+      await unmount(component);
+    }
+  });
+
+  it('does not write a hidden password draft when switching to demo mode', async () => {
+    const onSaveHost = vi.fn();
+    const component = mount(ConnectionManager, { target, props: { hosts: [], onSaveHost } });
+    try {
+      await tick();
+      target.querySelector<HTMLButtonElement>('[data-testid="btn-add-host"]')!.click();
+      await tick();
+      target.querySelector<HTMLInputElement>('[data-testid="auth-radio-password"]')!.click();
+      await tick();
+      for (const [id, value] of [['name', 'Demo'], ['address', 'node.example'], ['password', 'synthetic']] as const) {
+        const input = target.querySelector<HTMLInputElement>(`[data-testid="input-host-${id}"]`)!;
+        input.value = value;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      target.querySelector<HTMLInputElement>('[data-testid="checkbox-is-demo"]')!.click();
+      await tick();
+      expect(target.querySelector('#f-password')).toBeNull();
+      target.querySelector('form.modal-form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+      await vi.waitFor(() => expect(target.querySelector('form.modal-form')).toBeNull());
+      expect(onSaveHost).toHaveBeenCalledWith(expect.objectContaining({ isDemo: true }));
+      expect(tauriClient.setHostCredentials).not.toHaveBeenCalled();
+    } finally {
+      await unmount(component);
+    }
+  });
+
   it('1. initial focused fields render with default SSH key_file and closed advanced section', async () => {
     const component = mount(ConnectionManager, {
       target,

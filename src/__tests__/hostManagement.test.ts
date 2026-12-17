@@ -514,11 +514,17 @@ describe('ConnectionManager Host Lifecycle & Form Validation', () => {
     const protoSelect = target.querySelector(
       '[data-testid="select-host-protocol"]'
     ) as HTMLSelectElement;
+    const demo = target.querySelector<HTMLInputElement>('[data-testid="checkbox-is-demo"]')!;
+    demo.click();
+    expect(demo.checked).toBe(true);
     protoSelect.value = 'Serial';
     protoSelect.dispatchEvent(new Event('change', { bubbles: true }));
     await flushUi();
 
     expect(target.textContent).toContain('串口设备');
+    expect(target.querySelector('[data-testid="local-transport-notice"]')?.textContent).toContain('本机串口');
+    expect(demo.checked).toBe(false);
+    expect(demo.disabled).toBe(true);
     expect(target.querySelector('[data-testid="input-host-port"]')).toBeNull();
     expect(target.querySelector('[data-testid="input-host-username"]')).toBeNull();
     expect(target.querySelector('[data-testid="select-jump-host"]')).toBeNull();
@@ -551,6 +557,7 @@ describe('ConnectionManager Host Lifecycle & Form Validation', () => {
         port: 0,
         protocol: 'Serial',
         serialBaudRate: 9600,
+        isDemo: false,
       })
     );
 
@@ -641,11 +648,17 @@ describe('ConnectionManager Host Lifecycle & Form Validation', () => {
     const protoSelect = target.querySelector(
       '[data-testid="select-host-protocol"]'
     ) as HTMLSelectElement;
+    const demo = target.querySelector<HTMLInputElement>('[data-testid="checkbox-is-demo"]')!;
+    demo.click();
+    expect(demo.checked).toBe(true);
     protoSelect.value = 'TIL';
     protoSelect.dispatchEvent(new Event('change', { bubbles: true }));
     await flushUi();
 
     expect(target.textContent).toContain('本地 Shell');
+    expect(target.querySelector('[data-testid="local-transport-notice"]')?.textContent).toContain('独立窗口');
+    expect(demo.checked).toBe(false);
+    expect(demo.disabled).toBe(true);
     expect(target.querySelector('[data-testid="input-host-address"]')).toBeNull();
     expect(target.querySelector('[data-testid="input-host-port"]')).toBeNull();
     expect(target.querySelector('[data-testid="input-host-username"]')).toBeNull();
@@ -672,6 +685,7 @@ describe('ConnectionManager Host Lifecycle & Form Validation', () => {
         host: 'local',
         port: 0,
         protocol: 'TIL',
+        isDemo: false,
       })
     );
 

@@ -560,7 +560,7 @@ mod tests {
     use crate::session::port_forward::PortForwardType;
     use crate::session::transport::compute_public_key_fingerprint;
     use crate::session::transport::tests::{run_scoped_agent_scenario, OwnedMockSshServer};
-    use crate::settings::secrets::{host_password_key, InMemorySecretStore, SecretStore};
+    use crate::settings::secrets::InMemorySecretStore;
     use crate::storage::StorageManager;
     use futures_util::FutureExt;
     use std::fs;
@@ -1476,20 +1476,24 @@ mod tests {
                     )
                     .expect("trust server host key");
 
-                // Save password in SecretStore
-                secrets_arc
-                    .set_secret(&host_password_key(&host_id), "correct-password")
-                    .expect("save password");
-                secrets_arc
-                    .set_secret(&host_password_key(&other_host_id), "correct-password")
-                    .expect("save password for other host");
-
                 // Save first host profile
                 let host = create_sample_ssh_host(&host_id, server_port);
+                crate::settings::secrets::set_bound_host_password(
+                    secrets_arc.as_ref(),
+                    &host,
+                    "correct-password",
+                )
+                .expect("save password");
                 state_arc.hosts.lock().unwrap().save(host, now).unwrap();
 
                 // Save second real host profile (shares server, distinct host_id)
                 let other_host = create_sample_ssh_host(&other_host_id, server_port);
+                crate::settings::secrets::set_bound_host_password(
+                    secrets_arc.as_ref(),
+                    &other_host,
+                    "correct-password",
+                )
+                .expect("save other password");
                 state_arc
                     .hosts
                     .lock()

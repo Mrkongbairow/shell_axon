@@ -12,7 +12,7 @@ use super::model::{TerminalLine, TerminalLineType};
 use super::port_forward::{relay_remote_forward_channel, RemoteForwardTable};
 use crate::hosts::model::{AuthMethod, HostProfile, HostProtocol};
 use crate::settings::secrets::{
-    host_passphrase_key, host_password_key, host_private_key_key, SecretStore,
+    get_bound_host_password, host_passphrase_key, host_private_key_key, SecretStore,
 };
 use futures_util::future::{AbortHandle, AbortRegistration, Abortable};
 use russh::keys::PublicKey;
@@ -1288,15 +1288,15 @@ impl SshTransportHandler {
         // 2. Fetch and validate credentials prior to network initiation
         let (password_opt, private_key_opt) = match host.auth_method {
             AuthMethod::Password => {
-                let secret_key = host_password_key(&host.id);
-                match self.secret_store.get_secret(&secret_key) {
+                match get_bound_host_password(self.secret_store.as_ref(), host) {
                     Ok(Some(pwd)) if !pwd.is_empty() => (Some(pwd), None),
                     Ok(_) => {
                         return ConnectionAttemptOutcome::Failed {
                             error: TransportError::AuthenticationFailed {
                                 method: "password".to_string(),
-                                detail: "本地凭据保管库中未找到密码，请前往主机配置设置密码"
-                                    .to_string(),
+                                detail:
+                                    "本地凭据保管库中未找到密码，请为当前连接重新输入并保存密码"
+                                        .to_string(),
                             },
                         };
                     }
@@ -3140,12 +3140,6 @@ pub mod tests {
             start_test_ssh_server("TargetPassword!").await;
         let known_hosts = KnownHostsStore::new(None);
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(&host_password_key("jump"), "JumpPassword!")
-            .unwrap();
-        secrets
-            .set_secret(&host_password_key("target"), "TargetPassword!")
-            .unwrap();
         let handler = SshTransportHandler::new(
             known_hosts.clone(),
             secrets,
@@ -3173,6 +3167,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &jump,
+            "JumpPassword!",
+        )
+        .unwrap();
         let target = HostProfile {
             id: "target".to_string(),
             name: "web".to_string(),
@@ -3192,6 +3192,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &target,
+            "TargetPassword!",
+        )
+        .unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let untrusted = handler
             .connect_with_jump(&target, Some(&jump), "sess-via", &cancel, 10)
@@ -3214,9 +3220,6 @@ pub mod tests {
 
         let known_hosts = KnownHostsStore::new(None);
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(&host_password_key("test-node"), "StrongP@ssword123!")
-            .unwrap();
 
         let handler = SshTransportHandler::new(
             known_hosts.clone(),
@@ -3246,6 +3249,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         // 1. First connection: Unknown host key must fail closed and require explicit trust
         let cancel1 = Arc::new(AtomicBool::new(false));
@@ -3317,6 +3326,12 @@ pub mod tests {
 
         let mut altered_host = host.clone();
         altered_host.port = altered_port;
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &altered_host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         let cancel3 = Arc::new(AtomicBool::new(false));
         let outcome3 = handler
@@ -3342,9 +3357,12 @@ pub mod tests {
         known_hosts
             .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000040)
             .unwrap();
-        secrets
-            .set_secret(&host_password_key("test-node"), "WrongPassword!")
-            .unwrap();
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "WrongPassword!",
+        )
+        .unwrap();
 
         let cancel4 = Arc::new(AtomicBool::new(false));
         let outcome4 = handler
@@ -3372,9 +3390,6 @@ pub mod tests {
             .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
             .unwrap();
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(&host_password_key("reconnect-node"), "StrongP@ssword123!")
-            .unwrap();
 
         let handler = SshTransportHandler::new(
             known_hosts,
@@ -3404,6 +3419,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         // Generation 1: Connect and disconnect
         let cancel1 = Arc::new(AtomicBool::new(false));
@@ -3463,12 +3484,6 @@ pub mod tests {
             .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
             .unwrap();
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(
-                &host_password_key("shared-handle-node"),
-                "StrongP@ssword123!",
-            )
-            .unwrap();
 
         let handler = SshTransportHandler::new(
             known_hosts,
@@ -3498,6 +3513,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         let cancel = Arc::new(AtomicBool::new(false));
         let outcome = handler
@@ -3611,9 +3632,6 @@ pub mod tests {
             .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
             .unwrap();
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(&host_password_key("exec-node-01"), "StrongP@ssword123!")
-            .unwrap();
 
         let handler = SshTransportHandler::new(
             known_hosts,
@@ -3643,6 +3661,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         let cancel = Arc::new(AtomicBool::new(false));
         let outcome = handler
@@ -3705,9 +3729,6 @@ pub mod tests {
             .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
             .unwrap();
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(&host_password_key("exec-node-02"), "StrongP@ssword123!")
-            .unwrap();
 
         let handler = SshTransportHandler::new(
             known_hosts,
@@ -3737,6 +3758,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         let cancel = Arc::new(AtomicBool::new(false));
         let _ = handler
@@ -3791,9 +3818,6 @@ pub mod tests {
             .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
             .unwrap();
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(&host_password_key("exec-node-03"), "StrongP@ssword123!")
-            .unwrap();
 
         let handler = SshTransportHandler::new(
             known_hosts,
@@ -3823,6 +3847,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         let cancel = Arc::new(AtomicBool::new(false));
         let _ = handler
@@ -3870,9 +3900,6 @@ pub mod tests {
             .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
             .unwrap();
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(&host_password_key("exec-node-04"), "StrongP@ssword123!")
-            .unwrap();
 
         let handler = SshTransportHandler::new(
             known_hosts,
@@ -3902,6 +3929,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         let cancel = Arc::new(AtomicBool::new(false));
         let _ = handler
@@ -3956,9 +3989,6 @@ pub mod tests {
             .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
             .unwrap();
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(&host_password_key("exec-node-05"), "StrongP@ssword123!")
-            .unwrap();
 
         let handler = SshTransportHandler::new(
             known_hosts,
@@ -3988,6 +4018,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         let cancel = Arc::new(AtomicBool::new(false));
         let _ = handler
@@ -4069,12 +4105,6 @@ pub mod tests {
             .trust_host_key("127.0.0.1", port, &fingerprint, "ssh-ed25519", 1700000000)
             .unwrap();
         let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .set_secret(
-                &host_password_key("exec-node-timeout"),
-                "StrongP@ssword123!",
-            )
-            .unwrap();
 
         let handler = SshTransportHandler::new(
             known_hosts,
@@ -4104,6 +4134,12 @@ pub mod tests {
             created_at_utc: 0,
             updated_at_utc: 0,
         };
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            &host,
+            "StrongP@ssword123!",
+        )
+        .unwrap();
 
         let cancel = Arc::new(AtomicBool::new(false));
         let _ = handler

@@ -2533,6 +2533,10 @@ describe('Workspace panel resize and persistence integration', () => {
   it('PR04: handles pointercancel and lostpointercapture without committing or leaking body styles', async () => {
     const component = mountApp(target);
     await waitFor(() => target.querySelector('[data-testid="resize-handle-host"]:not([aria-disabled])') !== null);
+    // Hydration schedules its own debounced layout save. Complete that write
+    // first so a slow worker does not attribute it to the cancelled gesture.
+    await waitFor(() => acknowledgedSaveResponses.length > 0);
+    savedLayouts = [];
 
     const hostHandle = target.querySelector('[data-testid="resize-handle-host"]') as HTMLElement;
     const hostPanel = target.querySelector('#connection-manager-panel') as HTMLElement;
@@ -2559,6 +2563,8 @@ describe('Workspace panel resize and persistence integration', () => {
     await flushUi(2);
     expect(hostPanel.style.width).toBe('260px');
     expect(document.body.style.cursor).toBe('');
+    // Include the actual debounce interval in the negative assertion.
+    await new Promise((resolve) => setTimeout(resolve, 350));
     expect(savedLayouts.length).toBe(0);
 
     await unmountApp(component);

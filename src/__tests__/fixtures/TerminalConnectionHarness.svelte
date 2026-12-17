@@ -5,6 +5,7 @@
 
   let activeHost = $state<HostItem | null>(null);
   let activeSession = $state<SessionInfo | null>(null);
+  let workspaceSessions = $state<Record<string, SessionInfo> | undefined>(undefined);
   let activeLifecycle = $state<HostLifecycleSummary | null>(null);
   let pendingConnect = $state(false);
   let onReconnectCallback = $state<(() => void) | undefined>(undefined);
@@ -22,6 +23,10 @@
 
   export function setSession(session: SessionInfo | null) {
     activeSession = session;
+  }
+
+  export function setWorkspaceSessions(sessions: Record<string, SessionInfo>) {
+    workspaceSessions = sessions;
   }
 
   export function setPendingConnect(pending: boolean) {
@@ -53,6 +58,7 @@
   bind:this={panelRef}
   {activeHost}
   {activeSession}
+  {workspaceSessions}
   {activeLifecycle}
   {pendingConnect}
   onReconnect={onReconnectCallback}

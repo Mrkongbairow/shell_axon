@@ -160,10 +160,15 @@ Sessions & Terminal、SFTP、Port Forwarding、AI 等），因此前后端可按
 
 ## 8. 复核方式
 
-任何一次拆分后，应能通过：
+每次拆分后，从项目根目录按 [Windows 原生测试步骤](../README.md#windows-native-test-setup)
+先准备本轮专属构建目录、文件样本和目录联接，再执行格式检查、Clippy 和 Rust 测试。
+默认的 Rust 测试会将 Docker 用例列为忽略。真实联调需另行准备隔离环境。
+依赖审计和前端验证可在项目根目录执行。
 
 ```bash
-cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --locked && cargo audit
+(cd src-tauri && cargo audit)
 npm run test && npm run check && npm audit
-tests/e2e/run.sh          # 需 Docker；覆盖 SSH/PTY/SFTP/端口转发真实流量
 ```
+
+[Docker 联调脚本](../tests/e2e/README.md)需要专用的 Compose 环境，
+主机指纹轮换会重建其数据卷。五项原子保存用例还需匹配当前任务的清单和远端标记。

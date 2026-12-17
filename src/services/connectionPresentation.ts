@@ -1,6 +1,35 @@
 import type { HostItem, SessionInfo, HostLifecycleSummary, HostLifecycleKind } from '../types/workspace';
 import { sanitizeLifecycleReason } from './tauriClient';
 
+interface ConnectionMode {
+  isIsolatedTrial: boolean;
+  isLoadingRuntimeProfile: boolean;
+  profileLoadError: string | null;
+  memoryOnlyCredentials: boolean;
+  sshAgentSupported: boolean;
+}
+
+export function getAgentBlock(mode: ConnectionMode): string | null {
+  if (mode.isLoadingRuntimeProfile) return 'SSH Agent 状态正在检测中，暂不可用';
+  if (mode.profileLoadError) return `SSH Agent 运行时状态读取失败（${mode.profileLoadError}），暂不可用`;
+  if (mode.isIsolatedTrial || mode.memoryOnlyCredentials) return '独立试验会话与内存凭据模式下不支持使用 SSH Agent';
+  if (mode.sshAgentSupported !== true) return '当前系统构建不支持 SSH Agent 认证';
+  return null;
+}
+
+/** The editor and restored tabs must agree before any existing session is closed. */
+export function getConnectionBlock(
+  host: Pick<HostItem, 'protocol' | 'authMethod' | 'isDemo'>,
+  mode: ConnectionMode
+): string | null {
+  if (host.protocol === 'SSH' && !host.isDemo && host.authMethod === 'agent') return getAgentBlock(mode);
+  if (host.protocol !== 'TIL' && host.protocol !== 'Serial') return null;
+  if (mode.isIsolatedTrial) return '隔离试用模式下无法打开本地终端或串口设备。请切换到常规模式后再连接。';
+  if (mode.isLoadingRuntimeProfile) return '正在确认运行模式，请稍候。';
+  if (mode.profileLoadError) return '无法确认运行模式，请重试后再连接。';
+  return null;
+}
+
 export interface ReasonPresentation {
   raw: string;
   sanitized: string;

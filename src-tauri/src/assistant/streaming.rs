@@ -139,12 +139,35 @@ struct AiCancellationEntry {
     sender: tokio::sync::watch::Sender<bool>,
 }
 
+pub struct AiRequestRegistration<'a> {
+    registry: &'a AiCancellationRegistry,
+    request_id: String,
+    receiver: tokio::sync::watch::Receiver<bool>,
+}
+
+impl AiRequestRegistration<'_> {
+    pub fn cancellation(&mut self) -> &mut tokio::sync::watch::Receiver<bool> {
+        &mut self.receiver
+    }
+}
+
+impl Drop for AiRequestRegistration<'_> {
+    fn drop(&mut self) {
+        let mut entries = self
+            .registry
+            .senders
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        entries.remove(&self.request_id);
+    }
+}
+
 impl AiCancellationRegistry {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn register(&self, request_id: &str) -> Result<tokio::sync::watch::Receiver<bool>, String> {
+    pub fn register(&self, request_id: &str) -> Result<AiRequestRegistration<'_>, String> {
         self.register_bound(request_id, None)
     }
 
@@ -153,7 +176,7 @@ impl AiCancellationRegistry {
         &self,
         request_id: &str,
         session_id: &str,
-    ) -> Result<tokio::sync::watch::Receiver<bool>, String> {
+    ) -> Result<AiRequestRegistration<'_>, String> {
         self.register_bound(request_id, Some(session_id.to_string()))
     }
 
@@ -161,13 +184,14 @@ impl AiCancellationRegistry {
         &self,
         request_id: &str,
         session_id: Option<String>,
-    ) -> Result<tokio::sync::watch::Receiver<bool>, String> {
+    ) -> Result<AiRequestRegistration<'_>, String> {
         let (tx, rx) = tokio::sync::watch::channel(false);
         let mut lock = self.senders.lock().unwrap();
 
-        // Re-registering the same id replaces the entry, so it must not count against
-        // the cap: a retry of the same request is not a new one.
-        if !lock.contains_key(request_id) && lock.len() >= MAX_CONCURRENT_AI_REQUESTS {
+        if lock.contains_key(request_id) {
+            return Err("该 AI 请求仍在进行，请等待它结束后再重试".to_string());
+        }
+        if lock.len() >= MAX_CONCURRENT_AI_REQUESTS {
             return Err(format!(
                 "并发 AI 请求数已达上限 ({})，请等待现有请求完成或取消后再试",
                 MAX_CONCURRENT_AI_REQUESTS
@@ -181,17 +205,16 @@ impl AiCancellationRegistry {
                 sender: tx,
             },
         );
-        Ok(rx)
+        Ok(AiRequestRegistration {
+            registry: self,
+            request_id: request_id.to_string(),
+            receiver: rx,
+        })
     }
 
     /// Number of in-flight requests.
     pub fn in_flight(&self) -> usize {
         self.senders.lock().map(|l| l.len()).unwrap_or(0)
-    }
-
-    pub fn unregister(&self, request_id: &str) {
-        let mut lock = self.senders.lock().unwrap();
-        lock.remove(request_id);
     }
 
     pub fn cancel(&self, request_id: &str) -> bool {
@@ -400,15 +423,18 @@ mod tests {
     #[test]
     fn test_cancellation_registry_lifecycle() {
         let registry = AiCancellationRegistry::new();
-        let rx = registry.register("req-cancel-01").expect("register");
-        assert!(!(*rx.borrow()));
+        let mut request = registry.register("req-cancel-01").expect("register");
+        assert!(!*request.cancellation().borrow());
 
         let cancelled = registry.cancel("req-cancel-01");
         assert!(cancelled);
-        assert!(*rx.borrow());
+        assert!(*request.cancellation().borrow());
+        assert!(registry.register("req-cancel-01").is_err());
 
-        registry.unregister("req-cancel-01");
+        drop(request);
         assert!(!registry.cancel("req-cancel-01"));
+        let mut new_request = registry.register("req-cancel-01").expect("retry");
+        assert!(!*new_request.cancellation().borrow());
     }
 
     /// Each in-flight request holds a connection, so the count is bounded.
@@ -416,24 +442,24 @@ mod tests {
     fn test_concurrent_requests_are_capped() {
         let registry = AiCancellationRegistry::new();
 
-        for i in 0..MAX_CONCURRENT_AI_REQUESTS {
-            registry
-                .register(&format!("req-{i}"))
-                .expect("register below the cap");
-        }
+        let mut requests: Vec<_> = (0..MAX_CONCURRENT_AI_REQUESTS)
+            .map(|i| {
+                registry
+                    .register(&format!("req-{i}"))
+                    .expect("register below the cap")
+            })
+            .collect();
         assert_eq!(registry.in_flight(), MAX_CONCURRENT_AI_REQUESTS);
 
         let refused = registry.register("req-over");
         assert!(refused.is_err(), "the cap must refuse a new request");
         assert_eq!(registry.in_flight(), MAX_CONCURRENT_AI_REQUESTS);
 
-        // Re-registering the same id replaces its entry rather than being refused:
-        // a retry of the same request is not a new one.
-        assert!(registry.register("req-0").is_ok());
+        assert!(registry.register("req-0").is_err());
         assert_eq!(registry.in_flight(), MAX_CONCURRENT_AI_REQUESTS);
 
         // Freeing a slot lets a new request through.
-        registry.unregister("req-0");
+        drop(requests.pop());
         assert!(registry.register("req-now-ok").is_ok());
     }
 }

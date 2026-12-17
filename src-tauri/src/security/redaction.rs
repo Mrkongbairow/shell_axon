@@ -26,6 +26,36 @@ static RE_UNCLOSED_PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
+static RE_PRIVATE_KEY_START: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"-----BEGIN (?:[A-Z0-9_-]+ )*(?:PRIVATE KEY|SECRET KEY|CERTIFICATE)(?: [A-Z0-9_-]+)*-----",
+    )
+    .expect("valid regex")
+});
+
+static RE_PRIVATE_KEY_END: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"-----END (?:[A-Z0-9_-]+ )*(?:PRIVATE KEY|SECRET KEY|CERTIFICATE)(?: [A-Z0-9_-]+)*-----",
+    )
+    .expect("valid regex")
+});
+
+pub(crate) const PRIVATE_MATERIAL_REDACTION: &str = "[REDACTED_PRIVATE_KEY]";
+
+/// Identifies sensitive lines before a terminal excerpt discards earlier lines.
+pub(crate) fn private_material_line(line: &str, open: &mut bool) -> bool {
+    let start = RE_PRIVATE_KEY_START.find_iter(line).last();
+    let end = RE_PRIVATE_KEY_END.find_iter(line).last();
+    let sensitive = *open || start.is_some() || end.is_some();
+    match (start, end) {
+        (Some(start), Some(end)) => *open = start.start() > end.start(),
+        (Some(_), None) => *open = true,
+        (None, Some(_)) => *open = false,
+        (None, None) => {}
+    }
+    sensitive
+}
+
 static RE_API_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:sk-(?:proj-)?[a-zA-Z0-9_-]{20,}|gh[pousr]_[a-zA-Z0-9_]{36,}|github_pat_[a-zA-Z0-9_]{22,}|glpat-[a-zA-Z0-9_-]{20,}|xox[baprs]-[0-9]{9,}-[0-9a-zA-Z]{9,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{32,})\b")
         .expect("valid regex")
@@ -52,6 +82,33 @@ static RE_CREDENTIAL_FIELD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b([a-zA-Z0-9_-]*(?:password|passwd|pwd|passphrase|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|aws_secret_access_key|token))\s*[:=]\s*(['"][^'"]*['"]|[^\s,;]+)"#)
         .expect("valid regex")
 });
+
+// Match JSON strings with their escapes intact, including keys in log text.
+// Decode the field name before testing it so equivalent escaped names agree.
+static RE_JSON_SCALAR_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"("(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*")(\s*:\s*)("(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"|true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"#)
+        .expect("valid regex")
+});
+
+static RE_SENSITIVE_FIELD_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\A(?:[a-z0-9_-]*(?:password|passwd|pwd|passphrase|secret|api[_-]?key|private[_-]?key|token)|authorization|cookie|set-cookie|session(?:id)?|connect\.sid|phpsessid|jsessionid)\z")
+        .expect("valid regex")
+});
+
+fn redact_json_fields(input: &str, count: &mut usize) -> String {
+    RE_JSON_SCALAR_FIELD
+        .replace_all(input, |field: &regex::Captures<'_>| {
+            let sensitive = serde_json::from_str::<String>(&field[1])
+                .is_ok_and(|name| RE_SENSITIVE_FIELD_NAME.is_match(&name));
+            if sensitive && &field[3] != "\"[REDACTED_SECRET]\"" {
+                *count += 1;
+                format!("{}{}\"[REDACTED_SECRET]\"", &field[1], &field[2])
+            } else {
+                field[0].to_string()
+            }
+        })
+        .into_owned()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedactionResult {
@@ -135,9 +192,53 @@ pub fn redact_and_limit_context(
     let mut truncated = false;
     let effective_max_bytes = max_bytes.min(DEFAULT_MAX_CHUNK_BYTES);
     let effective_max_lines = max_lines.min(DEFAULT_MAX_LINES);
+    let (mut current, redacted_count, pattern_types) = redact_sensitive_text(raw_text);
 
-    // 3. Redact patterns across the un-truncated text first
-    // This ensures secrets (such as API keys or private keys) crossing chunk boundaries are fully matched and redacted
+    // Limit output only after inspecting the complete input.
+    let lines: Vec<&str> = current.lines().collect();
+    if lines.len() > effective_max_lines {
+        truncated = true;
+        let kept_lines = &lines[..effective_max_lines];
+        let mut bounded_string = kept_lines.join("\n");
+        bounded_string.push_str("\n[TRUNCATED: max line limit exceeded]");
+        current = bounded_string;
+    }
+
+    if current.len() > effective_max_bytes {
+        truncated = true;
+        let marker = "\n[TRUNCATED: max byte limit exceeded]";
+        if effective_max_bytes > marker.len()
+            && !current.ends_with("[TRUNCATED: max line limit exceeded]")
+        {
+            let target = effective_max_bytes - marker.len();
+            let mut cut = target;
+            while cut > 0 && !current.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            current.truncate(cut);
+            current.push_str(marker);
+        } else {
+            let mut cut = effective_max_bytes;
+            while cut > 0 && !current.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            current.truncate(cut);
+        }
+    }
+
+    RedactionResult {
+        clean_byte_size: current.len(),
+        clean_text: current,
+        redaction_count: redacted_count,
+        redacted_pattern_types: pattern_types,
+        truncated,
+        original_byte_size,
+        file_excluded: false,
+        exclusion_reason: None,
+    }
+}
+
+fn redact_sensitive_text(raw_text: &str) -> (String, usize, Vec<String>) {
     let mut redacted_count = 0;
     let mut pattern_types = Vec::new();
 
@@ -163,6 +264,21 @@ pub fn redact_and_limit_context(
             "[REDACTED_PRIVATE_KEY]"
         })
         .into_owned();
+
+    // A fragment can end within the window even if its beginning was omitted.
+    if let Some(end) = RE_PRIVATE_KEY_END.find_iter(&current).last() {
+        current.replace_range(..end.end(), PRIVATE_MATERIAL_REDACTION);
+        redacted_count += 1;
+        if !pattern_types.iter().any(|kind| kind == "private_key") {
+            pattern_types.push("private_key".to_string());
+        }
+    }
+
+    let count_before_json = redacted_count;
+    current = redact_json_fields(&current, &mut redacted_count);
+    if redacted_count != count_before_json {
+        pattern_types.push("credential_field".to_string());
+    }
 
     // Redact API keys (OpenAI sk-, sk-proj-, GitHub ghp-, GitLab glpat-, Slack xox-, AWS AKIA/ASIA, Google AIza)
     current = RE_API_KEY
@@ -231,50 +347,22 @@ pub fn redact_and_limit_context(
         })
         .into_owned();
 
-    // 4. Line count limit
-    let lines: Vec<&str> = current.lines().collect();
-    if lines.len() > effective_max_lines {
-        truncated = true;
-        let kept_lines = &lines[..effective_max_lines];
-        let mut bounded_string = kept_lines.join("\n");
-        bounded_string.push_str("\n[TRUNCATED: max line limit exceeded]");
-        current = bounded_string;
-    }
+    (current, redacted_count, pattern_types)
+}
 
-    // 5. Final UTF-8-safe output byte cap after all replacements/markers
-    if current.len() > effective_max_bytes {
-        truncated = true;
-        let marker = "\n[TRUNCATED: max byte limit exceeded]";
-        if effective_max_bytes > marker.len()
-            && !current.ends_with("[TRUNCATED: max line limit exceeded]")
-        {
-            let target = effective_max_bytes - marker.len();
-            let mut cut = target;
-            while cut > 0 && !current.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            current.truncate(cut);
-            current.push_str(marker);
-        } else {
-            let mut cut = effective_max_bytes;
-            while cut > 0 && !current.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            current.truncate(cut);
-        }
-    }
-
-    let clean_byte_size = current.len();
-
-    RedactionResult {
-        clean_text: current,
-        redaction_count: redacted_count,
-        redacted_pattern_types: pattern_types,
-        truncated,
-        original_byte_size,
-        clean_byte_size,
-        file_excluded: false,
-        exclusion_reason: None,
+/// Filters a bounded model reply before displaying it or retaining it.
+pub(crate) fn redact_model_text(text: &str, credential: Option<&str>) -> String {
+    const REDACTED: &str = "[REDACTED_API_KEY]";
+    let without_credential = match credential.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) if REDACTED.contains(value) => text.replace(value, ""),
+        Some(value) => text.replace(value, REDACTED),
+        None => text.to_string(),
+    };
+    let clean = redact_sensitive_text(&without_credential).0;
+    // A replacement can itself contain an unusually short configured value.
+    match credential.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) if clean.contains(value) => String::new(),
+        _ => clean,
     }
 }
 
@@ -310,8 +398,9 @@ pub const MAX_ERROR_MESSAGE_BYTES: usize = 1024;
 pub fn sanitize_error_message(raw_error: &str) -> String {
     // Terminated keys first: the unterminated pattern is greedy to end-of-string, so it
     // must only see what the precise pattern left behind.
+    let structured = redact_json_fields(raw_error, &mut 0);
     let mut cleaned = RE_PRIVATE_KEY
-        .replace_all(raw_error, "[REDACTED_PRIVATE_KEY]")
+        .replace_all(&structured, "[REDACTED_PRIVATE_KEY]")
         .into_owned();
     cleaned = RE_UNCLOSED_PRIVATE_KEY
         .replace_all(&cleaned, "[REDACTED_PRIVATE_KEY]")
@@ -350,5 +439,28 @@ pub fn sanitize_error_message(raw_error: &str) -> String {
         format!("{}... [error truncated]", &cleaned[..truncate_at])
     } else {
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn quoted_fields_are_filtered_even_with_json_escapes() {
+        let input = r#"line {"Password":"placeholder\"value","pass\u0077ord":"placeholder2","event":"ready"}"#;
+        let filtered = redact_and_limit_context(None, input, 4096, 20);
+        assert!(!filtered.clean_text.contains("placeholder"));
+        assert!(filtered.clean_text.contains(r#""event":"ready""#));
+        assert_eq!(filtered.redaction_count, 2);
+        assert!(!sanitize_error_message(input).contains("placeholder"));
+    }
+
+    #[test]
+    fn model_text_masks_the_configured_value_and_structured_fields() {
+        let input = r#"reply { "password": "fixture-only" } model-fixture"#;
+        let filtered = redact_model_text(input, Some("model-fixture"));
+        assert!(!filtered.contains("fixture"));
+        assert!(filtered.contains("reply"));
     }
 }

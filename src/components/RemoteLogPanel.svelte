@@ -749,6 +749,8 @@
             加入 AI 上下文
           {/if}
         </button>
+      {:else if lastSnapshot && !lastSnapshot.snapshotId && lastSnapshot.snapshotStatus === 'ineligible_incomplete_context'}
+        <span class="ai-context-unavailable">当前日志内容不完整，无法安全加入 AI</span>
       {:else if lastSnapshot && !lastSnapshot.snapshotId && (lastSnapshot.snapshotStatus === 'ineligible_exceeds_redactor_limit' || lastSnapshot.snapshotStatus === 'ineligible_redaction_truncated')}
         <span
           class="truncation-badge ineligible-notice"

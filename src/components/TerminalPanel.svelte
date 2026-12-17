@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, tick } from 'svelte';
   import type { HostItem, SessionInfo, TerminalLine, TerminalOutputEvent, TerminalStateEvent, HostLifecycleSummary, RemoteLogContextAttachment } from '../types/workspace';
   import {
     sendTerminalInput,
@@ -24,11 +24,14 @@
   interface Props {
     activeHost?: HostItem | null;
     activeSession?: SessionInfo | null;
+    workspaceSessions?: Record<string, SessionInfo>;
     activeLifecycle?: HostLifecycleSummary | null;
     pendingConnect?: boolean;
     onSendAiPrompt?: (prompt: string) => void;
     onExplainError?: (errorSnippet: string) => void;
     onReconnect?: () => void;
+    reconnectBlock?: string | null;
+    onRetryProfile?: () => void;
     showDemoLog?: boolean;
     onCollapseDemoLog?: () => void;
     onStageLogContext?: (attachment: RemoteLogContextAttachment) => void;
@@ -37,12 +40,15 @@
 
   let {
     activeHost,
-    activeSession,
+    activeSession: selectedSession,
+    workspaceSessions,
     activeLifecycle,
     pendingConnect = false,
     onSendAiPrompt,
     onExplainError,
     onReconnect,
+    reconnectBlock,
+    onRetryProfile,
     showDemoLog = true,
     onCollapseDemoLog,
     onStageLogContext,
@@ -56,9 +62,11 @@
   let terminalLines = $state<TerminalLine[]>([]);
   let activePrompt = $state('');
   let isExecuting = $state(false);
-  let trustingHost = $state(false);
-  let trustConfirmed = $state(false);
-  let trustError = $state<string | null>(null);
+  // Invalidate delayed demo reads, command results and clears, including a
+  // round trip away from and back to the same tab.
+  let viewRevision = 0;
+  let clearFailed = $state(false);
+  let trustResult = $state<{ key: string; status: 'pending' | 'confirmed' | 'error'; error?: string } | null>(null);
   let terminalScrollEl = $state<HTMLElement | null>(null);
   let xtermContainerEl = $state<HTMLDivElement | null>(null);
   let isRemoteLogOpen = $state(false);
@@ -77,10 +85,12 @@
 
   // Per-session adapter and container tracking for multi-session buffer isolation
   interface SessionTabEntry {
+    hostId: string;
     sessionId: string;
     adapter: ITerminalAdapter;
     domEl: HTMLDivElement;
     generation: number;
+    clearedGeneration?: number;
   }
 
   interface PendingTerminalChunk {
@@ -106,63 +116,84 @@
   const sessionTabs = new Map<string, SessionTabEntry>();
   const pendingTerminalOutput = new Map<string, PendingTerminalBuffer>();
 
-  let unlistenOutputFn: (() => void) | null = null;
-  let unlistenStateFn: (() => void) | null = null;
-  let resizeObserver: ResizeObserver | null = null;
-
+  const activeSession = $derived(selectedSession?.hostId === activeHost?.id ? selectedSession : null);
   const pendingChallenge = $derived(activeSession?.pendingHostKeyChallenge || null);
+  const challengeKey = $derived(pendingChallenge && activeSession
+    ? JSON.stringify([activeSession.hostId, activeSession.sessionId, activeSession.generation, pendingChallenge.challengeId])
+    : null);
+  const currentTrust = $derived(trustResult?.key === challengeKey ? trustResult : null);
+  const trustingHost = $derived(currentTrust?.status === 'pending');
   const isRdpHost = $derived(activeHost?.protocol === 'RDP');
+  const isLocalShell = $derived(activeHost?.protocol === 'TIL');
+  const isSshHost = $derived(activeHost?.protocol === 'SSH');
+  const isDemoSession = $derived(isSshHost && activeHost?.isDemo === true && activeSession?.isDemo === true);
+  const usesWorkspacePty = $derived(
+    (isSshHost || activeHost?.protocol === 'Serial') && !activeHost?.isDemo && !activeSession?.isDemo
+  );
+  const showRemoteLogs = $derived(isSshHost && !activeHost?.isDemo && !activeSession?.isDemo);
 
   async function handleTrustChallenge(challengeId: string) {
-    if (trustingHost) return;
-    trustingHost = true;
-    trustError = null;
+    const key = challengeKey;
+    if (!key || trustingHost || pendingChallenge?.challengeId !== challengeId) return;
+    trustResult = { key, status: 'pending' };
     try {
-      await confirmHostKeyTrust(challengeId);
-      trustConfirmed = true;
+      const accepted = await confirmHostKeyTrust(challengeId);
+      if (trustResult?.key !== key) return;
+      trustResult = accepted ? { key, status: 'confirmed' } : { key, status: 'error', error: '主机指纹未获确认' };
     } catch (e) {
+      if (trustResult?.key !== key) return;
       const rawError = e instanceof Error ? e.message : String(e);
-      trustError = sanitizeLifecycleReason(rawError) || '确认主机信任失败';
-      console.error('Failed to confirm host key trust:', e);
-    } finally {
-      trustingHost = false;
+      trustResult = { key, status: 'error', error: sanitizeLifecycleReason(rawError) || '确认主机信任失败' };
     }
   }
 
-  // Setup Tauri event listeners on mount
-  onMount(async () => {
-    unlistenOutputFn = await listenTerminalOutput(handleTerminalOutputEvent);
-    unlistenStateFn = await listenTerminalState(handleTerminalStateEvent);
-
+  onMount(() => {
+    let disposed = false;
+    const releases: Array<() => void> = [];
+    const register = (release: () => void) => {
+      if (disposed) release();
+      else releases.push(release);
+    };
+    void listenTerminalOutput((event) => {
+      if (!disposed) handleTerminalOutputEvent(event);
+    }).then(register);
+    void listenTerminalState((event) => {
+      if (!disposed) handleTerminalStateEvent(event);
+    }).then(register);
     if (xtermContainerEl && typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver(() => {
-        if (activeSession) {
-          const entry = sessionTabs.get(activeSession.sessionId);
-          entry?.adapter.fit();
+      const observer = new ResizeObserver(() => {
+        if (!disposed && usesWorkspacePty && activeSession) {
+          sessionTabs.get(activeSession.sessionId)?.adapter.fit();
         }
       });
-      resizeObserver.observe(xtermContainerEl);
+      observer.observe(xtermContainerEl);
+      releases.push(() => observer.disconnect());
+    }
+    return () => {
+      disposed = true;
+      for (const release of releases) release();
+    };
+  });
+
+  function releaseTab(entry: SessionTabEntry) {
+    sessionTabs.delete(entry.sessionId);
+    pendingTerminalOutput.delete(entry.sessionId);
+    entry.adapter.dispose();
+    entry.domEl.remove();
+  }
+
+  // Keep background renderers alive while their native sessions exist. A
+  // closed/replaced session must not accumulate an off-screen xterm forever.
+  $effect(() => {
+    if (!workspaceSessions) return;
+    for (const entry of sessionTabs.values()) {
+      if (workspaceSessions[entry.hostId]?.sessionId !== entry.sessionId) releaseTab(entry);
     }
   });
 
   onDestroy(() => {
-    if (unlistenOutputFn) {
-      unlistenOutputFn();
-      unlistenOutputFn = null;
-    }
-    if (unlistenStateFn) {
-      unlistenStateFn();
-      unlistenStateFn = null;
-    }
-    if (resizeObserver) {
-      resizeObserver.disconnect();
-      resizeObserver = null;
-    }
-    for (const entry of sessionTabs.values()) {
-      entry.adapter.dispose();
-      entry.domEl.remove();
-    }
-    sessionTabs.clear();
+    viewRevision++;
+    for (const entry of sessionTabs.values()) releaseTab(entry);
     pendingTerminalOutput.clear();
   });
 
@@ -317,7 +348,8 @@
     const curStatus = activeSession?.status ?? '';
 
     const isHostOrSessionSwitch = curHostId !== trackedHostId || curSessionId !== trackedSessionId;
-    const isNewConnection = curStatus === 'connecting' || (curGen > trackedGeneration && curStatus === 'connected');
+    const isNewConnection = (curStatus === 'connecting' && trackedStatus !== 'connecting') ||
+      (curStatus === 'connected' && curGen > trackedGeneration);
 
     if (isHostOrSessionSwitch || isNewConnection) {
       trackedHostId = curHostId;
@@ -333,15 +365,20 @@
       currentGeneration = curGen;
       runtimeState = activeSession?.status || (pendingConnect ? 'connecting' : (activeHost ? 'idle' : 'no_host'));
 
-      if (activeSession) {
+      for (const entry of sessionTabs.values()) entry.domEl.style.display = 'none';
+      viewRevision++;
+      isExecuting = false;
+      clearFailed = false;
+      activePrompt = '';
+      terminalLines = [];
+      if (isHostOrSessionSwitch) commandInput = '';
+      if (activeSession && activeHost) {
         runtimeErrorMessage = sanitizeLifecycleReason(activeSession.errorMessage) || null;
 
-        if (activeHost?.isDemo === true) {
+        if (isDemoSession) {
           loadDemoBuffer(activeSession.sessionId);
-        } else {
-          activePrompt = '';
-          terminalLines = [];
-          ensureSessionAdapter(activeSession.sessionId);
+        } else if (usesWorkspacePty) {
+          ensureSessionAdapter(activeHost.id, activeSession.sessionId);
         }
       }
     } else {
@@ -448,13 +485,13 @@
     }
   });
 
-  function ensureSessionAdapter(sessionId: string) {
-    if (!xtermContainerEl) return;
+  function canRouteInput(sessionId: string) {
+    return usesWorkspacePty && activeSession?.sessionId === sessionId &&
+      activeSession.status === 'connected' && effectiveState === 'connected';
+  }
 
-    // Hide all session elements first
-    for (const entry of sessionTabs.values()) {
-      entry.domEl.style.display = 'none';
-    }
+  function ensureSessionAdapter(hostId: string, sessionId: string) {
+    if (!xtermContainerEl) return;
 
     let entry = sessionTabs.get(sessionId);
     if (!entry) {
@@ -471,7 +508,7 @@
 
       // Route keyboard input directly to the active session
       adapter.onData((data: string) => {
-        if (activeSession?.sessionId === sessionId) {
+        if (canRouteInput(sessionId)) {
           sendTerminalInput(sessionId, data).catch((err) => {
             console.error('Error sending terminal input:', err);
           });
@@ -480,12 +517,13 @@
 
       // Route resize events to the active session
       adapter.onResize(({ cols, rows }) => {
-        if (activeSession?.sessionId === sessionId) {
+        if (canRouteInput(sessionId)) {
           resizeTerminal(sessionId, cols, rows).catch(() => {});
         }
       });
 
       entry = {
+        hostId,
         sessionId,
         adapter,
         domEl,
@@ -495,8 +533,13 @@
       flushPendingTerminalOutput(entry);
     }
 
-    if (activeHost?.isDemo !== true && entry.adapter.getBufferText().trim() === '') {
-      bootstrapSessionBuffer(sessionId);
+    if (activeSession?.status === 'connected') {
+      entry.generation = Math.max(entry.generation, activeSession.generation);
+    }
+    // Clearing the visible terminal leaves the native output history intact.
+    // An empty screen in that generation is therefore an intentional state.
+    if (entry.clearedGeneration !== entry.generation && entry.adapter.getBufferText().trim() === '') {
+      void bootstrapSessionBuffer(entry);
     }
 
     // Show and activate the active session's terminal
@@ -505,11 +548,12 @@
     entry.adapter.focus();
   }
 
-  async function bootstrapSessionBuffer(sessionId: string) {
+  async function bootstrapSessionBuffer(entry: SessionTabEntry) {
+    const { sessionId, generation } = entry;
     try {
       const chunk = await getTerminalBuffer(sessionId);
-      const entry = sessionTabs.get(sessionId);
-      if (!entry) return;
+      if (sessionTabs.get(sessionId) !== entry || generation !== entry.generation ||
+          entry.clearedGeneration === generation || chunk.sessionId !== sessionId) return;
       if (entry.adapter.getBufferText().trim() === '' && chunk.lines && chunk.lines.length > 0) {
         for (const line of chunk.lines) {
           entry.adapter.write(line.content + '\r\n');
@@ -521,8 +565,11 @@
   }
 
   async function loadDemoBuffer(sessionId: string) {
+    const revision = viewRevision;
     try {
       const chunk = await getTerminalBuffer(sessionId);
+      if (revision !== viewRevision || !isDemoSession || activeSession?.sessionId !== sessionId ||
+          chunk.sessionId !== sessionId) return;
       terminalLines = chunk.lines;
       activePrompt = chunk.activePrompt;
       scrollToBottom();
@@ -532,65 +579,63 @@
   }
 
   function scrollToBottom() {
-    setTimeout(() => {
-      if (terminalScrollEl) {
+    const revision = viewRevision;
+    void tick().then(() => {
+      if (revision === viewRevision && terminalScrollEl) {
         terminalScrollEl.scrollTop = terminalScrollEl.scrollHeight;
       }
-    }, 20);
+    });
   }
 
   async function handleCommandSubmit(e: Event) {
     e.preventDefault();
     const cmd = commandInput.trim();
-    if (!cmd || isExecuting) return;
-
-    if (!activeSession) return;
+    if (!cmd || isExecuting || !canSubmitDemo || !activeSession) return;
     const sessionId = activeSession.sessionId;
+    const revision = ++viewRevision;
     commandInput = '';
     isExecuting = true;
 
     try {
-      if (activeHost?.isDemo === true) {
-        const chunk = await sendTerminalInput(sessionId, cmd);
-        terminalLines = chunk.lines;
-        activePrompt = chunk.activePrompt;
-        scrollToBottom();
-      } else {
-        // Real SSH session: route command to PTY actor with enter
-        await sendTerminalInput(sessionId, `${cmd}\r`);
-        const entry = sessionTabs.get(sessionId);
-        entry?.adapter.focus();
-      }
+      const chunk = await sendTerminalInput(sessionId, cmd);
+      if (revision !== viewRevision || !isDemoSession || activeSession?.sessionId !== sessionId ||
+          chunk.sessionId !== sessionId) return;
+      terminalLines = chunk.lines;
+      activePrompt = chunk.activePrompt;
+      scrollToBottom();
     } catch (err) {
+      if (revision !== viewRevision || !isDemoSession || activeSession?.sessionId !== sessionId) return;
       const rawError = err instanceof Error ? err.message : String(err);
       const sanitized = sanitizeLifecycleReason(rawError) || '未知错误';
-      const errorMsg = `错误: ${sanitized}`;
-      if (activeHost?.isDemo === true) {
-        terminalLines = [
-          ...terminalLines,
-          {
-            lineType: 'error',
-            content: errorMsg,
-            timestampUtc: Date.now(),
-          },
-        ];
-        scrollToBottom();
-      } else {
-        const entry = sessionTabs.get(sessionId);
-        entry?.adapter.write(`\r\n\x1b[31m${errorMsg}\x1b[0m\r\n`);
-      }
+      terminalLines = [
+        ...terminalLines,
+        { lineType: 'error', content: `错误: ${sanitized}`, timestampUtc: Date.now() },
+      ];
+      scrollToBottom();
     } finally {
-      isExecuting = false;
+      if (revision === viewRevision) isExecuting = false;
     }
   }
 
   async function handleClear() {
-    if (!activeSession) return;
+    if (!activeSession || !canClear) return;
     const sessionId = activeSession.sessionId;
-    await clearTerminal(sessionId);
-    terminalLines = [];
     const entry = sessionTabs.get(sessionId);
-    entry?.adapter.clear();
+    const generation = entry?.generation;
+    const revision = ++viewRevision;
+    clearFailed = false;
+    try {
+      await clearTerminal(sessionId);
+    } catch {
+      if (viewRevision === revision) clearFailed = true;
+      return;
+    }
+    if (entry && entry === sessionTabs.get(sessionId) && entry.generation === generation) {
+      entry.clearedGeneration = generation;
+      entry.adapter.clear();
+    } else if (!entry && viewRevision === revision && isDemoSession) {
+      terminalLines = [];
+    }
   }
 
   function handleAiPromptSubmit(e: Event) {
@@ -606,6 +651,7 @@
   }
 
   export function prefillCommand(cmd: string) {
+    if (!isSshHost || !activeSession || effectiveState !== 'connected') return;
     // Strips/rejects CR/LF/NUL and bounds the length. It never appends a newline,
     // so the command is never submitted on the user's behalf.
     const sanitized = cmd.replace(/[\r\n\0]/g, '').trim().slice(0, 1024);
@@ -616,7 +662,8 @@
     // the prompt, and the user decides when to press Enter. Writing it into a
     // second box instead would leave the user facing two inputs that both look
     // executable.
-    if (activeSession && activeHost?.isDemo !== true) {
+    if (activeHost?.isDemo !== true) {
+      if (!canRouteInput(activeSession.sessionId)) return;
       const entry = sessionTabs.get(activeSession.sessionId);
       void sendTerminalInput(activeSession.sessionId, sanitized).catch(() => {
         // A failed prefill is not worth interrupting the user for; the terminal
@@ -627,7 +674,7 @@
     }
 
     // The demo view has no interactive terminal surface, so its dock is the input.
-    commandInput = sanitized;
+    if (canSubmitDemo) commandInput = sanitized;
   }
 
   export function getActiveAdapter(): ITerminalAdapter | undefined {
@@ -711,6 +758,9 @@
     return activeSession.status || runtimeState;
   });
 
+  const canSubmitDemo = $derived(isDemoSession && effectiveState === 'connected');
+  const canClear = $derived(Boolean(activeSession) && (usesWorkspacePty || (isDemoSession && !isExecuting)));
+
   const effectiveError = $derived.by(() => {
     if (!activeSession) {
       return preSessionError?.errorMessage || null;
@@ -756,19 +806,24 @@
           {#if activeHost}
             {#if activeHost.isDemo === true}
               <span class="demo-sandbox-badge" data-testid="demo-sandbox-indicator">Demo 沙箱模拟</span>
-            {:else}
+            {:else if isSshHost}
               <span class="real-ssh-badge" data-testid="real-ssh-indicator">Real SSH</span>
+            {:else}
+              <span class="transport-badge">{isLocalShell ? '本地 Shell' : isRdpHost ? 'RDP 远程桌面' : '串口'}</span>
             {/if}
           {/if}
         </div>
         <div class="header-actions">
-          <button class="pane-action" title="清屏" aria-label="清空终端" disabled={!activeSession} onclick={handleClear}>
-            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
-              <polyline points="3 6 5 6 21 6" />
-              <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-            </svg>
-          </button>
-          {#if activeHost && activeHost.isDemo !== true}
+          {#if !isRdpHost && !isLocalShell}
+            {#if clearFailed}<span role="status">清屏失败，请重试</span>{/if}
+            <button class="pane-action" title="清屏" aria-label="清空终端" disabled={!canClear} onclick={handleClear}>
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2">
+                <polyline points="3 6 5 6 21 6" />
+                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+              </svg>
+            </button>
+          {/if}
+          {#if showRemoteLogs}
             <button
               class="pane-action"
               class:active={isRemoteLogOpen}
@@ -799,8 +854,25 @@
         <div class="terminal-status-overlay connecting" data-testid="terminal-connecting-state">
           <div class="status-msg">
             <span class="spinner"></span>
-            正在建立安全 SSH 连接 ({activeHost?.host ?? 'remote'}:{activeHost?.port ?? 22})...
+            {#if isLocalShell}
+              正在打开本地终端，请在系统窗口确认…
+            {:else if isRdpHost}
+              正在连接远程桌面 ({activeHost?.host}:{activeHost?.port})…
+            {:else if activeHost?.protocol === 'Serial'}
+              正在打开串口 {activeHost.host}…
+            {:else}
+              正在建立安全 SSH 连接 ({activeHost?.host ?? 'remote'}:{activeHost?.port ?? 22})...
+            {/if}
           </div>
+        </div>
+      {:else if reconnectBlock && effectiveState !== 'connected'}
+        <div class="terminal-status-overlay idle" data-testid="terminal-connection-blocked" role="status">
+          <div class="status-msg">{reconnectBlock}</div>
+          {#if onRetryProfile}
+            <button type="button" class="btn-reconnect" data-testid="btn-terminal-retry-profile" onclick={onRetryProfile}>
+              重新读取运行模式
+            </button>
+          {/if}
         </div>
       {:else if effectiveState === 'idle'}
         <div class="terminal-status-overlay idle" data-testid="terminal-idle-state">
@@ -819,7 +891,7 @@
       {:else if effectiveState === 'first_trust_required' || (effectiveState === 'error' && pendingChallenge)}
         <div class="terminal-status-overlay trust-prompt" data-testid="terminal-trust-prompt">
           <div class="trust-title">首次连接未信任主机</div>
-          {#if trustConfirmed}
+          {#if currentTrust?.status === 'confirmed'}
             <div class="trust-desc" data-testid="trust-confirmed-msg">
               已成功信任该主机公钥指纹。请点击重新连接以建立安全会话。
             </div>
@@ -829,7 +901,7 @@
                   type="button"
                   class="btn-reconnect"
                   data-testid="btn-terminal-reconnect"
-                  onclick={() => { trustConfirmed = false; onReconnect(); }}
+                  onclick={() => { trustResult = null; onReconnect(); }}
                 >
                   重新连接
                 </button>
@@ -839,8 +911,8 @@
             <div class="trust-desc">
               主机指纹 [{pendingChallenge?.fingerprint ?? '未知'}] ({pendingChallenge?.keyType ?? '未知'})
             </div>
-            {#if trustError}
-              <div class="trust-error" data-testid="trust-error-msg">{trustError}</div>
+            {#if currentTrust?.error}
+              <div class="trust-error" data-testid="trust-error-msg">{currentTrust.error}</div>
             {/if}
             {#if pendingChallenge}
               <div class="trust-action-row">
@@ -878,7 +950,7 @@
         </div>
       {:else if effectiveExitStatus === 0 && !sanitizedReason && (effectiveState === 'exit' || effectiveState === 'disconnected')}
         <div class="terminal-status-overlay clean-exit" data-testid="terminal-clean-exit-state">
-          <div class="status-msg-clean-exit">远程进程已正常退出 (退出码 0)</div>
+          <div class="status-msg-clean-exit">{isLocalShell ? '本地 Shell' : '远程进程'}已正常退出 (退出码 0)</div>
           <button
             type="button"
             class="btn-reconnect"
@@ -891,7 +963,7 @@
         </div>
       {:else if effectiveExitStatus !== null && effectiveExitStatus > 0 && !sanitizedReason && (effectiveState === 'exit' || effectiveState === 'disconnected')}
         <div class="terminal-status-overlay nonzero-exit" data-testid="terminal-nonzero-exit-state">
-          <div class="status-msg-error">远程进程异常退出 (退出码 {effectiveExitStatus})</div>
+          <div class="status-msg-error">{isLocalShell ? '本地 Shell' : '远程进程'}异常退出 (退出码 {effectiveExitStatus})</div>
           <button
             type="button"
             class="btn-reconnect"
@@ -948,16 +1020,24 @@
         </div>
       {/if}
 
-      <!-- Real xterm.js Display Container (Active for real terminal sessions) -->
+      <!-- Keep the xterm parent mounted while another transport is visible.
+           Its session layers receive background output without losing scrollback. -->
+      <div
+        class="xterm-host-container"
+        class:hidden={!usesWorkspacePty || !activeSession}
+        bind:this={xtermContainerEl}
+        data-testid="xterm-screen-container"
+      ></div>
       {#if isRdpHost}
         <RdpViewer {activeHost} {activeSession} />
-      {:else}
-        <div
-          class="xterm-host-container"
-          class:hidden={activeHost?.isDemo === true}
-          bind:this={xtermContainerEl}
-          data-testid="xterm-screen-container"
-        ></div>
+      {:else if isLocalShell}
+        <div class="pane-body terminal-view" role="status">
+          {#if effectiveState === 'connected'}
+            本地终端已在独立窗口打开。请在该窗口输入命令，关闭窗口即结束会话。
+          {:else if effectiveState === 'idle'}
+            连接后，经系统确认在独立窗口打开本地 Shell。
+          {/if}
+        </div>
       {/if}
 
       <!-- Demo Simulation Terminal View (Active only for demo hosts) -->
@@ -1007,7 +1087,7 @@
               class="terminal-inline-input"
               bind:value={commandInput}
               placeholder={isExecuting ? "执行中..." : (!activeSession ? "无活动会话" : "输入命令 (例如: help, systemctl is-active app, clear)...")}
-              disabled={isExecuting || !activeSession}
+              disabled={isExecuting || !canSubmitDemo}
               aria-label="演示终端命令输入"
               data-testid="input-terminal-cmd"
             />
@@ -1018,11 +1098,13 @@
             {/if}
           </form>
         </div>
-      {:else}
+      {:else if !isLocalShell}
         <div class="command-input-dock terminal-hint-dock" data-testid="terminal-input-hint">
           <span class="terminal-hint">
             {#if isRdpHost}
               远程桌面画布会捕获键盘与鼠标输入；点击画布获取输入焦点。
+            {:else if activeHost?.protocol === 'Serial'}
+              请在上方终端中输入，内容会直接发送到串口设备。
             {:else}
               请直接在上方终端中输入。填入终端只会把命令放到提示符处，需由你按 Enter 执行。
             {/if}
@@ -1096,8 +1178,7 @@
       </div>
     {/if}
 
-    <!-- Right Pane: Real Remote Log Viewer (Strictly gated behind activeHost.isDemo !== true && isRemoteLogOpen) -->
-    {#if activeHost && activeHost.isDemo !== true && !isRdpHost && isRemoteLogOpen}
+    {#if activeHost && showRemoteLogs && isRemoteLogOpen}
       <div class="terminal-pane right-pane real-log-pane" data-testid="real-remote-log-viewer">
         <RemoteLogPanel
           {activeHost}
@@ -1110,7 +1191,7 @@
   </div>
 
   <!-- Bottom AI Command Generation Prompt Bar (terminal sessions only) -->
-  {#if !isRdpHost}
+  {#if !isRdpHost && !isLocalShell}
     <form class="terminal-ai-bar" onsubmit={handleAiPromptSubmit}>
       <div class="sparkle-icon">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
@@ -1221,6 +1302,14 @@
     padding: 1px 6px;
     border-radius: 3px;
     font-weight: 600;
+  }
+
+  .transport-badge {
+    color: var(--text-secondary);
+    border: 1px solid var(--border-subtle);
+    padding: 1px 6px;
+    border-radius: 3px;
+    white-space: nowrap;
   }
 
   .log-tag {

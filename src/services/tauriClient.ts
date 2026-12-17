@@ -801,7 +801,19 @@ export async function getAuditEvents(): Promise<AuditEventItem[]> {
 // ---------------------------------------------------------------------------
 
 let browserHostsCache: HostItem[] = [...DEMO_HOSTS];
-let browserHostCredentials: Record<string, { hasPassword?: boolean; hasPrivateKey?: boolean; hasPassphrase?: boolean; keyPath?: string | null }> = {};
+const browserHostCredentials: Record<string, {
+  passwordEndpoint?: string;
+  hasPrivateKey?: boolean;
+  hasPassphrase?: boolean;
+  keyPath?: string | null;
+}> = {};
+
+// Mirrors the endpoint fields of the native binding for the same host ID.
+// The form and the preview compare metadata only. Rust owns the actual password.
+export function passwordEndpoint(protocol: HostItem['protocol'], host: string, port: number, username: string) {
+  const address = host.trim().replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+  return JSON.stringify([protocol, address, port, username]);
+}
 
 export async function listHosts(): Promise<HostItem[]> {
   if (isTauriEnvironment()) {
@@ -1361,7 +1373,8 @@ export async function getHostCredentialStatus(hostId: string): Promise<HostCrede
   const host = browserHostsCache.find((h) => h.id === hostId);
   return {
     hostId,
-    hasPassword: Boolean(cred.hasPassword),
+    hasPassword: Boolean(host && cred.passwordEndpoint ===
+      passwordEndpoint(host.protocol, host.host, host.port, host.username ?? 'root')),
     hasPrivateKey: Boolean(cred.hasPrivateKey),
     hasPassphrase: Boolean(cred.hasPassphrase),
     keyPath: cred.keyPath ?? host?.keyPath ?? null,
@@ -1385,9 +1398,12 @@ export async function setHostCredentials(
 
   const current = { ...(browserHostCredentials[payload.hostId] || {}) };
   if (payload.clearPassword) {
-    current.hasPassword = false;
+    delete current.passwordEndpoint;
   } else if (payload.password) {
-    current.hasPassword = true;
+    const host = browserHostsCache.find((h) => h.id === payload.hostId);
+    if (host && (host.protocol === 'SSH' || host.protocol === 'RDP')) {
+      current.passwordEndpoint = passwordEndpoint(host.protocol, host.host, host.port, host.username ?? 'root');
+    }
   }
   if (payload.clearPrivateKey) {
     current.hasPrivateKey = false;
@@ -1403,14 +1419,7 @@ export async function setHostCredentials(
     current.keyPath = payload.keyPath;
   }
   browserHostCredentials[payload.hostId] = current;
-
-  return {
-    hostId: payload.hostId,
-    hasPassword: Boolean(current.hasPassword),
-    hasPrivateKey: Boolean(current.hasPrivateKey),
-    hasPassphrase: Boolean(current.hasPassphrase),
-    keyPath: current.keyPath ?? null,
-  };
+  return getHostCredentialStatus(payload.hostId);
 }
 
 export async function deleteHostCredentials(hostId: string): Promise<boolean> {
@@ -1427,6 +1436,9 @@ export async function deleteHostCredentials(hostId: string): Promise<boolean> {
 // Sessions & Terminal
 // ---------------------------------------------------------------------------
 
+// Multiple tabs can open in the same clock tick. The per-preview sequence
+// also keeps a reopened tab from inheriting a closed tab's buffer.
+let browserSessionSequence = 0;
 let browserSessions: SessionInfo[] = [
   {
     sessionId: 'sess-demo-01',
@@ -1479,16 +1491,19 @@ export function normalizeSessionInfo(raw: any): SessionInfo {
   };
 }
 
-export async function connectSession(hostId: string): Promise<SessionInfo> {
+export async function connectSession(hostId: string, localTerminal = false): Promise<SessionInfo> {
   if (isTauriEnvironment()) {
     const { invoke } = await import('@tauri-apps/api/core');
-    const raw = await invoke<any>('connect_session', { hostId });
+    const command = localTerminal ? 'open_local_terminal' : 'connect_session';
+    const raw = await invoke<any>(command, { hostId });
     return normalizeSessionInfo(raw);
   }
 
   const host = browserHostsCache.find((h) => h.id === hostId);
   const hostName = host ? host.name : hostId;
-  const isDemo = Boolean(host?.isDemo);
+  const protocol = localTerminal ? 'TIL' : host?.protocol ?? 'SSH';
+  const isDemo = protocol === 'SSH' && Boolean(host?.isDemo);
+  const protocolName = { TIL: '本地终端', Serial: '串口', RDP: '远程桌面', SSH: '真实 SSH' }[protocol];
 
   // Mirror the native contract: at most one session per host, and every
   // connect/reconnect advances the generation so stale consumers can be dropped.
@@ -1496,13 +1511,13 @@ export async function connectSession(hostId: string): Promise<SessionInfo> {
   const generation = (existing?.generation ?? 0) + 1;
 
   const sess: SessionInfo = {
-    sessionId: existing?.sessionId ?? `sess-${Date.now()}`,
+    sessionId: existing?.sessionId ?? `sess-preview-${++browserSessionSequence}`,
     hostId,
     hostName,
     status: isDemo ? 'connected' : 'error',
     connectedAtUtc: isDemo ? Math.floor(Date.now() / 1000) : null,
     lastActivityUtc: Math.floor(Date.now() / 1000),
-    errorMessage: isDemo ? null : `连接失败: 目标主机 ${hostName} 外部认证凭据未配置或网络不可达。请前往设置配置私钥。`,
+    errorMessage: isDemo ? null : `浏览器预览仅支持 SSH 演示。请在桌面应用中打开${protocolName}连接。`,
     isDemo,
     generation,
   };
@@ -1649,7 +1664,7 @@ export async function connectRdpSession(
     const existing = browserSessions.find((item) => item.hostId === hostId);
     const generation = (existing?.generation ?? 0) + 1;
     const sess: SessionInfo = {
-      sessionId: existing?.sessionId ?? `sess-${Date.now()}`,
+      sessionId: existing?.sessionId ?? `sess-preview-${++browserSessionSequence}`,
       hostId,
       hostName,
       status: 'error',
@@ -1779,6 +1794,7 @@ export async function closeSession(sessionId: string): Promise<SessionCloseRepor
 
   const existed = browserSessions.some((item) => item.sessionId === sessionId);
   browserSessions = browserSessions.filter((item) => item.sessionId !== sessionId);
+  delete browserTerminalLines[sessionId];
   return {
     sessionId,
     closed: existed,
@@ -1820,11 +1836,13 @@ export async function sendTerminalInput(
   const prompt = 'ops@web-prod-01:~$';
   const now = Date.now();
 
-  lines.push({ lineType: 'input', content: `${prompt} ${input}`, timestampUtc: now });
-
   if (input === 'clear') {
     browserTerminalLines[sessionId] = [];
-  } else if (input === 'help') {
+    return { sessionId, lines: [], activePrompt: prompt };
+  }
+  lines.push({ lineType: 'input', content: `${prompt} ${input}`, timestampUtc: now });
+
+  if (input === 'help') {
     lines.push({
       lineType: 'output',
       content: 'Shellaxon 安全受控终端辅助命令:\n  help    - 显示帮助\n  status  - 状态检查\n  clear   - 清屏\n  uptime  - 运行时间\n  systemctl is-active [service] - 查询状态',
@@ -2014,6 +2032,7 @@ export async function listSftpFiles(sessionId: string, path: string): Promise<Sf
     return rawList.map((e) => ({
       name: e.name,
       isDirectory: Boolean(e.is_directory ?? e.is_dir ?? e.isDirectory),
+      isSymlink: Boolean(e.is_symlink ?? e.isSymlink),
       size: e.formatted_size ?? (typeof e.size_bytes === 'number' ? (e.size_bytes > 1024 ? `${(e.size_bytes / 1024).toFixed(1)} KB` : `${e.size_bytes} B`) : String(e.size ?? '0 B')),
       permissions: e.permissions ?? 'rw-r--r--',
       modifiedAt: e.modified_at ?? e.modifiedAt ?? '',

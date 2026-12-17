@@ -32,15 +32,16 @@ use crate::session::tools::{CronTaskItem, DockerContainerItem, HostProcessItem, 
 use crate::settings::model::{AiProviderConfig, AppSettings};
 use crate::settings::portable::{PortableConfig, PortableExport, PortableProvider};
 use crate::settings::secrets::{
-    create_secret_store, host_passphrase_key, host_password_key, host_private_key_key, SecretStore,
+    create_secret_store, delete_host_password, get_bound_host_password, host_passphrase_key,
+    host_password_key, host_private_key_key, set_bound_host_password, SecretStore,
 };
 use crate::settings::store::SettingsStore;
 use crate::storage::StorageManager;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use tauri::State;
+use tauri::{Manager, State};
 
 pub mod port_forward_persistence;
 
@@ -63,6 +64,7 @@ pub struct AppState {
     pub settings: Mutex<SettingsStore>,
     pub assistant: Mutex<DiagnosticEngine>,
     pub ai_cancellations: Arc<crate::assistant::streaming::AiCancellationRegistry>,
+    local_terminal_windows: Mutex<HashMap<String, LocalTerminalWindow>>,
     pub confirmator: std::sync::RwLock<Arc<dyn NativeConfirmator>>,
     pub inflight_approvals: Mutex<HashSet<String>>,
     pub log_context: Mutex<crate::assistant::log_context::LogContextStore>,
@@ -200,6 +202,7 @@ impl AppState {
             settings: Mutex::new(SettingsStore::new(secret_store, Some(storage_mgr.clone()))),
             assistant: Mutex::new(assistant),
             ai_cancellations: Arc::new(crate::assistant::streaming::AiCancellationRegistry::new()),
+            local_terminal_windows: Mutex::new(HashMap::new()),
             confirmator: std::sync::RwLock::new(confirmator),
             inflight_approvals: Mutex::new(HashSet::new()),
             log_context: Mutex::new(crate::assistant::log_context::LogContextStore::new()),
@@ -1277,6 +1280,7 @@ pub async fn approve_operation_proposal_impl(
         session_id: session_id_str.clone(),
         capability: proposal.capability.display_name().to_string(),
         command: proposal.exact_command.clone(),
+        exact_fields: crate::security::confirmation::operation_review_fields(&proposal.capability),
         risk_level: proposal.risk_level.as_str().to_string(),
         summary: proposal.display_summary.clone(),
     };
@@ -3006,7 +3010,12 @@ pub async fn delete_host_with_report_impl(
     ];
 
     for (kind, key) in credential_targets {
-        match secrets.delete_secret(&key) {
+        let removal = if kind == "password" {
+            delete_host_password(secrets.as_ref(), &id)
+        } else {
+            secrets.delete_secret(&key)
+        };
+        match removal {
             // `Ok(false)` means nothing was stored under this key, so nothing is
             // left behind either way.
             Ok(_) => credentials_removed.push(kind.to_string()),
@@ -3083,7 +3092,7 @@ pub fn delete_host(state: State<'_, AppState>, host_id: String) -> Result<bool, 
         .lock()
         .map_err(|_| "internal_concurrency_error".to_string())?
         .secret_store();
-    let _ = secrets.delete_secret(&host_password_key(&host_id));
+    let _ = delete_host_password(secrets.as_ref(), &host_id);
     let _ = secrets.delete_secret(&host_private_key_key(&host_id));
     let _ = secrets.delete_secret(&host_passphrase_key(&host_id));
 
@@ -3301,7 +3310,7 @@ pub fn get_host_credential_status(
     let host = hosts
         .get(&host_id)
         .ok_or_else(|| "未找到指定主机".to_string())?;
-    let key_path = host.key_path.clone();
+    let host = host.clone();
     drop(hosts);
 
     let secrets = state
@@ -3309,7 +3318,7 @@ pub fn get_host_credential_status(
         .lock()
         .map_err(|_| "internal_concurrency_error".to_string())?
         .secret_store();
-    let has_password = secrets.has_secret(&host_password_key(&host_id))?;
+    let has_password = get_bound_host_password(secrets.as_ref(), &host)?.is_some();
     let has_private_key = secrets.has_secret(&host_private_key_key(&host_id))?;
     let has_passphrase = secrets.has_secret(&host_passphrase_key(&host_id))?;
 
@@ -3318,7 +3327,7 @@ pub fn get_host_credential_status(
         has_password,
         has_private_key,
         has_passphrase,
-        key_path,
+        key_path: host.key_path,
     })
 }
 
@@ -3370,11 +3379,11 @@ fn set_host_credentials_impl(
 
     // Password updates
     if req.clear_password == Some(true) {
-        let _ = secrets.delete_secret(&host_password_key(host_id));
+        delete_host_password(secrets.as_ref(), host_id)?;
     } else if let Some(ref pwd) = req.password {
         if !pwd.is_empty() {
             // Passwords are opaque. Leading/trailing whitespace can be significant.
-            secrets.set_secret(&host_password_key(host_id), pwd)?;
+            set_bound_host_password(secrets.as_ref(), host, pwd)?;
         }
     }
 
@@ -3414,7 +3423,10 @@ fn set_host_credentials_impl(
     }
 
     // Verify the native store immediately; never report a failed read as "not configured".
-    let has_password = secrets.has_secret(&host_password_key(host_id))?;
+    let host = hosts
+        .get(host_id)
+        .ok_or_else(|| "未找到指定主机".to_string())?;
+    let has_password = get_bound_host_password(secrets.as_ref(), host)?.is_some();
     let has_private_key = secrets.has_secret(&host_private_key_key(host_id))?;
     let has_passphrase = secrets.has_secret(&host_passphrase_key(host_id))?;
 
@@ -3439,7 +3451,7 @@ pub fn delete_host_credentials(
         .lock()
         .map_err(|_| "internal_concurrency_error".to_string())?
         .secret_store();
-    let _ = secrets.delete_secret(&host_password_key(&host_id));
+    delete_host_password(secrets.as_ref(), &host_id)?;
     let _ = secrets.delete_secret(&host_private_key_key(&host_id));
     let _ = secrets.delete_secret(&host_passphrase_key(&host_id));
     Ok(true)
@@ -3579,6 +3591,321 @@ pub async fn connect_session(
     state.sessions.set_event_sink(sink.clone());
     state.sessions.sftp().set_event_sink(sink);
     connect_session_impl(&state, host_id).await
+}
+
+struct LocalTerminalWindow {
+    host: HostProfile,
+    startup: Option<tokio::sync::oneshot::Sender<Result<SessionInfo, String>>>,
+    session: Option<(String, u64)>,
+    close_window: Option<Box<dyn FnOnce() + Send>>,
+    events: Option<tauri::ipc::Channel<LocalTerminalEvent>>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LocalTerminalEvent {
+    Output {
+        data_base64: String,
+    },
+    State {
+        event: crate::session::pty::TerminalStateEvent,
+    },
+    Preferences {
+        font_size: u32,
+        scrollback: usize,
+    },
+}
+
+impl LocalTerminalEvent {
+    fn preferences(settings: &AppSettings) -> Self {
+        Self::Preferences {
+            font_size: settings.terminal_font_size,
+            scrollback: settings.terminal_scrollback_lines,
+        }
+    }
+}
+
+struct LocalTerminalSink {
+    channel: tauri::ipc::Channel<LocalTerminalEvent>,
+    workspace: TauriEventSink,
+}
+
+impl crate::session::pty::TerminalEventSink for LocalTerminalSink {
+    fn emit_output(&self, event: &crate::session::pty::TerminalOutputEvent) -> Result<(), String> {
+        // Keep each envelope below Tauri's inline JSON threshold so it is
+        // delivered only to this WebView, without an app-wide transfer queue.
+        for chunk in event.data_base64.as_bytes().chunks(4096) {
+            let data = std::str::from_utf8(chunk).map_err(|_| "无效的本地终端输出".to_string())?;
+            self.channel
+                .send(LocalTerminalEvent::Output {
+                    data_base64: data.to_string(),
+                })
+                .map_err(|_| "本地终端窗口已关闭".to_string())?;
+        }
+        Ok(())
+    }
+
+    fn emit_state(&self, event: &crate::session::pty::TerminalStateEvent) -> Result<(), String> {
+        self.workspace.emit_state(event)?;
+        self.channel
+            .send(LocalTerminalEvent::State {
+                event: event.clone(),
+            })
+            .map_err(|_| "本地终端窗口已关闭".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn open_local_terminal(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    host_id: String,
+) -> Result<SessionInfo, String> {
+    if window.label() != "main" {
+        return Err("只能从主工作区请求打开本地终端".to_string());
+    }
+    let host = {
+        let hosts = state
+            .hosts
+            .lock()
+            .map_err(|_| "主机配置不可用".to_string())?;
+        hosts
+            .get(&host_id)
+            .cloned()
+            .ok_or_else(|| "未找到指定主机".to_string())?
+    };
+    validate_connection_auth_policy(&host, &[], state.runtime_profile.is_isolated_trial)?;
+    if host.protocol != HostProtocol::Til || host.is_demo {
+        return Err("所选连接不是本地终端".to_string());
+    }
+    if !state
+        .jump_links
+        .lock()
+        .map_err(|_| "跳板配置不可用".to_string())?
+        .chain_ids_for(&host.id)?
+        .is_empty()
+    {
+        return Err("本地终端不支持跳板机".to_string());
+    }
+    let shell = crate::hosts::model::resolve_til_shell(&host.host)?;
+    if !state
+        .confirmator()
+        .confirm_local_terminal(&host.name, &shell)
+        .await?
+    {
+        return Err("已取消打开本地终端".to_string());
+    }
+
+    let label = format!("local-terminal-{}", uuid::Uuid::new_v4());
+    let (startup, ready) = tokio::sync::oneshot::channel();
+    {
+        let mut windows = state
+            .local_terminal_windows
+            .lock()
+            .map_err(|_| "本地终端窗口状态不可用".to_string())?;
+        if windows.values().any(|entry| entry.host.id == host_id) {
+            return Err("该本地终端已打开或正在启动".to_string());
+        }
+        if windows.len() >= 8 {
+            return Err("本地终端窗口已达上限".to_string());
+        }
+        windows.insert(
+            label.clone(),
+            LocalTerminalWindow {
+                host,
+                startup: Some(startup),
+                session: None,
+                close_window: None,
+                events: None,
+            },
+        );
+    }
+
+    let app = window.app_handle();
+    let dev_origin = if cfg!(feature = "custom-protocol") {
+        None
+    } else {
+        app.config().build.dev_url.as_ref().map(|url| url.origin())
+    };
+    let local_window =
+        tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App("index.html".into()))
+            .title("Shellaxon · 本地终端")
+            .inner_size(900.0, 580.0)
+            .visible(false)
+            .on_navigation(move |url| {
+                let local_asset = matches!(
+                    (url.scheme(), url.host_str()),
+                    ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost"))
+                );
+                (local_asset
+                    || dev_origin
+                        .as_ref()
+                        .is_some_and(|origin| *origin == url.origin()))
+                    && matches!(url.path(), "/" | "/index.html")
+            })
+            .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+            .build();
+    let local_window = match local_window {
+        Ok(window) => window,
+        Err(error) => {
+            if let Ok(mut windows) = state.local_terminal_windows.lock() {
+                windows.remove(&label);
+            }
+            return Err(format!("无法打开本地终端窗口: {error}"));
+        }
+    };
+
+    let event_app = app.clone();
+    let event_label = label.clone();
+    local_window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            let state = event_app.state::<AppState>();
+            let removed = state
+                .local_terminal_windows
+                .lock()
+                .ok()
+                .and_then(|mut windows| windows.remove(&event_label));
+            if let Some((session_id, _)) = removed.and_then(|entry| entry.session) {
+                let app = event_app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = close_session_impl(&app.state::<AppState>(), &session_id).await;
+                });
+            }
+        }
+    });
+    if let Some(entry) = state
+        .local_terminal_windows
+        .lock()
+        .map_err(|_| "本地终端窗口状态不可用".to_string())?
+        .get_mut(&label)
+    {
+        let window = local_window.clone();
+        entry.close_window = Some(Box::new(move || {
+            let _ = window.destroy();
+        }));
+    }
+    let result = match local_window.show() {
+        Ok(()) => match tokio::time::timeout(std::time::Duration::from_secs(15), ready).await {
+            Ok(Ok(result)) => result,
+            _ => Err("本地终端窗口启动超时或已关闭".to_string()),
+        },
+        Err(error) => Err(format!("无法显示本地终端窗口: {error}")),
+    };
+    if result.is_err() {
+        let removed = state
+            .local_terminal_windows
+            .lock()
+            .ok()
+            .and_then(|mut windows| windows.remove(&label));
+        let _ = local_window.destroy();
+        if let Some((session_id, _)) = removed.and_then(|entry| entry.session) {
+            let _ = close_session_impl(&state, &session_id).await;
+        }
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn attach_local_terminal(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    events: tauri::ipc::Channel<LocalTerminalEvent>,
+) -> Result<(), String> {
+    let (host, startup) = {
+        // The label comes from Tauri's invoking WebView, never from a request field.
+        let mut windows = state
+            .local_terminal_windows
+            .lock()
+            .map_err(|_| "本地终端窗口状态不可用".to_string())?;
+        let entry = windows
+            .get_mut(window.label())
+            .ok_or_else(|| "该窗口没有本地终端授权".to_string())?;
+        let startup = entry
+            .startup
+            .take()
+            .ok_or_else(|| "本地终端已启动".to_string())?;
+        (entry.host.clone(), startup)
+    };
+    let sink = Arc::new(LocalTerminalSink {
+        channel: events.clone(),
+        workspace: TauriEventSink::new(window.app_handle().clone()),
+    });
+    let now = chrono::Utc::now().timestamp();
+    let (session, fresh) = {
+        let deleting = state
+            .hosts_being_deleted
+            .lock()
+            .map_err(|_| "主机状态不可用".to_string())?;
+        let hosts = state
+            .hosts
+            .lock()
+            .map_err(|_| "主机配置不可用".to_string())?;
+        let unchanged = hosts.get(&host.id).is_some_and(|current| {
+            current.protocol == HostProtocol::Til && !current.is_demo && current.host == host.host
+        });
+        if deleting.contains(&host.id) || !unchanged || startup.is_closed() {
+            return Err("本地终端授权已失效，请从工作区重新打开".to_string());
+        }
+        state.sessions.connect_til_host_detailed(&host, now, sink)
+    };
+    let attached = {
+        let mut windows = state
+            .local_terminal_windows
+            .lock()
+            .map_err(|_| "本地终端窗口状态不可用".to_string())?;
+        if let Some(entry) = windows.get_mut(window.label()) {
+            entry.session = Some((session.session_id.clone(), session.generation));
+            entry.events = Some(events.clone());
+            true
+        } else {
+            false
+        }
+    };
+    if !attached || startup.send(Ok(session.clone())).is_err() {
+        let _ = close_session_impl(&state, &session.session_id).await;
+        return Err("本地终端窗口已关闭".to_string());
+    }
+    if let Ok(settings) = state.settings.lock() {
+        let _ = events.send(LocalTerminalEvent::preferences(&settings.get_settings()));
+    }
+    qualify_and_record_recent_connection(&state, &host, &session, fresh, now);
+    Ok(())
+}
+
+fn local_terminal_session(state: &AppState, label: &str) -> Result<(String, u64), String> {
+    state
+        .local_terminal_windows
+        .lock()
+        .map_err(|_| "本地终端窗口状态不可用".to_string())?
+        .get(label)
+        .and_then(|entry| entry.session.clone())
+        .ok_or_else(|| "该窗口没有活动的本地终端授权".to_string())
+}
+
+#[tauri::command]
+pub fn write_local_terminal(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    input: String,
+) -> Result<(), String> {
+    let (session_id, generation) = local_terminal_session(&state, window.label())?;
+    state
+        .sessions
+        .local_terminal_actor(&session_id, generation)?
+        .send_input(input.into_bytes())
+}
+
+#[tauri::command]
+pub fn resize_local_terminal(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    let (session_id, generation) = local_terminal_session(&state, window.label())?;
+    state
+        .sessions
+        .resize_local_terminal(&session_id, generation, cols, rows)
 }
 
 /// Cancels the RDP handshake belonging to `attempt` (or any older attempt).
@@ -3872,13 +4199,7 @@ pub async fn connect_session_impl_with_rdp(
                 .connect_serial_host_detailed(&host, host.serial_baud_rate, now)
                 .await
         } else if host.protocol == crate::hosts::model::HostProtocol::Til {
-            if !jump_chain.is_empty() {
-                return Err("TIL 本地终端不支持跳板机".to_string());
-            }
-            if host.is_demo {
-                return Err("演示主机不支持 TIL 本地终端".to_string());
-            }
-            state.sessions.connect_til_host_detailed(&host, now).await
+            return Err("本地终端必须通过独立窗口启动".to_string());
         } else if host.protocol == crate::hosts::model::HostProtocol::Rdp {
             if !jump_chain.is_empty() {
                 return Err("RDP 连接不支持跳板机".to_string());
@@ -3888,11 +4209,8 @@ pub async fn connect_session_impl_with_rdp(
             }
             let frame_sink = rdp_frame_sink.ok_or_else(|| "RDP 连接缺少帧渲染通道".to_string())?;
             let (width, height) = rdp_desktop.unwrap_or((1280, 800));
-            let password = state
-                .secret_store()
-                .get_secret(&host_password_key(&host.id))?
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| "RDP 需要为该主机保存密码后才能连接".to_string())?;
+            let password = get_bound_host_password(state.secret_store().as_ref(), &host)?
+                .ok_or_else(|| "请重新输入并保存该 RDP 连接的密码".to_string())?;
             state
                 .sessions
                 .connect_rdp_host_detailed(
@@ -3987,6 +4305,27 @@ pub async fn close_session_impl(
     // 3. Tear down native resources and forget the session.
     let now = chrono::Utc::now().timestamp();
     let closed = state.sessions.close_session(session_id, now).await?;
+    let local_window = {
+        let mut windows = state
+            .local_terminal_windows
+            .lock()
+            .map_err(|_| "本地终端窗口状态不可用".to_string())?;
+        let label = windows
+            .iter()
+            .find(|(_, entry)| {
+                entry
+                    .session
+                    .as_ref()
+                    .is_some_and(|(owned, _)| owned == session_id)
+            })
+            .map(|(label, _)| label.clone());
+        label
+            .and_then(|label| windows.remove(&label))
+            .and_then(|entry| entry.close_window)
+    };
+    if let Some(close_window) = local_window {
+        close_window();
+    }
 
     Ok(SessionCloseReport {
         session_id: session_id.to_string(),
@@ -6343,11 +6682,17 @@ pub fn save_app_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    let mut settings_store = state
+    let saved = state
         .settings
         .lock()
-        .map_err(|_| "internal_concurrency_error".to_string())?;
-    settings_store.save_settings(settings)
+        .map_err(|_| "internal_concurrency_error".to_string())?
+        .save_settings(settings)?;
+    if let Ok(windows) = state.local_terminal_windows.lock() {
+        for channel in windows.values().filter_map(|entry| entry.events.as_ref()) {
+            let _ = channel.send(LocalTerminalEvent::preferences(&saved));
+        }
+    }
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -6518,11 +6863,11 @@ pub async fn send_ai_chat_message_with_sink(
                 // Registration is refused once the in-flight cap is reached, so the
                 // error is propagated rather than silently streaming without a
                 // cancellation handle.
-                let mut cancel_rx = match session_binding.as_deref() {
+                let mut registration = match session_binding.as_deref() {
                     Some(sid) => cancellations.register_for_session(&req_id_owned, sid)?,
                     None => cancellations.register(&req_id_owned)?,
                 };
-                let res = crate::assistant::providers::ProviderDispatcher::stream_chat_completion(
+                crate::assistant::providers::ProviderDispatcher::stream_chat_completion(
                     &base_url,
                     &provider_id,
                     &model,
@@ -6533,11 +6878,9 @@ pub async fn send_ai_chat_message_with_sink(
                     sink,
                     &req_id_owned,
                     &conv_id_owned,
-                    &mut cancel_rx,
+                    registration.cancellation(),
                 )
-                .await;
-                cancellations.unregister(&req_id_owned);
-                res
+                .await
             }
         },
     )
@@ -6790,92 +7133,98 @@ where
             }
         }
 
-        // Selected-log consume/dispatch linearization point:
-        // Acquire log_context Mutex as the authoritative consume lock.
-        // Then re-verify host, session/generation, and settings fingerprint after all blocking steps.
-        let mut log_store = state
-            .log_context
-            .lock()
-            .map_err(|_| "internal_concurrency_error".to_string())?;
-
-        // Re-verify host existence and non-demo ownership after blocking steps
-        {
-            let hosts = state
-                .hosts
-                .lock()
-                .map_err(|_| "internal_concurrency_error".to_string())?;
-            let h = hosts
-                .get(&host_id_str)
-                .ok_or_else(|| "未找到指定主机".to_string())?;
-            if h.is_demo {
-                return Err("生产 AI 请求不能绑定演示主机".to_string());
-            }
-        }
-
-        // Re-verify session live status and generation after blocking steps
-        let current_gen = state.sessions.get_session_generation(&session_id_str);
-        if current_gen == 0 || current_gen != snapshot_gen {
-            return Err("会话代次已失效，请重新建立连接".to_string());
-        }
-        let session = state
+        let source = state
             .sessions
-            .get_session(&session_id_str)
-            .ok_or_else(|| "未找到指定会话".to_string())?;
-        if session.status != SessionStatus::Connected {
-            return Err("会话未处于已连接状态".to_string());
-        }
-        if session.is_demo {
-            return Err("生产 AI 请求不能绑定演示会话".to_string());
-        }
-
-        // Re-verify settings and authoritative config fingerprint at consume boundary
-        let (verified_provider, verified_key, verified_fingerprint) = {
+            .get_ssh_handle(&session_id_str)
+            .await
+            .ok_or_else(|| "未找到日志来源 SSH 会话".to_string())?;
+        let verify_source = || -> Result<(), String> {
+            {
+                let hosts = state
+                    .hosts
+                    .lock()
+                    .map_err(|_| "internal_concurrency_error".to_string())?;
+                let host = hosts
+                    .get(&host_id_str)
+                    .ok_or_else(|| "未找到指定主机".to_string())?;
+                if host.is_demo {
+                    return Err("生产 AI 请求不能绑定演示主机".to_string());
+                }
+            }
+            let session = state
+                .sessions
+                .get_session(&session_id_str)
+                .ok_or_else(|| "未找到指定会话".to_string())?;
+            if source.generation != snapshot_gen
+                || source
+                    .cancel_token
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("会话代次已失效，请重新建立连接".to_string());
+            }
+            validate_log_session_binding(
+                &host_id_str,
+                snapshot_gen,
+                &session.host_id,
+                session.is_demo,
+                &session.status,
+                state.sessions.get_session_generation(&session_id_str),
+                Some(source.is_disconnected()),
+            )
+        };
+        let resolve_provider = || {
             let settings = state
                 .settings
                 .lock()
                 .map_err(|_| "internal_concurrency_error".to_string())?;
             let pid = match request.provider_id.as_ref() {
                 Some(id) if !id.trim().is_empty() => id.clone(),
-                _ => {
-                    let settings_snapshot = settings.get_settings();
-                    match settings_snapshot.default_ai_provider_id.as_ref() {
-                        Some(id) if !id.trim().is_empty() => id.clone(),
-                        _ => "deepseek".to_string(),
-                    }
-                }
+                _ => settings
+                    .get_settings()
+                    .default_ai_provider_id
+                    .filter(|id| !id.trim().is_empty())
+                    .unwrap_or_else(|| "deepseek".to_string()),
             };
-            let (provider, key, _canonical) = settings.get_verified_provider_and_key(&pid)?;
-            let fp = crate::assistant::log_context::compute_provider_config_fingerprint(&provider);
-            (provider, key, fp)
+            let (provider, key, _) = settings.get_verified_provider_and_key(&pid)?;
+            let fingerprint =
+                crate::assistant::log_context::compute_provider_config_fingerprint(&provider);
+            Ok::<_, String>((provider, key, fingerprint))
         };
-        provider_config = verified_provider;
-        api_key_opt = verified_key;
-        let config_fingerprint = verified_fingerprint;
 
+        verify_source()?;
+        let (provider, _, fingerprint) = resolve_provider()?;
         use sha2::Digest;
         let draft_digest = hex::encode(sha2::Sha256::digest(request.prompt.trim().as_bytes()));
         let req_conv_id = request.conversation_id.as_deref().unwrap_or("").trim();
         let log_snap_id = request.log_snapshot_id.as_deref().unwrap_or("").trim();
         let log_app_token = request.log_approval_token.as_deref().unwrap_or("").trim();
-
-        let dispatch_now = chrono::Utc::now().timestamp();
-
-        let approved_body = log_store.consume_approval(
-            log_app_token,
-            log_snap_id,
-            &host_id_str,
-            &session_id_str,
-            current_gen,
-            &draft_digest,
-            request.include_terminal_buffer,
-            req_conv_id,
-            &provider_config.id,
-            &config_fingerprint,
-            dispatch_now,
-        )?;
-        drop(log_store);
-
-        // Mandatory final defense-in-depth redaction and capping
+        let (preview, path) = {
+            let now = chrono::Utc::now().timestamp();
+            let mut log_store = state
+                .log_context
+                .lock()
+                .map_err(|_| "internal_concurrency_error".to_string())?;
+            let preview = log_store.consume_approval(
+                log_app_token,
+                log_snap_id,
+                &host_id_str,
+                &session_id_str,
+                snapshot_gen,
+                &draft_digest,
+                request.include_terminal_buffer,
+                req_conv_id,
+                &provider.id,
+                &fingerprint,
+                now,
+            )?;
+            let path = log_store
+                .get_snapshot(log_snap_id, now)
+                .ok_or_else(|| "底层日志快照已过期，请重新读取日志".to_string())?
+                .canonical_path
+                .clone();
+            (preview, path)
+        };
+        let approved_body = preview.approved_body;
         let final_defense = crate::security::redaction::redact_and_limit_context(
             None,
             &approved_body,
@@ -6885,6 +7234,44 @@ where
         if final_defense.clean_text != approved_body {
             return Err("最终安全审查检测到内容变动，为保证安全请重新审查并确认".to_string());
         }
+
+        // A renderer may stage a preview but only the native dialog can authorize
+        // transfer of the exact bound body to the chosen provider.
+        let confirmation = crate::security::confirmation::LogDisclosureConfirmationRequest {
+            endpoint: source.endpoint(),
+            path,
+            provider: provider.name,
+            provider_endpoint: provider.base_url,
+            includes_terminal: preview.include_terminal_buffer,
+            body_bytes: approved_body.len(),
+            body_sha256: hex::encode(sha2::Sha256::digest(approved_body.as_bytes())),
+        };
+        if !state
+            .confirmator()
+            .confirm_log_disclosure(&confirmation)
+            .await?
+        {
+            return Err("用户在系统确认中取消了日志发送，请重新预览后重试".to_string());
+        }
+
+        let now = chrono::Utc::now().timestamp();
+        verify_source()?;
+        if now > preview.expires_at_utc
+            || state
+                .log_context
+                .lock()
+                .map_err(|_| "internal_concurrency_error".to_string())?
+                .get_snapshot(log_snap_id, now)
+                .is_none()
+        {
+            return Err("日志预览已过期，请重新预览".to_string());
+        }
+        let (fresh_provider, fresh_key, fresh_fingerprint) = resolve_provider()?;
+        if fresh_fingerprint != fingerprint {
+            return Err("AI 提供商配置已被修改，请重新预览并确认".to_string());
+        }
+        provider_config = fresh_provider;
+        api_key_opt = fresh_key;
         approved_body
     } else {
         let mut modified_request = request.clone();
@@ -6915,11 +7302,13 @@ where
     )
     .await?;
 
-    // 8. Proposal extraction or quarantine
-    let (clean_assistant_text, proposed_op) = if is_conversation_only {
-        // Conversation-only: strip/quarantine proposal envelopes without calling proposal registration
-        let clean =
-            crate::assistant::proposal_envelope::strip_proposal_envelope(&full_assistant_text);
+    // Never interpret a capability whose fields may have changed during redaction.
+    let safe_reply =
+        crate::security::redaction::redact_model_text(&full_assistant_text, api_key_opt.as_deref());
+    let (clean_assistant_text, proposed_op) = if is_conversation_only
+        || safe_reply != full_assistant_text
+    {
+        let clean = crate::assistant::proposal_envelope::strip_proposal_envelope(&safe_reply);
         (clean, None)
     } else {
         // Revalidate session after provider await:
@@ -6960,6 +7349,12 @@ where
             (clean, None)
         }
     };
+
+    // Filter the final text after proposal removal, which can join text spans.
+    let clean_assistant_text = crate::security::redaction::redact_model_text(
+        &clean_assistant_text,
+        api_key_opt.as_deref(),
+    );
 
     // 9. Persist final bounded user and assistant exchange
     let assistant_msg = {
@@ -7110,6 +7505,64 @@ mod tests {
 
         drop(state);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_local_terminal_requires_the_authorized_window_until_close() {
+        let temp_dir = std::env::temp_dir().join(format!("til-window-{}", uuid::Uuid::new_v4()));
+        let state = AppState::try_new_inner(
+            Arc::new(InMemorySecretStore::new()),
+            Some(StorageManager::new(&temp_dir)),
+            Some(temp_dir.join("staging")),
+            None,
+            false,
+        )
+        .unwrap();
+        let host = HostProfile {
+            id: "local-test".into(),
+            name: "Local test".into(),
+            host: "default".into(),
+            port: 0,
+            protocol: HostProtocol::Til,
+            username: String::new(),
+            auth_method: crate::hosts::model::AuthMethod::Password,
+            serial_baud_rate: 115_200,
+            key_path: None,
+            group: String::new(),
+            os: String::new(),
+            notes: String::new(),
+            is_favorite: false,
+            is_demo: false,
+            latency_ms: 0,
+            created_at_utc: 0,
+            updated_at_utc: 0,
+        };
+        state.hosts.lock().unwrap().save(host.clone(), 1).unwrap();
+        assert_eq!(
+            connect_session_impl(&state, host.id.clone())
+                .await
+                .unwrap_err(),
+            "本地终端必须通过独立窗口启动"
+        );
+        assert!(state.sessions.list_sessions().is_empty());
+
+        let label = "local-terminal-tested";
+        let session = ("sess-local-test".to_string(), 2);
+        state.local_terminal_windows.lock().unwrap().insert(
+            label.into(),
+            LocalTerminalWindow {
+                host,
+                startup: None,
+                session: Some(session.clone()),
+                close_window: None,
+                events: None,
+            },
+        );
+        assert!(local_terminal_session(&state, "main").is_err());
+        assert!(local_terminal_session(&state, "local-terminal-other").is_err());
+        assert_eq!(local_terminal_session(&state, label).unwrap(), session);
+        close_session_impl(&state, &session.0).await.unwrap();
+        assert!(local_terminal_session(&state, label).is_err());
     }
 
     /// The home directory reported by a remote server is untrusted input: it
@@ -7480,10 +7933,15 @@ mod tests {
         .expect("store credentials");
 
         let secrets = state.settings.lock().unwrap().secret_store();
+        let host = state
+            .hosts
+            .lock()
+            .unwrap()
+            .get("ws-host-01")
+            .unwrap()
+            .clone();
         assert_eq!(
-            secrets
-                .get_secret(&host_password_key("ws-host-01"))
-                .unwrap(),
+            get_bound_host_password(secrets.as_ref(), &host).unwrap(),
             Some(password.to_string()),
             "the password must be stored byte for byte"
         );
@@ -8246,9 +8704,33 @@ mod tests {
         assert!(status.has_password);
         assert!(status.has_passphrase);
         assert_eq!(
-            in_memory_store.get_secret(&pwd_key).unwrap(),
+            get_bound_host_password(in_memory_store.as_ref(), &host).unwrap(),
             Some("  StrongPwd!  ".to_string())
         );
+        for changed_host in [
+            HostProfile {
+                host: "other.example.invalid".to_string(),
+                ..host.clone()
+            },
+            HostProfile {
+                port: host.port + 1,
+                ..host.clone()
+            },
+            HostProfile {
+                username: "other-user".to_string(),
+                ..host.clone()
+            },
+            HostProfile {
+                protocol: HostProtocol::Rdp,
+                ..host.clone()
+            },
+        ] {
+            assert!(
+                get_bound_host_password(in_memory_store.as_ref(), &changed_host)
+                    .unwrap()
+                    .is_none()
+            );
+        }
         assert_eq!(
             in_memory_store.get_secret(&passphrase_key).unwrap(),
             Some(" key passphrase ".to_string())
@@ -8405,9 +8887,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "real-node-tools-01".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -8435,6 +8914,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -8488,9 +8968,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "real-node-logs-01".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -8518,6 +8995,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -8586,9 +9064,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "real-node-tunnel-01".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -8616,6 +9091,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -8754,9 +9230,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "real-node-socks5-01".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -8784,6 +9257,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -8939,9 +9413,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "real-node-remote-01".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -8969,6 +9440,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -9101,9 +9573,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "real-node-service-01".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -9131,6 +9600,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -9260,9 +9730,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "real-node-kill-01".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -9290,6 +9757,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -9362,9 +9830,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "real-node-restart-01".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -9392,6 +9857,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -9535,9 +10001,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "real-node-tamper-01".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -9565,6 +10028,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -9611,9 +10075,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "real-node-guard-01".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -9641,6 +10102,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -9703,9 +10165,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "real-node-injection-01".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -9733,6 +10192,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -9797,9 +10257,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "real-node-review-01".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -9827,6 +10284,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -9889,9 +10347,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "real-node-reconnect-01".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -9919,6 +10374,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         // Connect session (generation 1)
@@ -10354,9 +10810,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "real-node-lifecycle-01".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -10384,6 +10837,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -10616,10 +11070,6 @@ mod tests {
             .await;
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         state
-            .secret_store()
-            .set_secret(&host_password_key(&prod_host_id), "Pass123!")
-            .unwrap();
-        state
             .sessions
             .insert_trusted_host_key_for_test("127.0.0.1", port, &fingerprint, "ssh-ed25519", now)
             .unwrap();
@@ -10643,6 +11093,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &prod_host, "Pass123!").unwrap();
         state
             .hosts
             .lock()
@@ -10790,9 +11241,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "prod-caps-test-01".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state =
             AppState::try_new_with_demo_fixtures(secrets, None).expect("build demo app state");
@@ -10821,6 +11269,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -11082,9 +11531,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "prod-default-deny-01".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -11112,6 +11558,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -11496,6 +11943,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_host_only_chat_persistence_under_correct_host() {
+        const FIXTURE_KEY: &str = "fixture-opaque-history-key";
+        const FIXTURE_PASSWORD: &str = "fixture-history-password-value";
         let sink = crate::assistant::streaming::MockAiEventSink::new();
         let temp_dir =
             std::env::temp_dir().join(format!("shellaxon_host_chat_{}", uuid::Uuid::new_v4()));
@@ -11503,6 +11952,13 @@ mod tests {
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let state = AppState::try_new(secrets, Some(storage)).expect("state");
         let now = 1700000000;
+        {
+            let mut settings = state.settings.lock().unwrap();
+            let provider = settings.get_provider("deepseek").unwrap().clone();
+            settings
+                .save_provider(provider, Some(FIXTURE_KEY.into()))
+                .unwrap();
+        }
 
         let host = HostProfile {
             id: "host-prod-real".to_string(),
@@ -11532,7 +11988,7 @@ mod tests {
             host_id: Some("host-prod-real".to_string()),
             session_id: None, // Host-only disconnected pure chat!
             is_demo: false,
-            provider_id: Some("ollama".to_string()),
+            provider_id: Some("deepseek".to_string()),
             include_terminal_buffer: false,
             include_nginx_log: false,
             custom_context: vec![],
@@ -11544,9 +12000,14 @@ mod tests {
             &sink,
             &state,
             req,
-            |_config, _key, prompt, _req_id, _conv_id| {
+            |_config, key, prompt, _req_id, _conv_id| {
                 assert!(prompt.contains("【关联目标主机】: host-prod-real"));
-                async move { Ok("Standard services are sshd, systemd, etc.".to_string()) }
+                assert_eq!(key, Some(FIXTURE_KEY));
+                async move {
+                    Ok(format!(
+                        "Standard services are sshd and systemd.\n{FIXTURE_KEY}\n{{\"password\":\"{FIXTURE_PASSWORD}\"}}"
+                    ))
+                }
             },
         )
         .await
@@ -11554,6 +12015,16 @@ mod tests {
 
         assert_eq!(msg.role, "assistant");
         assert!(msg.content.contains("Standard services"));
+        assert!(!msg.content.contains(FIXTURE_KEY));
+        assert!(!msg.content.contains(FIXTURE_PASSWORD));
+
+        let history = std::fs::read_to_string(
+            temp_dir.join(crate::assistant::conversations::CONVERSATIONS_FILE),
+        )
+        .unwrap();
+        assert!(history.contains("Standard services"));
+        assert!(!history.contains(FIXTURE_KEY));
+        assert!(!history.contains(FIXTURE_PASSWORD));
 
         // Verify conversation is persisted under host-prod-real, NOT empty string ""
         let assistant = state.assistant.lock().unwrap();
@@ -11895,9 +12366,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "real-node-ai-gen-01".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -11925,6 +12393,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -11991,9 +12460,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "reject-test-node".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -12021,6 +12487,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -12105,9 +12572,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "timeout-test-node".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -12135,6 +12599,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -12218,9 +12683,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "concurrent-test-node".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -12248,6 +12710,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -12307,9 +12770,6 @@ mod tests {
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
         let host_id = "endpoint-immutability-node".to_string();
-        secrets
-            .set_secret(&host_password_key(&host_id), "Pass123!")
-            .unwrap();
 
         let state = AppState::new(secrets, None);
         let now = 1700000000;
@@ -12337,6 +12797,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
 
         let sess = state.sessions.connect_host(&host, now).await;
@@ -13381,6 +13842,8 @@ mod tests {
         crate::session::model::SessionInfo,
         tokio::sync::oneshot::Sender<()>,
     ) {
+        // These log fixtures emulate the operator approving the native dialog.
+        state.set_confirmator(Arc::new(FakeConfirmator::allow_all()));
         let (port, server_pubkey, _, _, _, _, shutdown) =
             crate::session::transport::tests::start_test_ssh_server_custom(
                 "Pass123!",
@@ -13390,10 +13853,6 @@ mod tests {
             )
             .await;
         let fingerprint = crate::session::transport::compute_public_key_fingerprint(&server_pubkey);
-        state
-            .secret_store()
-            .set_secret(&host_password_key(host_id), "Pass123!")
-            .unwrap();
         state
             .sessions
             .insert_trusted_host_key_for_test("127.0.0.1", port, &fingerprint, "ssh-ed25519", now)
@@ -13418,6 +13877,7 @@ mod tests {
             created_at_utc: now,
             updated_at_utc: now,
         };
+        set_bound_host_password(state.secret_store().as_ref(), &host, "Pass123!").unwrap();
         state.hosts.lock().unwrap().save(host.clone(), now).unwrap();
         let sess = state.sessions.connect_host(&host, now).await;
         assert_eq!(sess.status, SessionStatus::Connected);
@@ -13456,7 +13916,7 @@ mod tests {
         };
 
         // 1. Preview AI context with log snapshot
-        let preview_req = AiContextPreviewRequest {
+        let preview_req = || AiContextPreviewRequest {
             host_id: host_id.clone(),
             session_id: sess.session_id.clone(),
             prompt: "分析此连接拒绝错误".to_string(),
@@ -13466,7 +13926,8 @@ mod tests {
             provider_id: Some("ollama".to_string()),
         };
 
-        let preview_res = preview_ai_context_impl(&state, preview_req).expect("preview succeeded");
+        let preview_res =
+            preview_ai_context_impl(&state, preview_req()).expect("preview succeeded");
         assert_eq!(
             preview_res.log_snapshot_id.as_deref(),
             Some(snap_id.as_str())
@@ -13494,7 +13955,7 @@ mod tests {
         let captured_prompt = Arc::new(std::sync::Mutex::new(String::new()));
         let captured_prompt_clone = captured_prompt.clone();
 
-        let chat_req = AiChatRequest {
+        let mut chat_req = AiChatRequest {
             prompt: "分析此连接拒绝错误".to_string(),
             conversation_id: None,
             request_id: None,
@@ -13508,6 +13969,21 @@ mod tests {
             log_snapshot_id: Some(snap_id.clone()),
             log_approval_token: Some(approval_token),
         };
+
+        state.set_confirmator(Arc::new(FakeConfirmator::deny_all()));
+        let denied = send_ai_chat_message_with_runner(
+            &sink,
+            &state,
+            chat_req.clone(),
+            |_, _, _, _, _| async { panic!("denied request must never reach provider") },
+        )
+        .await
+        .unwrap_err();
+        assert!(denied.contains("系统确认"));
+        state.set_confirmator(Arc::new(FakeConfirmator::allow_all()));
+        chat_req.log_approval_token = preview_ai_context_impl(&state, preview_req())
+            .expect("refresh after denial")
+            .log_approval_token;
 
         let msg = send_ai_chat_message_with_runner(
             &sink,

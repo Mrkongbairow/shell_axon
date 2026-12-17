@@ -44,6 +44,7 @@ interface FakeSession {
 
 /** Native session store the fake backend serves `list_active_sessions` from. */
 let nativeSessions: FakeSession[] = [];
+let pendingSessionList: Promise<FakeSession[]> | undefined;
 /** Ordered log of session-mutating commands, to assert call ordering. */
 let sessionCommandLog: string[] = [];
 /** Every command name the workspace invoked, for "did it dial?" assertions. */
@@ -54,6 +55,7 @@ let sessionSeq = 0;
 let nativeHosts: unknown[] = [];
 let hostListError: string | null = null;
 let sftpHomeError: string | null = null;
+let showAssistant = false;
 
 const REAL_HOST = {
   id: 'prod-01',
@@ -89,11 +91,20 @@ async function dispatchInvoke(command: string, payload?: Record<string, unknown>
   invokedCommands.push(command);
 
   switch (command) {
+    case 'get_runtime_profile_status':
+      return { isIsolatedTrial: false, memoryOnlyCredentials: false, sshAgentSupported: false };
     case 'list_hosts':
       if (hostListError) throw new Error(hostListError);
       return nativeHosts;
-    case 'list_active_sessions':
+    case 'list_active_sessions': {
+      if (pendingSessionList) {
+        const pending = pendingSessionList;
+        pendingSessionList = undefined;
+        return pending;
+      }
       return nativeSessions.map((s) => ({ ...s }));
+    }
+    case 'open_local_terminal':
     case 'connect_session': {
       const hostId = String(payload?.hostId ?? '');
       sessionCommandLog.push(`connect:${hostId}`);
@@ -151,7 +162,7 @@ async function dispatchInvoke(command: string, payload?: Record<string, unknown>
       return {
         hostPanelVisible: true,
         sftpPanelVisible: true,
-        aiPanelVisible: false,
+        aiPanelVisible: showAssistant,
         demoLogVisible: false,
       };
     case 'save_workspace_layout':
@@ -224,9 +235,11 @@ describe('Workspace session lifecycle', () => {
 
   beforeEach(() => {
     nativeSessions = [];
+    pendingSessionList = undefined;
     nativeHosts = [REAL_HOST];
     hostListError = null;
     sftpHomeError = null;
+    showAssistant = false;
     sessionCommandLog = [];
     invokedCommands = [];
     sessionSeq = 0;
@@ -270,6 +283,89 @@ describe('Workspace session lifecycle', () => {
     expect(nativeSessions).toEqual([]);
 
     unmount(component);
+  });
+
+  it.each([
+    ['TIL', 'local', '本机 · 默认 Shell'],
+    ['Serial', 'COM3', '串口 · COM3 · 9600 波特'],
+    ['RDP', 'desktop.example', 'RDP 3389 · desktop.example'],
+  ])('keeps SSH tools off a connected %s tab and restores them on return to SSH', async (protocol, host, label) => {
+    showAssistant = true;
+    nativeHosts = [REAL_HOST, {
+      ...REAL_HOST, id: 'other', name: 'other', protocol, host,
+      port: protocol === 'RDP' ? 3389 : 0, serialBaudRate: 9600,
+    }];
+    nativeSessions = [sessionFor('prod-01', 1), sessionFor('other', 1)];
+    const component = mount(App, { target });
+    try {
+      await vi.waitFor(() => expect(target.textContent).toContain('app.log'));
+      const assistantContext = () => target.querySelector('.context-bar')?.textContent;
+      expect(assistantContext()).toContain('终端输出');
+      const first = target.querySelector('[data-session-id="sess-prod-01"]');
+      expect(first).not.toBeNull();
+      target.querySelector<HTMLElement>('[data-testid="host-item-other"]')!.click();
+      await flushUi();
+      expect(target.querySelector('.endpoint-specs')?.textContent).toBe(label);
+      expect(target.querySelector('[data-testid="ssh-tools-unavailable"]')).not.toBeNull();
+      expect(assistantContext()).toContain('纯对话');
+      expect(assistantContext()).not.toContain('终端输出');
+      expect(target.querySelector('[data-testid="tool-tab-snippets"]')).toBeNull();
+      expect(target.querySelector('[data-testid="btn-toggle-remote-log"]')).toBeNull();
+      expect(sessionCommandLog.some((cmd) => cmd.includes('sess-other'))).toBe(false);
+      target.querySelector<HTMLElement>('[data-testid="host-item-prod-01"]')!.click();
+      await vi.waitFor(() => expect(target.textContent).toContain('app.log'));
+      expect(target.querySelector('[data-session-id="sess-prod-01"]')).toBe(first);
+      expect(assistantContext()).toContain('终端输出');
+      expect(target.querySelector('[data-testid="btn-toggle-remote-log"]')).not.toBeNull();
+      expect(invokedCommands).not.toContain('connect_session');
+      expect(invokedCommands).not.toContain('open_local_terminal');
+    } finally {
+      await unmount(component);
+    }
+  });
+
+  it('opens TIL only through the dedicated window command after an explicit click', async () => {
+    nativeHosts = [{ ...REAL_HOST, host: 'local', protocol: 'TIL', port: 0 }];
+    const component = mount(App, { target });
+    try {
+      await vi.waitFor(() => expect(target.querySelector('[data-testid="btn-terminal-connect"]')).not.toBeNull());
+      expect(invokedCommands).toContain('get_runtime_profile_status');
+      expect(invokedCommands).not.toContain('open_local_terminal');
+      target.querySelector<HTMLButtonElement>('[data-testid="btn-terminal-connect"]')!.click();
+      await vi.waitFor(() => expect(target.textContent).toContain('本地终端已在独立窗口打开'));
+      expect(invokedCommands.filter((cmd) => cmd === 'open_local_terminal')).toHaveLength(1);
+      expect(invokedCommands).not.toContain('connect_session');
+      expect(invokedCommands).not.toContain('resolve_sftp_home');
+      expect(invokedCommands).not.toContain('get_terminal_buffer');
+      expect(target.querySelector('[data-testid="terminal-input-hint"]')).toBeNull();
+    } finally {
+      await unmount(component);
+    }
+  });
+
+  it.each(['empty list', 'read error'])('ignores a stale startup %s after a successful connect', async (outcome) => {
+    let finish!: () => void;
+    pendingSessionList = new Promise<FakeSession[]>((resolve, reject) => {
+      finish = () => outcome === 'empty list' ? resolve([]) : reject(new Error('obsolete read error'));
+    });
+    const component = mount(App, { target });
+    try {
+      await vi.waitFor(() => expect(invokedCommands).toContain('list_active_sessions'));
+      target.querySelector<HTMLButtonElement>('[data-testid="btn-terminal-connect"]')!.click();
+      await vi.waitFor(() => expect(target.textContent).toContain('app.log'));
+      expect(invokedCommands.filter((cmd) => cmd === 'list_active_sessions').length).toBeGreaterThan(1);
+      const screen = target.querySelector('[data-session-id="sess-prod-01-1"]');
+      expect(screen).not.toBeNull();
+      finish();
+      await flushUi();
+      expect(target.querySelector('[data-session-id="sess-prod-01-1"]')).toBe(screen);
+      expect(target.querySelector('.status-badge')?.textContent?.trim()).toBe('已连接');
+      expect(target.textContent).not.toContain('obsolete read error');
+      expect(invokedCommands.filter((cmd) => cmd === 'connect_session')).toHaveLength(1);
+    } finally {
+      finish();
+      await unmount(component);
+    }
   });
 
   it('restores an already-live session without reconnecting it', async () => {

@@ -21,7 +21,7 @@
 use super::*;
 use crate::hosts::model::{AuthMethod, HostProfile, HostProtocol};
 use crate::session::known_hosts::KnownHostsStore;
-use crate::settings::secrets::{host_password_key, InMemorySecretStore};
+use crate::settings::secrets::InMemorySecretStore;
 use russh::keys::PublicKey;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -977,18 +977,6 @@ where
 
     let known_hosts = KnownHostsStore::new(None);
     let secret_store = Arc::new(InMemorySecretStore::new());
-    secret_store
-        .set_secret(
-            &host_password_key("jump-bastion-id"),
-            "JumpPositivePass2026!",
-        )
-        .unwrap();
-    secret_store
-        .set_secret(
-            &host_password_key("target-internal-id"),
-            "TargetPositivePass2026!",
-        )
-        .unwrap();
 
     let handler = Arc::new(SshTransportHandler::new(
         known_hosts.clone(),
@@ -1018,6 +1006,12 @@ where
         created_at_utc: 0,
         updated_at_utc: 0,
     };
+    crate::settings::secrets::set_bound_host_password(
+        handler.secret_store.as_ref(),
+        &jump_profile,
+        "JumpPositivePass2026!",
+    )
+    .unwrap();
 
     let target_profile = HostProfile {
         id: "target-internal-id".to_string(),
@@ -1038,6 +1032,12 @@ where
         created_at_utc: 0,
         updated_at_utc: 0,
     };
+    crate::settings::secrets::set_bound_host_password(
+        handler.secret_store.as_ref(),
+        &target_profile,
+        "TargetPositivePass2026!",
+    )
+    .unwrap();
 
     let ctx = JumpScenarioContext {
         handler,
@@ -1638,15 +1638,6 @@ async fn test_multi_hop_chain_routes_and_tears_down() {
     }
 
     let secrets = Arc::new(InMemorySecretStore::new());
-    for (id, password) in [
-        ("chain-target", "TargetChainPass2026!"),
-        ("chain-jump-b", "JumpBPass2026!"),
-        ("chain-jump-c", "JumpCPass2026!"),
-    ] {
-        secrets
-            .set_secret(&host_password_key(id), password)
-            .expect("store chain credential");
-    }
     let handler = Arc::new(SshTransportHandler::new(
         known_hosts,
         secrets,
@@ -1683,6 +1674,18 @@ async fn test_multi_hop_chain_routes_and_tears_down() {
     );
     let jump_b_profile = profile("chain-jump-b", "chain-jump-b", jump_b.port, "chain_jump_b");
     let jump_c_profile = profile("chain-jump-c", "chain-jump-c", jump_c.port, "chain_jump_c");
+    for (host, password) in [
+        (&target_profile, "TargetChainPass2026!"),
+        (&jump_b_profile, "JumpBPass2026!"),
+        (&jump_c_profile, "JumpCPass2026!"),
+    ] {
+        crate::settings::secrets::set_bound_host_password(
+            handler.secret_store.as_ref(),
+            host,
+            password,
+        )
+        .expect("store chain credential");
+    }
 
     let cancel = Arc::new(AtomicBool::new(false));
     let outcome = handler

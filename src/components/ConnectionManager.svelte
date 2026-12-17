@@ -12,6 +12,7 @@
   } from '../types/workspace';
   import {
     getHostCredentialStatus,
+    passwordEndpoint,
     setHostCredentials,
     listHostGroups,
     listRecentHosts,
@@ -23,7 +24,7 @@
     reorderHostGroups,
     type HostGroup,
   } from '../services/tauriClient';
-  import { getHostDisplayState } from '../services/connectionPresentation';
+  import { getAgentBlock, getConnectionBlock, getHostDisplayState } from '../services/connectionPresentation';
 
   interface Props {
     hosts: HostItem[];
@@ -89,31 +90,13 @@
     pendingHosts = {},
   }: Props = $props();
 
-  let isRealAgentSupported = $derived(
-    !isLoadingRuntimeProfile &&
-    !profileLoadError &&
-    sshAgentSupported === true &&
-    !isIsolatedTrial &&
-    !memoryOnlyCredentials
-  );
-
-  let agentUnavailableReason = $derived.by(() => {
-    if (isLoadingRuntimeProfile) {
-      return 'SSH Agent 状态正在检测中，暂不可用';
-    }
-    if (profileLoadError) {
-      return `SSH Agent 运行时状态读取失败（${profileLoadError}），暂不可用`;
-    }
-    if (isIsolatedTrial || memoryOnlyCredentials) {
-      return '独立试验会话与内存凭据模式下不支持使用 SSH Agent';
-    }
-    if (!sshAgentSupported) {
-      return '当前系统构建不支持 SSH Agent 认证';
-    }
-    return 'SSH Agent 认证暂不可用';
-  });
-
   let isRetryingProfile = $state(false);
+  const connectionMode = $derived({
+    isIsolatedTrial, memoryOnlyCredentials, sshAgentSupported, profileLoadError,
+    isLoadingRuntimeProfile: isLoadingRuntimeProfile || isRetryingProfile,
+  });
+  const agentUnavailableReason = $derived(getAgentBlock(connectionMode));
+  const isRealAgentSupported = $derived(agentUnavailableReason === null);
 
   async function handleRetryRuntimeProfile() {
     if (!onRetryRuntimeProfile || isLoadingRuntimeProfile || isRetryingProfile) return;
@@ -145,6 +128,7 @@
   let formHost = $state('');
   let formPort = $state(22);
   let formProtocol = $state<HostProtocol>('SSH');
+  const localConnectionBlock = $derived(getConnectionBlock({ protocol: formProtocol }, connectionMode));
   let formSerialBaudRate = $state(115200);
   const SERIAL_BAUD_RATES = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400];
   const SERIAL_DEVICE_PATTERN = /^(\\\\.\\COM([1-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-6])|COM([1-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-6])|\/dev\/(tty(S|USB|ACM|AMA)[A-Za-z0-9._-]+|serial\/by-(id|path)\/[A-Za-z0-9._:+-]+))$/i;
@@ -167,6 +151,7 @@
 
   function handleProtocolFieldChange(event: Event) {
     const next = (event.target as HTMLSelectElement).value as HostProtocol;
+    if (next !== 'SSH') formIsDemo = false;
     if (next === 'TIL') {
       formPort = 0;
       if (!TIL_SHELL_VALUES.includes(formHost)) {
@@ -184,7 +169,6 @@
       if (next === 'RDP') {
         if (formPort === 22) formPort = 3389;
         formAuthMethod = 'password';
-        formIsDemo = false;
       }
     }
   }
@@ -210,6 +194,10 @@
   let formClearPrivateKey = $state(false);
   let formClearPassphrase = $state(false);
   let credentialStatus = $state<HostCredentialStatus | null>(null);
+  let credentialEndpoint = $state<string | null>(null);
+  const passwordEndpointChanged = $derived(Boolean(credentialStatus?.hasPassword) &&
+    credentialEndpoint !== passwordEndpoint(formProtocol, formHost, formPort, formUsername.trim()));
+  const hasMatchingPassword = $derived(Boolean(credentialStatus?.hasPassword) && !passwordEndpointChanged);
   let isLoadingCreds = $state(false);
   let formError = $state<string | null>(null);
   let isSubmitting = $state(false);
@@ -1020,6 +1008,18 @@
     return filteredHosts.filter((h) => h.group === group);
   }
 
+  function resetCredentialDrafts() {
+    formPassword = '';
+    formPrivateKey = '';
+    formPassphrase = '';
+    formClearPassword = false;
+    formClearPrivateKey = false;
+    formClearPassphrase = false;
+    credentialStatus = null;
+    credentialEndpoint = null;
+    isLoadingCreds = false;
+  }
+
   function openCreateModal() {
     hostModalGeneration++;
     isSubmitting = false;
@@ -1039,14 +1039,7 @@
     formNotes = '';
     formIsDemo = false;
     formKeyPath = '';
-    formPassword = '';
-    formPrivateKey = '';
-    formPassphrase = '';
-    formClearPassword = false;
-    formClearPrivateKey = false;
-    formClearPassphrase = false;
-    credentialStatus = null;
-    isLoadingCreds = false;
+    resetCredentialDrafts();
     formError = null;
     isAdvancedOpen = false;
     isKeyDetailsOpen = false;
@@ -1067,20 +1060,15 @@
     formSerialBaudRate = host.serialBaudRate ?? 115200;
     formUsername = host.username ?? 'ops';
     formAuthMethod = host.protocol === 'RDP' ? 'password' : (host.authMethod ?? 'key_file');
-    formIsDemo = host.protocol === 'RDP' ? false : Boolean(host.isDemo);
+    formIsDemo = host.protocol === 'SSH' && Boolean(host.isDemo);
     formGroup = host.group;
     jumpLinkExplicitlyChanged = false;
     jumpLinkLoadedForModal = jumpLinksLoaded || confirmedJumpHosts.has(host.id);
     formJumpHostId = jumpLinkLoadedForModal ? (jumpLinks[host.id] ?? '') : '';
     formNotes = host.notes ?? '';
     formKeyPath = host.keyPath ?? '';
-    formPassword = '';
-    formPrivateKey = '';
-    formPassphrase = '';
-    formClearPassword = false;
-    formClearPrivateKey = false;
-    formClearPassphrase = false;
-    credentialStatus = null;
+    resetCredentialDrafts();
+    credentialEndpoint = passwordEndpoint(host.protocol, host.host, host.port, host.username ?? 'ops');
     isLoadingCreds = true;
     formError = null;
     isAdvancedOpen = false;
@@ -1123,6 +1111,7 @@
 
   function closeModal() {
     hostModalGeneration++;
+    resetCredentialDrafts();
     isSubmitting = false;
     isModalOpen = false;
     formError = null;
@@ -1133,7 +1122,8 @@
 
   async function handleFormSubmit(e: Event) {
     e.preventDefault();
-    if (isSubmitting) return;
+    // Submitting by Enter must use the same guard as the save-and-connect button.
+    if (isSubmitting || localConnectionBlock) return;
     formError = null;
 
     const name = formName.trim();
@@ -1168,6 +1158,13 @@
     }
 
     const username = formUsername.trim();
+    if (
+      (formProtocol === 'RDP' || (formProtocol === 'SSH' && !formIsDemo && formAuthMethod === 'password')) &&
+      passwordEndpointChanged && !formPassword
+    ) {
+      formError = '连接信息已更改，请为当前连接重新输入密码';
+      return;
+    }
     if (formProtocol === 'SSH' && !username) {
       formError = 'SSH 用户名不能为空';
       return;
@@ -1182,7 +1179,7 @@
         formError = 'RDP 不支持演示模拟模式';
         return;
       }
-      if (!formPassword && !credentialStatus?.hasPassword) {
+      if (!formPassword && !hasMatchingPassword) {
         formError = '请输入 RDP 登录密码';
         return;
       }
@@ -1200,7 +1197,7 @@
       !formIsDemo &&
       formAuthMethod === 'password' &&
       !formPassword &&
-      !credentialStatus?.hasPassword
+      !hasMatchingPassword
     ) {
       formError = '请输入主机登录密码';
       return;
@@ -1232,11 +1229,11 @@
     const snapSerialBaudRate = formSerialBaudRate;
     const snapUsername = username;
     const snapAuthMethod = snapProtocol === 'RDP' ? 'password' : formAuthMethod;
-    const writesSshPassword = snapProtocol === 'SSH' && snapAuthMethod === 'password';
-    const writesSshKeyMaterial = snapProtocol === 'SSH' && snapAuthMethod === 'key_file';
+    const snapIsDemo = snapProtocol === 'SSH' && formIsDemo;
+    const writesSshPassword = !snapIsDemo && snapProtocol === 'SSH' && snapAuthMethod === 'password';
+    const writesSshKeyMaterial = !snapIsDemo && snapProtocol === 'SSH' && snapAuthMethod === 'key_file';
     const writesPassword = writesSshPassword || snapProtocol === 'RDP';
     const snapKeyPath = writesSshKeyMaterial ? formKeyPath.trim() : '';
-    const snapIsDemo = formIsDemo;
     const snapGroup = formGroup.trim() || '未分组';
     const snapNotes = formNotes.trim();
 
@@ -1247,7 +1244,7 @@
     const snapPassword = writesPassword ? formPassword : '';
     const snapPrivateKey = writesSshKeyMaterial ? formPrivateKey : '';
     const snapPassphrase = writesSshKeyMaterial ? formPassphrase : '';
-    const snapClearPassword = writesPassword && formClearPassword;
+    const snapClearPassword = writesPassword && formClearPassword && !snapPassword && hasMatchingPassword;
     const snapClearPrivateKey = writesSshKeyMaterial && formClearPrivateKey;
     const snapClearPassphrase = writesSshKeyMaterial && formClearPassphrase;
     const snapKeyPathForCreds = writesSshKeyMaterial ? formKeyPath.trim() : '';
@@ -1362,6 +1359,7 @@
           if (!isMounted || hostModalGeneration !== submissionModalGen) return;
 
           credentialStatus = updatedStatus;
+          credentialEndpoint = passwordEndpoint(snapProtocol, snapHost, snapPort, snapUsername);
 
           // Clear draft fields ONLY if they still match the confirmed snapshot
           if (formPassword === snapPassword) formPassword = '';
@@ -1383,13 +1381,13 @@
           session = res ?? null;
         } catch (err) {
           if (!isMounted || hostModalGeneration !== submissionModalGen) return;
-          formError = err instanceof Error ? err.message : '无法建立 SSH 会话';
+          formError = err instanceof Error ? err.message : String(err || '无法建立会话');
           return;
         }
 
         if (!isMounted || hostModalGeneration !== submissionModalGen) return;
         if (session?.status === 'error' && !session.pendingHostKeyChallenge) {
-          formError = `连接失败：${session.errorMessage || '无法建立 SSH 会话'}`;
+          formError = `连接失败：${session.errorMessage || '无法建立会话'}`;
           return;
         }
         if (session?.status === 'connected') {
@@ -1944,6 +1942,22 @@
                 <span class="mode-text">当前主机处于本地演示模拟模式，不会连接真实服务器。</span>
               </div>
             </div>
+          {:else if formProtocol === 'TIL' || formProtocol === 'Serial'}
+            <p class="group-note" role="status" data-testid="local-transport-notice">
+              {#if localConnectionBlock}
+                {localConnectionBlock}
+                {#if !isIsolatedTrial && profileLoadError && onRetryRuntimeProfile}
+                  <button type="button" class="btn-retry-profile" data-testid="btn-retry-runtime-profile"
+                    disabled={isLoadingRuntimeProfile || isRetryingProfile} onclick={handleRetryRuntimeProfile}>
+                    {isLoadingRuntimeProfile || isRetryingProfile ? '正在重试...' : '重试检测'}
+                  </button>
+                {/if}
+              {:else if formProtocol === 'TIL'}
+                系统确认后将在独立窗口打开本机 Shell。关闭该窗口会结束会话。
+              {:else}
+                连接后，终端输入会直接发送到本机串口设备。
+              {/if}
+            </p>
           {/if}
 
           <div class="form-row">
@@ -2193,10 +2207,10 @@
                     <div class="form-row">
                       <div class="cred-status-row">
                         <label for="f-password">主机登录密码 {isIsolatedTrial || memoryOnlyCredentials ? '(仅内存驻留)' : ''}</label>
-                        <span class="cred-tag" class:active={credentialStatus?.hasPassword}>
-                          {credentialStatus?.hasPassword ? (isIsolatedTrial || memoryOnlyCredentials ? '内存已暂存密码' : (isLoadingRuntimeProfile || profileLoadError ? '已配置密码' : '已配置安全密码')) : '未配置'}
+                        <span class="cred-tag" class:active={hasMatchingPassword}>
+                          {hasMatchingPassword ? (isIsolatedTrial || memoryOnlyCredentials ? '内存已暂存密码' : (isLoadingRuntimeProfile || profileLoadError ? '已配置密码' : '已配置安全密码')) : passwordEndpointChanged ? '需要新密码' : '未配置'}
                         </span>
-                        {#if credentialStatus?.hasPassword && !formClearPassword}
+                        {#if hasMatchingPassword && !formClearPassword}
                           <button
                             type="button"
                             class="btn-text-danger"
@@ -2205,7 +2219,7 @@
                             {isIsolatedTrial || memoryOnlyCredentials ? '清除内存密码' : '清除密码'}
                           </button>
                         {/if}
-                        {#if formClearPassword}
+                        {#if formClearPassword && hasMatchingPassword}
                           <span class="clearing-badge">将在保存时清除</span>
                         {/if}
                       </div>
@@ -2213,10 +2227,16 @@
                         id="f-password"
                         type="password"
                         bind:value={formPassword}
-                        placeholder={credentialStatus?.hasPassword ? '留空保留现有密码，输入以替换' : (isIsolatedTrial || memoryOnlyCredentials ? '输入主机密码 (仅内存暂存，退出即销毁)' : '输入主机密码')}
+                        oninput={(event) => { if (event.currentTarget.value) formClearPassword = false; }}
+                        placeholder={hasMatchingPassword && !formClearPassword ? '留空保留现有密码，输入以替换' : (isIsolatedTrial || memoryOnlyCredentials ? '输入主机密码 (仅内存暂存，退出即销毁)' : '输入主机密码')}
                         autocomplete="new-password"
                         data-testid="input-host-password"
                       />
+                      {#if passwordEndpointChanged}
+                        <p class="group-note" role="status" data-testid="password-endpoint-changed">
+                          原密码仅适用于原连接。修改协议、地址、端口或用户名后，请重新输入密码。
+                        </p>
+                      {/if}
                     </div>
                   {:else if formAuthMethod === 'key_file'}
                     <div class="form-row">
@@ -2435,11 +2455,11 @@
                   <input
                     type="checkbox"
                     bind:checked={formIsDemo}
-                    disabled={formProtocol === 'RDP'}
+                    disabled={formProtocol !== 'SSH'}
                     data-testid="checkbox-is-demo"
                   />
                   <span class="checkbox-text">
-                    演示模拟模式 (Demo 隔离环境，不发起真实网络连接{formProtocol === 'RDP' ? '；RDP 不支持演示' : ''})
+                    {formProtocol === 'SSH' ? '演示模拟模式 (Demo 隔离环境，不发起真实网络连接)' : '演示模拟模式仅支持 SSH'}
                   </span>
                 </label>
               </div>
@@ -2448,15 +2468,15 @@
         </div>
 
         <div class="modal-footer">
-          <span class="save-connect-hint">保存配置并建立连接</span>
+          <span class="save-connect-hint">{localConnectionBlock ? '暂不可保存并连接' : '保存配置并建立连接'}</span>
           <div class="modal-footer-actions">
             <button type="button" class="btn-cancel" onclick={closeModal}>取消</button>
             <button
               type="submit"
               class="btn-save"
-              disabled={isSubmitting}
+              disabled={isSubmitting || Boolean(localConnectionBlock)}
               data-testid="btn-connect-host"
-              title="保存并连接"
+              title={localConnectionBlock ?? '保存并连接'}
             >
               {isSubmitting ? '正在连接...' : '连接'}
             </button>

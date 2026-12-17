@@ -1110,7 +1110,7 @@
                     {/if}
                   </div>
                   <p class="mode-desc">
-                    每步操作经由本地安全 Broker 逐条审查并在人工单次显式确认后调度执行。生产环境仅支持受限安全白名单操作（终止指定进程、重启容器）。
+                    每项操作都要经过本地策略审查和你的单次确认。允许的操作类型见下方列表，实际执行还需满足当前会话和目标的限制。
                   </p>
                 </div>
 
@@ -1153,14 +1153,15 @@
                   </div>
                 {:else}
                   {#each policySummary.allowedCapabilities as cap}
-                    {@const isProdExec = cap === 'process:terminate' || cap === 'docker:restart'}
                     <div class="cap-item allowed">
                       <span class="cap-name">{cap}</span>
                       <span class="cap-status">
-                        {#if isProdExec}
-                          生产可执行 (需单次人工确认，终止指定 PID 进程或重启容器，受控远程执行)
+                        {#if policySummary.mode === 'SuggestOnly'}
+                          仅建议，禁止执行
+                        {:else if policySummary.mode === 'ConfirmPerOperation'}
+                          可提交审查，执行前需单次人工确认
                         {:else}
-                          仅供审查 (生产通道暂不支持自动执行)
+                          已列入当前策略，执行条件以实际审查结果为准
                         {/if}
                       </span>
                     </div>
