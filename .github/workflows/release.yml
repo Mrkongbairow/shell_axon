@@ -1,0 +1,69 @@
+name: Release build (Windows)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: ${{ github.workspace }}\.cargo-target
+
+jobs:
+  build-windows:
+    name: Build Windows NSIS installer
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Set up Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> .cargo-target
+
+      - name: Build NSIS installer
+        run: npm run tauri:build
+
+      - name: Checksum installer
+        shell: pwsh
+        run: |
+          $bundleDir = Join-Path $env:CARGO_TARGET_DIR 'release\bundle\nsis'
+          $installers = @(Get-ChildItem -Path $bundleDir -Filter '*-setup.exe')
+          if ($installers.Count -ne 1) {
+            Write-Error "Expected exactly one NSIS installer in $bundleDir, found $($installers.Count)."
+            exit 1
+          }
+          $installer = $installers[0]
+          $hash = (Get-FileHash -Path $installer.FullName -Algorithm SHA256).Hash.ToLower()
+          "$hash  $($installer.Name)" | Out-File -Encoding ascii "$($installer.FullName).sha256"
+          Write-Host "Installer: $($installer.Name)"
+          Write-Host "SHA-256:   $hash"
+          "INSTALLER_PATH=$($installer.FullName)" >> $env:GITHUB_ENV
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shell-axon-windows-nsis
+          path: |
+            ${{ env.INSTALLER_PATH }}
+            ${{ env.INSTALLER_PATH }}.sha256
+          if-no-files-found: error
+          retention-days: 30
